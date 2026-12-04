@@ -1,4 +1,5 @@
 #![deny(unsafe_code)] // Owner-approved Win32 clipboard FFI is isolated in one module.
+#![deny(clippy::print_stdout)] // `print!` panics on a closed stdout; use `output::write_stdout`.
 
 pub mod attachment;
 pub mod attribution;

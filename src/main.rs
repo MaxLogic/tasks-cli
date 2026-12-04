@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// `print!` panics when the stdout reader is gone; use `output::write_stdout`.
+#![deny(clippy::print_stdout)]
 
 use clap::{error::ErrorKind, Parser};
 use std::io::Read;
@@ -8,7 +10,7 @@ use tasks_cli::error::AppError;
 use tasks_cli::interop;
 use tasks_cli::markdown;
 use tasks_cli::model::{ImportProblem, ImportReport, ProblemCounts, TaskStatus, TaskUpdate};
-use tasks_cli::output::{CommandPayload, Envelope, ImportFileReport, ShowPayload};
+use tasks_cli::output::{write_stdout, CommandPayload, Envelope, ImportFileReport, ShowPayload};
 use tasks_cli::registry;
 use tasks_cli::store::Store;
 
@@ -60,7 +62,11 @@ fn resolved_project(cli: &Cli, data_root: &Path) -> Result<String, AppError> {
     registry::resolve_project(data_root, explicit, cli.route_root.as_deref())
 }
 
-fn envelope(project_id: Option<String>, data: CommandPayload, format: OutputFormat) {
+fn envelope(
+    project_id: Option<String>,
+    data: CommandPayload,
+    format: OutputFormat,
+) -> Result<(), AppError> {
     keyed_envelope(project_id, None, data, format)
 }
 
@@ -70,17 +76,17 @@ fn keyed_envelope(
     id_key: Option<&str>,
     data: CommandPayload,
     format: OutputFormat,
-) {
+) -> Result<(), AppError> {
     let value = Envelope {
         schema_version: 1,
         project_id,
         data,
         id_key: id_key.map(str::to_owned),
     };
-    match format {
-        OutputFormat::Json => println!("{}", value.json()),
-        OutputFormat::Text => print!("{}", value.text()),
-    }
+    write_stdout(match format {
+        OutputFormat::Json => value.json() + "\n",
+        OutputFormat::Text => value.text(),
+    })
 }
 
 fn import_payload(
@@ -141,19 +147,19 @@ fn execute_viewer(cli: &Cli, command: &ViewerCommand) -> Result<(), AppError> {
                 Some(project_id),
                 CommandPayload::ViewerArchive(payload),
                 cli.format,
-            );
+            )?;
         }
         ViewerCommand::Info => {
             envelope(
                 None,
                 CommandPayload::ViewerInfo(tasks_cli::viewer::info()),
                 cli.format,
-            );
+            )?;
         }
         ViewerCommand::Projects { request_file } => {
             let data_root = resolved_root(cli)?;
             let payload = tasks_cli::viewer::projects(&data_root, request_file)?;
-            envelope(None, CommandPayload::ViewerProjects(payload), cli.format);
+            envelope(None, CommandPayload::ViewerProjects(payload), cli.format)?;
         }
         ViewerCommand::Tasks { request_file } => {
             let data_root = resolved_root(cli)?;
@@ -163,7 +169,7 @@ fn execute_viewer(cli: &Cli, command: &ViewerCommand) -> Result<(), AppError> {
                 Some(project_id),
                 CommandPayload::ViewerTasks(payload),
                 cli.format,
-            );
+            )?;
         }
         ViewerCommand::Show { id } => {
             let data_root = resolved_root(cli)?;
@@ -173,7 +179,7 @@ fn execute_viewer(cli: &Cli, command: &ViewerCommand) -> Result<(), AppError> {
                 Some(project_id),
                 CommandPayload::ViewerShow(payload),
                 cli.format,
-            );
+            )?;
         }
         ViewerCommand::Update { request_file } => {
             let data_root = resolved_root(cli)?;
@@ -183,7 +189,7 @@ fn execute_viewer(cli: &Cli, command: &ViewerCommand) -> Result<(), AppError> {
                 Some(project_id),
                 CommandPayload::ViewerUpdate(payload),
                 cli.format,
-            );
+            )?;
         }
         ViewerCommand::Recovery
         | ViewerCommand::Reconcile { .. }
@@ -224,7 +230,10 @@ fn execute(cli: Cli) -> Result<(), AppError> {
         return Ok(());
     }
     if let Command::ContextSetup { harness } = &cli.command {
-        println!("{}", tasks_cli::attribution::setup_preview(harness));
+        write_stdout(format!(
+            "{}\n",
+            tasks_cli::attribution::setup_preview(harness)
+        ))?;
         return Ok(());
     }
     let mutation = matches!(
@@ -328,7 +337,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     db_path: info.db_path.display().to_string(),
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::ProjectKey { set } => {
             let project_id = resolved_project(&cli, &data_root)?;
@@ -354,7 +363,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     }
                 }
             };
-            envelope(Some(project_id), payload, cli.format);
+            envelope(Some(project_id), payload, cli.format)?;
         }
         Command::Bind { root, project } => {
             let project_id = registry::bind_root(&data_root, root, Some(project.clone()))?;
@@ -365,7 +374,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     root: root.display().to_string(),
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::List {
             open,
@@ -395,7 +404,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     next_after: page.next_after,
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::Unlocks { offset, limit } => {
             let project_id = resolved_project(&cli, &data_root)?;
@@ -410,7 +419,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     next_offset: page.next_after,
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::Search {
             text,
@@ -454,7 +463,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                 store.project_key.as_deref(),
                 payload,
                 cli.format,
-            );
+            )?;
         }
         Command::Enrich { .. } | Command::EnrichClipboard => {
             let project_id = resolved_project(&cli, &data_root)?;
@@ -508,15 +517,14 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                         clipboard,
                     },
                     cli.format,
-                );
+                )?;
             } else if clipboard {
-                println!(
-                    "Enriched {} task references in the clipboard.",
+                write_stdout(format!(
+                    "Enriched {} task references in the clipboard.\n",
                     result.replacements
-                );
+                ))?;
             } else {
-                use std::io::Write;
-                std::io::stdout().write_all(result.text.as_bytes())?;
+                write_stdout(&result.text)?;
             }
         }
         Command::Show { ids, rules } => {
@@ -545,7 +553,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                 store.project_key.as_deref(),
                 payload,
                 cli.format,
-            );
+            )?;
         }
         Command::History {
             id,
@@ -577,7 +585,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     next_after: page.next_after,
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::ContextSetup { .. } | Command::ContextHook { .. } => {}
         Command::ProjectHistory { after, limit } => {
@@ -593,7 +601,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     next_after: page.next_after,
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::Migrate => {
             let project_id = resolved_project(&cli, &data_root)?;
@@ -607,7 +615,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     backup_path: backup_path.map(|path| path.display().to_string()),
                 },
                 cli.format,
-            );
+            )?;
         }
         Command::BulkImport { .. } => {
             let options = match &cli.command {
@@ -655,7 +663,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
             let unrecognized = run.summary.unrecognized;
             let failed_projects = run.summary.failed_projects;
             let strict_refusal = run.strict_refusal.clone();
-            envelope(None, CommandPayload::BulkImport(run), cli.format);
+            envelope(None, CommandPayload::BulkImport(run), cli.format)?;
             if let Some(message) = strict_refusal {
                 return Err(AppError::Validation(message));
             }
@@ -718,7 +726,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             event_id,
                         },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Update {
                     priority,
@@ -772,13 +780,13 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             task_state,
                         },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Rules(RulesCommand::Show) => envelope(
                     Some(project_id),
                     CommandPayload::RulesShow(store.rules_show()?),
                     cli.format,
-                ),
+                )?,
                 Command::Rules(RulesCommand::Set {
                     body_file,
                     expect_version,
@@ -788,7 +796,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                         Some(project_id),
                         CommandPayload::RulesSet { version },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Import {
                     file: files,
@@ -914,7 +922,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                                 true,
                             ),
                             cli.format,
-                        );
+                        )?;
                         return Ok(());
                     }
                     let reports = store.import_preview_many(parsed);
@@ -930,7 +938,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             false,
                         ),
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Export { out } => {
                     let count = store.export_markdown(&out)?;
@@ -941,7 +949,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             task_count: count,
                         },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Backup { out } => {
                     let bytes = tasks_cli::backup::create(&mut store, &out)?;
@@ -952,7 +960,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             bytes,
                         },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Doctor => {
                     let (db_path, project_id, schema_version, sqlite_version) = store.doctor()?;
@@ -980,7 +988,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                             attachment_quota_bytes: usage.attachment_quota_bytes,
                         },
                         cli.format,
-                    );
+                    )?;
                 }
                 Command::Attachment(_)
                 | Command::Enrich { .. }
@@ -1024,8 +1032,7 @@ fn main() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) =>
         {
-            print!("{error}");
-            std::process::exit(0);
+            exit_after_output(write_stdout(error.to_string()), json);
         }
         Err(error) => {
             let error = AppError::Usage(error.to_string());
@@ -1038,12 +1045,26 @@ fn main() {
         }
     };
     tasks_cli::telemetry::set_command_tag(cli.command.telemetry_name());
-    if let Err(error) = execute(cli.clone()) {
-        if cli.format == OutputFormat::Json {
-            eprintln!("{}", error.json());
-        } else {
-            eprintln!("{}", error);
+    let result = execute(cli.clone());
+    if result.is_err() {
+        exit_after_output(result, cli.format == OutputFormat::Json);
+    }
+}
+
+/// Reports a command failure on stderr and exits with its code. A reader that
+/// closed stdout early (`tasks show 1 | head`) is not a failure: the command
+/// already finished, so exit 0 silently; a nonzero code would invite a retry
+/// that duplicates a committed write.
+fn exit_after_output(result: Result<(), AppError>, json: bool) -> ! {
+    match result {
+        Ok(()) | Err(AppError::OutputClosed) => std::process::exit(0),
+        Err(error) => {
+            if json {
+                eprintln!("{}", error.json());
+            } else {
+                eprintln!("{}", error);
+            }
+            std::process::exit(error.exit_code());
         }
-        std::process::exit(error.exit_code());
     }
 }

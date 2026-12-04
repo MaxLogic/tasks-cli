@@ -215,13 +215,10 @@ fn render(
         data,
         id_key,
     };
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    match cli.format {
-        OutputFormat::Json => writeln!(stdout, "{}", envelope.json()),
-        OutputFormat::Text => write!(stdout, "{}", envelope.text()),
-    }
-    .map_err(|e| AppError::io_op("write attachment metadata", e))
+    crate::output::write_stdout(match cli.format {
+        OutputFormat::Json => envelope.json() + "\n",
+        OutputFormat::Text => envelope.text(),
+    })
 }
 
 pub fn parse_id(raw: &str) -> Result<u64, AppError> {

@@ -536,3 +536,38 @@ fn enrichment_uses_batched_remote_titles_and_preserves_local_text_rules() {
     );
     assert!(f.gateway.requests() - before <= 2);
 }
+
+/// Sentry TASKS-CLI-1: a remote `show` whose stdout reader already closed
+/// the pipe must end quietly instead of panicking in `print!`.
+#[test]
+fn remote_show_ends_quietly_when_the_reader_closed_stdout() {
+    let f = Fixture::new();
+    let id = f.project().to_string();
+    let body = f.body("body");
+    let created = [
+        "--project",
+        &id,
+        "create",
+        "--title",
+        "piped",
+        "--body-file",
+        body.to_str().unwrap(),
+    ];
+    ok(run(&f.clients[0], &created));
+    for args in [&["--project", &id, "show", "1"][..], &created[..]] {
+        for format in ["json", "text"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let output = command(&f.clients[0], args)
+                .args(["--format", format])
+                .stdout(writer)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{args:?} {format}: {stderr}");
+            assert!(stderr.is_empty(), "{args:?} {format}: {stderr}");
+        }
+    }
+    let listed = ok(run(&f.clients[1], &["--project", &id, "list", "--open"]));
+    assert_eq!(listed["data"]["items"].as_array().map(Vec::len), Some(3));
+}

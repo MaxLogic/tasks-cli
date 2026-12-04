@@ -1,6 +1,6 @@
 use crate::cli::{AttachmentCommand, Cli, Command, OutputFormat};
 use crate::error::AppError;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
@@ -244,10 +244,7 @@ pub fn delegate(cli: &Cli) -> Result<i32, AppError> {
         if status.success() {
             stdout = convert_get_stdout(&stdout, cli.format, windows_path_to_linux)?;
         }
-        std::io::stdout()
-            .lock()
-            .write_all(&stdout)
-            .map_err(|e| AppError::io_op("write delegated attachment paths", e))?;
+        crate::output::write_stdout(&stdout)?;
     }
     Ok(status.code().unwrap_or(6))
 }

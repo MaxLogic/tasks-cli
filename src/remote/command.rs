@@ -8,7 +8,7 @@ use super::{
 use crate::{
     cli::{Cli, Command, OutputFormat, RemoteCommand, RulesCommand, ViewerCommand},
     model::{TaskStatus, TaskUpdate},
-    output::{CommandPayload, Envelope},
+    output::{write_stdout, CommandPayload, Envelope},
     registry, AppError,
 };
 use http::Method;
@@ -19,23 +19,30 @@ use std::{
 };
 use uuid::Uuid;
 
-fn print(value: ApiOutput, format: OutputFormat) {
+fn print(value: ApiOutput, format: OutputFormat) -> Result<(), AppError> {
     match format {
-        OutputFormat::Json => println!("{}", value.output),
-        OutputFormat::Text => print!("{}", value.text),
+        OutputFormat::Json => write_stdout(format!("{}\n", value.output)),
+        OutputFormat::Text => write_stdout(value.text),
     }
 }
-fn envelope(project: Option<String>, data: CommandPayload, format: OutputFormat) {
+fn print_json(value: serde_json::Value) -> Result<(), AppError> {
+    write_stdout(format!("{value}\n"))
+}
+fn envelope(
+    project: Option<String>,
+    data: CommandPayload,
+    format: OutputFormat,
+) -> Result<(), AppError> {
     let value = Envelope {
         schema_version: 1,
         project_id: project,
         id_key: None,
         data,
     };
-    match format {
-        OutputFormat::Json => println!("{}", value.json()),
-        OutputFormat::Text => print!("{}", value.text()),
-    }
+    write_stdout(match format {
+        OutputFormat::Json => value.json() + "\n",
+        OutputFormat::Text => value.text(),
+    })
 }
 fn refs(value: Option<&str>) -> Vec<String> {
     value
@@ -95,10 +102,9 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                     .as_slice(),
             )?;
             file.sync_all()?;
-            println!(
-                "{}",
-                json!({"public_key":public_key,"installation_id":machine_id,"installation_name":whoami::hostname().map_err(|_| AppError::Validation("OS hostname is unavailable".into()))?,"actor_id":whoami::account().map_err(|_| AppError::Validation("OS account is unavailable".into()))?,"actor_name":whoami::username().map_err(|_| AppError::Validation("OS account name is unavailable".into()))?})
-            );
+            print_json(
+                json!({"public_key":public_key,"installation_id":machine_id,"installation_name":whoami::hostname().map_err(|_| AppError::Validation("OS hostname is unavailable".into()))?,"actor_id":whoami::account().map_err(|_| AppError::Validation("OS account is unavailable".into()))?,"actor_name":whoami::username().map_err(|_| AppError::Validation("OS account name is unavailable".into()))?}),
+            )?;
         }
         RemoteCommand::Configure {
             server_url,
@@ -142,10 +148,9 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                 }
             }
             config::save(root, &profile)?;
-            println!(
-                "{}",
-                json!({"backend":"remote","server_id":server_id,"credential_id":credential_id})
-            );
+            print_json(
+                json!({"backend":"remote","server_id":server_id,"credential_id":credential_id}),
+            )?;
         }
         RemoteCommand::Local => {
             std::fs::create_dir_all(root)?;
@@ -157,7 +162,7 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                 ));
             }
             config::save(root, &Profile::Local)?;
-            println!("{}", json!({"backend":"local"}));
+            print_json(json!({"backend":"local"}))?;
         }
         RemoteCommand::Pending => {
             std::fs::create_dir_all(root)?;
@@ -167,15 +172,14 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                 let request = store.load(id)?;
                 Ok(json!({"request_id":id,"server_id":request.server_id,"method":request.method,"target":request.target}))
             }).collect::<Result<Vec<_>,AppError>>()?;
-            println!(
-                "{}",
-                json!({"schema_version":1,"data":{"command":"remote_pending","items":items}})
-            );
+            print_json(
+                json!({"schema_version":1,"data":{"command":"remote_pending","items":items}}),
+            )?;
         }
         RemoteCommand::Reconcile { request_id } => print(
             RemoteClient::new(&config::load(root)?)?.reconcile(root, *request_id)?,
             cli.format,
-        ),
+        )?,
     }
     Ok(())
 }
@@ -200,7 +204,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
         print(
             super::attachment::execute(client, root, "", command)?,
             cli.format,
-        );
+        )?;
         return Ok(());
     }
     if let Command::Viewer(command) = &cli.command {
@@ -253,7 +257,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
                             db_path: format!("server:{}", client.server_id),
                         },
                         cli.format,
-                    );
+                    )?;
                     return Ok(());
                 }
                 Err(AppError::RemoteReply { exit_code: 3, .. }) => (),
@@ -279,7 +283,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
         registry::bind_remote_root(root, &workspace, id.to_string()).map_err(|error| AppError::Remote {
             code: "workspace_binding", message: format!("server project {id} exists, but workspace binding failed: {error}; use tasks bind --root <workspace> --project {id} after fixing the workspace"), request_id: None,
         })?;
-        print(output, cli.format);
+        print(output, cli.format)?;
         return Ok(());
     }
     if let Command::Bind {
@@ -299,7 +303,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
                 root: workspace.display().to_string(),
             },
             cli.format,
-        );
+        )?;
         return Ok(());
     }
     let id = project(cli, root)?;
@@ -307,7 +311,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
         print(
             super::attachment::execute(client, root, &id, command)?,
             cli.format,
-        );
+        )?;
         return Ok(());
     }
     if matches!(
@@ -377,7 +381,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
         _ => None,
     };
     if let Some(request) = request {
-        print(query(client, &id, request)?, cli.format);
+        print(query(client, &id, request)?, cli.format)?;
         return Ok(());
     }
     let attribution = crate::attribution::current();
@@ -491,7 +495,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
             })
         }
     };
-    print(output, cli.format);
+    print(output, cli.format)?;
     Ok(())
 }
 
@@ -675,7 +679,7 @@ fn execute_viewer(
             )?
         }
     };
-    print(output, cli.format);
+    print(output, cli.format)?;
     Ok(())
 }
 
@@ -748,14 +752,14 @@ fn enrich(cli: &Cli, client: &RemoteClient, project: &str) -> Result<(), AppErro
                 clipboard,
             },
             cli.format,
-        );
+        )?;
     } else if clipboard {
-        println!(
-            "Enriched {} task references in the clipboard.",
+        write_stdout(format!(
+            "Enriched {} task references in the clipboard.\n",
             result.replacements
-        );
+        ))?;
     } else {
-        std::io::stdout().write_all(result.text.as_bytes())?;
+        write_stdout(&result.text)?;
     }
     Ok(())
 }
@@ -813,7 +817,7 @@ fn export(
                 task_count: summary.task_count as usize,
             },
             format,
-        );
+        )?;
         Ok(())
     })();
     if temporary.exists() {

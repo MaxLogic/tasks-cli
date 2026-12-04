@@ -1,4 +1,5 @@
 use crate::bulk::BulkRun;
+use crate::error::AppError;
 use crate::model::{
     render_keyed_task_id, AddedAttachment, AttachmentRecord, HistoryEvent, ImportProblem,
     ImportReport, ProblemCounts, RuleRecord, ShowTask, TaskSummary,
@@ -724,6 +725,22 @@ impl Envelope {
     }
 }
 
+/// Writes command output to stdout and flushes it. `print!` would panic when
+/// the reader has closed the pipe (Windows error 232, Unix EPIPE); this maps
+/// that case to [`AppError::OutputClosed`] and keeps other failures as I/O.
+pub fn write_stdout(output: impl AsRef<[u8]>) -> Result<(), AppError> {
+    write_output(&mut std::io::stdout().lock(), output.as_ref())
+}
+
+fn write_output(out: &mut impl std::io::Write, bytes: &[u8]) -> Result<(), AppError> {
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::BrokenPipe => AppError::OutputClosed,
+            _ => AppError::io_op("write command output to stdout", error),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +964,30 @@ mod tests {
         assert!(text.contains("has_bom: true"));
         assert!(text.contains("warning: input.md: line 2"));
         assert!(!text.contains("ImportTaskPreview"));
+    }
+
+    /// A writer failing every write or flush with one error kind.
+    struct FailingWriter(std::io::ErrorKind);
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    #[test]
+    fn a_closed_reader_maps_to_output_closed_and_other_failures_stay_io() {
+        let closed = write_output(&mut FailingWriter(std::io::ErrorKind::BrokenPipe), b"x");
+        assert!(matches!(closed, Err(AppError::OutputClosed)), "{closed:?}");
+        let other = write_output(&mut FailingWriter(std::io::ErrorKind::Other), b"x")
+            .expect_err("other write failures must surface");
+        assert_eq!(other.code(), "io");
+        assert!(other.to_string().contains("write command output to stdout"));
+        let mut buffer = Vec::new();
+        write_output(&mut buffer, b"line\n").unwrap();
+        assert_eq!(buffer, b"line\n");
     }
 }

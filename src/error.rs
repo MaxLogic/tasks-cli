@@ -86,6 +86,10 @@ pub enum AppError {
     },
     #[error("serde: {0}")]
     Serde(String),
+    /// The process reading stdout closed it (`tasks show 1 | head`). Only
+    /// `output::write_stdout` creates it; `main` exits 0 without a message.
+    #[error("stdout was closed by the reading process")]
+    OutputClosed,
 }
 
 impl From<SqliteError> for AppError {
@@ -149,6 +153,7 @@ impl AppError {
             Self::Interop(_) => "interop",
             Self::ShaMismatch { .. } => "source_hash_mismatch",
             Self::Serde(_) => "serialization",
+            Self::OutputClosed => "output_closed",
         }
     }
 
@@ -176,6 +181,8 @@ impl AppError {
             | Self::Registry(_)
             | Self::Interop(_)
             | Self::Serde(_) => 6,
+            // The command finished; only its output had no reader left.
+            Self::OutputClosed => 0,
         }
     }
 
