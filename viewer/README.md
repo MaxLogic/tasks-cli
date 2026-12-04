@@ -200,7 +200,7 @@ statistics are never shown as zero.
 
 ## Building and verifying from source
 
-Pinned toolchain: Flutter 3.44.1 stable with Dart 3.12.1 on Windows x64
+Pinned toolchain: Flutter 3.47.9 stable with Dart 3.13.7 on Windows x64
 (`viewer/pubspec.lock` is committed). The Windows host that produced the
 current evidence also runs Rust 1.98.1.
 
