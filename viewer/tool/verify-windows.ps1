@@ -1205,36 +1205,41 @@ function Invoke-VerifyWindows {
             -Command 'tasks.exe init / create / viewer projects / viewer tasks' -Log $fixtureLog `
             -Detail "alpha $($fixture.AlphaTotal) tasks ($($fixture.AlphaOpen) open), beta $($fixture.BetaTotal) tasks"
 
-        Write-VerifyMessage -Message 'verify: dart format --set-exit-if-changed'
+        # pub get must precede dart format: without .dart_tool/package_config.json the
+        # formatter uses the SDK's newest language version instead of the package's
+        # (pubspec.yaml environment.sdk), so a fresh checkout formats differently.
+        Write-VerifyMessage -Message 'verify: flutter pub get and dart format --set-exit-if-changed'
+        $pubResult = Invoke-FlutterCommand -Launcher $launcher -Arguments @('pub', 'get') `
+            -WorkingDirectory $viewerFull -TimeoutSeconds 1800
+        $pubLog = Format-GateLog -Command 'flutter pub get' -Result $pubResult
+        if ($pubResult.TimedOut -or $pubResult.ExitCode -ne 0) {
+            $formatLog = Write-GateLog -EvidenceRoot $evidence -Name '03-dart-format.txt' -Text $pubLog
+            throw "flutter pub get failed with exit code $($pubResult.ExitCode); see $formatLog"
+        }
         $formatResult = Invoke-CapturedProcess -FilePath $launcher.Dart `
             -Arguments @('format', '--output=none', '--set-exit-if-changed', 'lib', 'test', 'integration_test') `
             -WorkingDirectory $viewerFull -TimeoutSeconds 900
-        $formatLog = Write-GateLog -EvidenceRoot $evidence -Name '03-dart-format.txt' `
-            -Text (Format-GateLog -Command 'dart format --output=none --set-exit-if-changed lib test integration_test' -Result $formatResult)
+        $formatLog = Write-GateLog -EvidenceRoot $evidence -Name '03-dart-format.txt' -Text (@(
+                $pubLog
+                ''
+                (Format-GateLog -Command 'dart format --output=none --set-exit-if-changed lib test integration_test' -Result $formatResult)
+            ) -join "`n")
         if ($formatResult.TimedOut -or $formatResult.ExitCode -ne 0) {
             throw "dart format reported unformatted files (exit $($formatResult.ExitCode)); see $formatLog"
         }
         Add-VerifyGate -Gates $gates -Id 'G03' -Name 'dart format' -Status 'passed' `
-            -Command 'dart format --output=none --set-exit-if-changed lib test integration_test' -Log $formatLog
+            -Command 'flutter pub get; dart format --output=none --set-exit-if-changed lib test integration_test' -Log $formatLog
 
-        Write-VerifyMessage -Message 'verify: flutter pub get and flutter analyze --fatal-infos'
-        $pubResult = Invoke-FlutterCommand -Launcher $launcher -Arguments @('pub', 'get') `
-            -WorkingDirectory $viewerFull -TimeoutSeconds 1800
+        Write-VerifyMessage -Message 'verify: flutter analyze --fatal-infos'
         $analyzeResult = Invoke-FlutterCommand -Launcher $launcher -Arguments @('analyze', '--no-pub', '--fatal-infos') `
             -WorkingDirectory $viewerFull -TimeoutSeconds 1800
-        $analyzeLog = Write-GateLog -EvidenceRoot $evidence -Name '04-flutter-analyze.txt' -Text (@(
-                (Format-GateLog -Command 'flutter pub get' -Result $pubResult)
-                ''
-                (Format-GateLog -Command 'flutter analyze --no-pub --fatal-infos' -Result $analyzeResult)
-            ) -join "`n")
-        if ($pubResult.TimedOut -or $pubResult.ExitCode -ne 0) {
-            throw "flutter pub get failed with exit code $($pubResult.ExitCode); see $analyzeLog"
-        }
+        $analyzeLog = Write-GateLog -EvidenceRoot $evidence -Name '04-flutter-analyze.txt' `
+            -Text (Format-GateLog -Command 'flutter analyze --no-pub --fatal-infos' -Result $analyzeResult)
         if ($analyzeResult.TimedOut -or $analyzeResult.ExitCode -ne 0) {
             throw "flutter analyze --fatal-infos failed with exit code $($analyzeResult.ExitCode); see $analyzeLog"
         }
         Add-VerifyGate -Gates $gates -Id 'G04' -Name 'flutter analyze' -Status 'passed' `
-            -Command 'flutter pub get; flutter analyze --no-pub --fatal-infos' -Log $analyzeLog
+            -Command 'flutter analyze --no-pub --fatal-infos' -Log $analyzeLog
 
         foreach ($build in @(
                 @{ Arguments = $serverBuildArgs; Log = '01-cargo-build-server.txt'; Files = @($plainServer) }
