@@ -38,11 +38,13 @@ void main() {
     expect(page.hasMore, isFalse);
     expect(page.nextOffset, isNull);
     expect(page.snapshot, startsWith('v1:'));
-    expect(
-      page.items.map((item) => item.name),
-      <String>['alpha', 'gamma', 'ghost', 'orphan', 'vanished'],
-      reason: 'name ascending, ASCII case-insensitive, is the CLI order',
-    );
+    expect(page.items.map((item) => item.name), <String>[
+      'alpha',
+      'gamma',
+      'ghost',
+      'orphan',
+      'vanished',
+    ], reason: 'name ascending, ASCII case-insensitive, is the CLI order');
   });
 
   test('two roots for one UUID stay one row with both roots listed', () {

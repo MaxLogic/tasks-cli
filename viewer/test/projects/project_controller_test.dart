@@ -502,11 +502,10 @@ void main() {
       await controller.reload();
       expect(controller.notice, isNull);
       expect(controller.hasRows, isTrue);
-      expect(
-        reader.requests.map((request) => request.offset),
-        <int>[0, 0],
-        reason: 'exactly one automatic retry from offset zero',
-      );
+      expect(reader.requests.map((request) => request.offset), <int>[
+        0,
+        0,
+      ], reason: 'exactly one automatic retry from offset zero');
 
       final repeat = CataloGReader(120, staleFailures: 2);
       final repeated = ProjectController(reader: repeat);

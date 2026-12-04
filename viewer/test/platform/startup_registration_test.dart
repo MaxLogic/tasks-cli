@@ -192,46 +192,38 @@ void main() {
       );
     });
 
-    test(
-      'a missing shortcut is reported without consulting Windows',
-      () async {
-        final report = await registrar.inspect();
-        expect(report.state, StartupShortcutState.missing);
-        expect(report.isRegistered, isFalse);
-        expect(report.needsUserAction, isFalse);
-        expect(report.windowsDisabled, isNull);
-        expect(policy.probed, isEmpty);
-        expect(
-          report.shortcutPath,
-          joinViewerPath(startupDirectory.path, viewerStartupShortcutFileName),
-        );
-      },
-      skip: windowsOnlySkip,
-    );
+    test('a missing shortcut is reported without consulting Windows', () async {
+      final report = await registrar.inspect();
+      expect(report.state, StartupShortcutState.missing);
+      expect(report.isRegistered, isFalse);
+      expect(report.needsUserAction, isFalse);
+      expect(report.windowsDisabled, isNull);
+      expect(policy.probed, isEmpty);
+      expect(
+        report.shortcutPath,
+        joinViewerPath(startupDirectory.path, viewerStartupShortcutFileName),
+      );
+    }, skip: windowsOnlySkip);
 
-    test(
-      'registration writes the owned record and verifies it',
-      () async {
-        final report = await registrar.ensureRegistered();
-        expect(report.state, StartupShortcutState.registered);
-        expect(report.failure, isNull);
-        expect(store.writes, <String>[registrar.shortcutPath]);
-        final record = store.records[registrar.shortcutPath]!;
-        expect(record.target, bundleExecutable);
-        expect(
-          record.workingDirectory,
-          r'C:\Program Files\MaxLogic Tasks Viewer',
-        );
-        expect(record.description, viewerStartupShortcutDescription);
-        final arguments = parseWindowsArguments(record.arguments ?? '');
-        expect(arguments, bundleTarget().arguments);
+    test('registration writes the owned record and verifies it', () async {
+      final report = await registrar.ensureRegistered();
+      expect(report.state, StartupShortcutState.registered);
+      expect(report.failure, isNull);
+      expect(store.writes, <String>[registrar.shortcutPath]);
+      final record = store.records[registrar.shortcutPath]!;
+      expect(record.target, bundleExecutable);
+      expect(
+        record.workingDirectory,
+        r'C:\Program Files\MaxLogic Tasks Viewer',
+      );
+      expect(record.description, viewerStartupShortcutDescription);
+      final arguments = parseWindowsArguments(record.arguments ?? '');
+      expect(arguments, bundleTarget().arguments);
 
-        // A second launch is a no-op instead of rewriting the same file.
-        expect((await registrar.ensureRegistered()).isRegistered, isTrue);
-        expect(store.writes, hasLength(1));
-      },
-      skip: windowsOnlySkip,
-    );
+      // A second launch is a no-op instead of rewriting the same file.
+      expect((await registrar.ensureRegistered()).isRegistered, isTrue);
+      expect(store.writes, hasLength(1));
+    }, skip: windowsOnlySkip);
 
     test('a bundle that moved is refreshed on the next launch', () async {
       store.records[registrar.shortcutPath] = StartupShortcutRecord(
@@ -300,19 +292,15 @@ void main() {
       expect(store.records, contains(registrar.shortcutPath));
     }, skip: windowsOnlySkip);
 
-    test(
-      'a same-named executable without our marker stays foreign',
-      () async {
-        store.records[registrar.shortcutPath] = const StartupShortcutRecord(
-          target: r'D:\Somebody Else\tasks_viewer.exe',
-          arguments: '--profile work',
-          workingDirectory: r'D:\Somebody Else',
-        );
-        expect((await registrar.inspect()).state, StartupShortcutState.foreign);
-        expect(store.writes, isEmpty);
-      },
-      skip: windowsOnlySkip,
-    );
+    test('a same-named executable without our marker stays foreign', () async {
+      store.records[registrar.shortcutPath] = const StartupShortcutRecord(
+        target: r'D:\Somebody Else\tasks_viewer.exe',
+        arguments: '--profile work',
+        workingDirectory: r'D:\Somebody Else',
+      );
+      expect((await registrar.inspect()).state, StartupShortcutState.foreign);
+      expect(store.writes, isEmpty);
+    }, skip: windowsOnlySkip);
 
     test('an unreadable shortcut is never overwritten', () async {
       store.records[registrar.shortcutPath] = const StartupShortcutRecord(
@@ -345,28 +333,24 @@ void main() {
       expect(report.failure, contains(registrar.shortcutPath));
     }, skip: windowsOnlySkip);
 
-    test(
-      'a Windows-disabled entry is reported, never re-enabled',
-      () async {
-        await registrar.ensureRegistered();
-        store.writes.clear();
-        policy.probed.clear();
-        policy.disabled = true;
+    test('a Windows-disabled entry is reported, never re-enabled', () async {
+      await registrar.ensureRegistered();
+      store.writes.clear();
+      policy.probed.clear();
+      policy.disabled = true;
 
-        final report = await registrar.inspect();
-        expect(report.state, StartupShortcutState.registered);
-        expect(report.windowsDisabled, isTrue);
-        expect(report.needsUserAction, isTrue);
-        expect(policy.probed, <String>[viewerStartupShortcutFileName]);
+      final report = await registrar.inspect();
+      expect(report.state, StartupShortcutState.registered);
+      expect(report.windowsDisabled, isTrue);
+      expect(report.needsUserAction, isTrue);
+      expect(policy.probed, <String>[viewerStartupShortcutFileName]);
 
-        // The only policy surface the viewer has is read-only, so a refresh of
-        // the shortcut cannot flip the Windows/Task Manager switch either.
-        final refreshed = await registrar.ensureRegistered();
-        expect(refreshed.windowsDisabled, isTrue);
-        expect(store.writes, isEmpty);
-      },
-      skip: windowsOnlySkip,
-    );
+      // The only policy surface the viewer has is read-only, so a refresh of
+      // the shortcut cannot flip the Windows/Task Manager switch either.
+      final refreshed = await registrar.ensureRegistered();
+      expect(refreshed.windowsDisabled, isTrue);
+      expect(store.writes, isEmpty);
+    }, skip: windowsOnlySkip);
 
     test(
       'removal deletes the owned shortcut and verifies it is gone',

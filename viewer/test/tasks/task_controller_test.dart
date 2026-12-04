@@ -692,11 +692,9 @@ void main() {
       await controller.ensureRow(taskPageSize - taskPrefetchRows);
       await pumpEventQueue();
 
-      expect(
-        reader.requests.map((query) => query.offset),
-        <int>[taskPageSize],
-        reason: 'the boundary row prefetches the next page',
-      );
+      expect(reader.requests.map((query) => query.offset), <int>[
+        taskPageSize,
+      ], reason: 'the boundary row prefetches the next page');
       expect(controller.isPageCached(taskPageSize), isTrue);
 
       reader.requests.clear();
@@ -935,11 +933,10 @@ void main() {
 
         await controller.reload();
 
-        expect(
-          once.requests.map((query) => query.offset),
-          <int>[0, 0],
-          reason: 'exactly one automatic retry from offset zero',
-        );
+        expect(once.requests.map((query) => query.offset), <int>[
+          0,
+          0,
+        ], reason: 'exactly one automatic retry from offset zero');
         expect(controller.notice, isNull);
         expect(controller.firstLoadError, isNull);
         expect(controller.cachedPageCount, 1);

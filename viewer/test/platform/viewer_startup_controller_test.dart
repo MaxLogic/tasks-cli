@@ -106,45 +106,33 @@ void main() {
     skip: windowsOnlySkip,
   );
 
-  test(
-    'applying the preference off removes the owned shortcut',
-    () async {
-      await controller.applyDesired(true);
-      final report = await controller.applyDesired(false);
-      expect(report!.state, StartupShortcutState.missing);
-      expect(store.records, isEmpty);
-      expect(controller.summary, contains('No startup shortcut'));
-    },
-    skip: windowsOnlySkip,
-  );
+  test('applying the preference off removes the owned shortcut', () async {
+    await controller.applyDesired(true);
+    final report = await controller.applyDesired(false);
+    expect(report!.state, StartupShortcutState.missing);
+    expect(store.records, isEmpty);
+    expect(controller.summary, contains('No startup shortcut'));
+  }, skip: windowsOnlySkip);
 
-  test(
-    'a failure keeps its own wording next to the preference',
-    () async {
-      store.writeFailure = const FileSystemException('read-only folder');
-      final report = await controller.applyDesired(true);
-      expect(report!.state, StartupShortcutState.missing);
-      expect(controller.failure, contains('read-only folder'));
-      expect(controller.summary, contains('No startup shortcut'));
+  test('a failure keeps its own wording next to the preference', () async {
+    store.writeFailure = const FileSystemException('read-only folder');
+    final report = await controller.applyDesired(true);
+    expect(report!.state, StartupShortcutState.missing);
+    expect(controller.failure, contains('read-only folder'));
+    expect(controller.summary, contains('No startup shortcut'));
 
-      // The next attempt succeeds once the folder is writable again.
-      store.writeFailure = null;
-      expect((await controller.applyDesired(true))!.isRegistered, isTrue);
-      expect(controller.failure, isNull);
-    },
-    skip: windowsOnlySkip,
-  );
+    // The next attempt succeeds once the folder is writable again.
+    store.writeFailure = null;
+    expect((await controller.applyDesired(true))!.isRegistered, isTrue);
+    expect(controller.failure, isNull);
+  }, skip: windowsOnlySkip);
 
-  test(
-    'an unreadable store is wording, not an escaped exception',
-    () async {
-      store.readFailure = StateError('registry exploded');
-      final report = await controller.refresh();
-      expect(report!.state, StartupShortcutState.unreadable);
-      expect(controller.failure, contains('registry exploded'));
-    },
-    skip: windowsOnlySkip,
-  );
+  test('an unreadable store is wording, not an escaped exception', () async {
+    store.readFailure = StateError('registry exploded');
+    final report = await controller.refresh();
+    expect(report!.state, StartupShortcutState.unreadable);
+    expect(controller.failure, contains('registry exploded'));
+  }, skip: windowsOnlySkip);
 
   test('an unexpected registrar failure becomes wording too', () async {
     final throwing = ViewerStartupController(

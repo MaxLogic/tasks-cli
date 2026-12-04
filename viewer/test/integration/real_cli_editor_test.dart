@@ -123,15 +123,11 @@ void main() {
     final updateCall = harness.launcher.singleViewerUpdate;
     _printCall(updateCall);
     expect(updateCall.exitCode, 0, reason: updateCall.stderr);
-    expect(
-      jsonDecode(utf8.decode(updateCall.stdinBytes)),
-      <String, Object?>{
-        'id': taskId,
-        'expect_version': 1,
-        'changes': <String, Object?>{'title': editedTitle},
-      },
-      reason: 'one changed field, with the version the draft was based on',
-    );
+    expect(jsonDecode(utf8.decode(updateCall.stdinBytes)), <String, Object?>{
+      'id': taskId,
+      'expect_version': 1,
+      'changes': <String, Object?>{'title': editedTitle},
+    }, reason: 'one changed field, with the version the draft was based on');
     final response = _envelopeData(updateCall);
     expect(response['command'], 'viewer_update');
     expect(response['version'], 2);
