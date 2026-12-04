@@ -1,11 +1,12 @@
 # SQLite task skills
 
-These three product-owned skills are deployed together so their sibling links
-resolve to one workflow. `task-ledger` owns access and identity; `create-task`
-owns task formulation; `resolve-task` owns implementation and proof. The example
-UUID is illustrative and must not be used for setup.
+`task-ledger` is the product-owned skill deployed from `integration/skills/task-ledger/`;
+it owns project identity, CLI queries, and versioned writes. The workflow skills
+`create-task` (formulation) and `resolve-task` (single-task execution and review)
+live in `agent-toolkit/skills/` alongside `orchestrate`. The example UUID is
+illustrative and must not be used for setup.
 
-Install/evaluate the sibling directories together. The Rust CLI discovers the
+Install/evaluate `task-ledger` together with the workflow skills. The Rust CLI discovers the
 nearest `.tasks.json`; no skill reads SQLite directly or maintains Markdown task
 state.
 
