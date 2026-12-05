@@ -6,14 +6,16 @@ library;
 import 'dart:math' as math;
 import 'dart:ui' show FrameTiming;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/window_manager.dart' show SizeToNative;
 import 'package:tasks_viewer/app.dart';
 import 'package:tasks_viewer/controllers/detail_controller.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
+import 'package:tasks_viewer/platform/viewer_window.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
 
@@ -64,8 +66,7 @@ void main() {
   testWidgets('visible-window transitions, 1000 and 100000 tasks', (
     tester,
   ) async {
-    await windowManager.ensureInitialized();
-    await windowManager.setSize(const Size(1280, 720));
+    viewerWindow()?.setSize(const Size(1280, 720).toNative(), false);
     final results = <String, Object?>{};
     for (final count in smoke ? [1000] : [1000, 100000]) {
       for (final off in [true, false]) {

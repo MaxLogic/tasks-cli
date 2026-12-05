@@ -19,7 +19,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 0.2.0+2
 
 environment:
-  sdk: ^3.13.7
+  sdk: ^3.14.2
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -36,8 +36,8 @@ dependencies:
   characters: ^1.4.1
   cupertino_icons: ^1.0.8
   file_selector: ^1.1.0
-  window_manager: ^0.5.2
-  screen_retriever: ^0.2.2
+  window_manager: ^0.7.2
+  screen_retriever: ^0.4.2
   # Windows shell link registration (IShellLink) for "Start with Windows".
   win32: ^6.3.0
   ffi: ^2.1.4

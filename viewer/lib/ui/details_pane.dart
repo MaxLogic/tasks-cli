@@ -12,6 +12,7 @@ library;
 import 'dart:async';
 import 'dart:ui' show SemanticsRole;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 

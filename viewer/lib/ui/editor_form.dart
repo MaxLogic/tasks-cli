@@ -9,6 +9,7 @@ library;
 
 import 'dart:async';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../controllers/editor_controller.dart';

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +18,10 @@ import '../support/model_store.dart';
 import '../support/viewer_test_support.dart';
 
 /// The shipped font wraps these lines; the test font would measure another app.
+///
+/// Call it from `setUpAll`: since Flutter 3.50 the font-change notification
+/// schedules a frame callback on every mounted text render object, which a
+/// test that loads fonts mid-test leaves pending at teardown.
 Future<void> loadSegoe() async {
   final font = FontLoader('Segoe UI');
   for (final name in ['segoeui.ttf', 'segoeuib.ttf', 'seguisb.ttf']) {
@@ -64,7 +69,6 @@ Future<void> checkStatus(
   Size size, {
   required bool projects,
 }) async {
-  await loadSegoe();
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -149,6 +153,7 @@ Future<void> checkStatus(
 }
 
 void main() {
+  setUpAll(loadSegoe);
   for (final theme in [
     ViewerThemeMode.light,
     ViewerThemeMode.highContrastLight,

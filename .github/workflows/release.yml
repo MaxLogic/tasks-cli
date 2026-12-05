@@ -115,7 +115,7 @@ jobs:
           $channel = (Get-Content rust-toolchain.toml | Select-String '^channel = "(.*)"$').Matches.Groups[1].Value
           rustup toolchain install $channel --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP/flutter"
+          git clone --depth 1 --branch 3.50.2 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP/flutter"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/flutter/bin/flutter.bat" --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

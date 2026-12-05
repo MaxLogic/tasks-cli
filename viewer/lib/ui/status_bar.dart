@@ -4,6 +4,7 @@
 /// (viewer/spec.md section 9.1). The full text always stays readable.
 library;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import 'viewer_icons.dart';
