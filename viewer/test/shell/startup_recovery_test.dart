@@ -6,6 +6,7 @@
 /// its first field; Retry repeats the handshake and the first catalog read.
 library;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

@@ -1,6 +1,7 @@
 // Opt-in review screenshots; no checked-in reference images.
 import 'dart:io';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,8 @@ Future<void> _fonts() async {
 }
 
 void main() {
+  // Loaded before any tree: see loadSegoe in paged_selection_status_layout_test.dart.
+  setUpAll(_fonts);
   for (final (theme, name) in [
     (ViewerThemeMode.dark, 'dark'),
     (ViewerThemeMode.highContrastDark, 'hc'),
@@ -37,7 +40,6 @@ void main() {
   ]) {
     for (final size in [const Size(1280, 720), const Size(2000, 830)]) {
       testWidgets('review $name $size', (tester) async {
-        await _fonts();
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.reset);
