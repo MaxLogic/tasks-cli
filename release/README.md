@@ -30,7 +30,7 @@ draft release. Inspect it with `gh release view <tag>`; repair the failed step
 and upload the missing assets before publishing. Do not replace public assets
 or move an existing release tag.
 
-The archive tool uses Python 3.13's standard library. It includes MIT and Rust
+The archive tool uses Python 3.15's standard library. It includes MIT and Rust
 dependency notices, checks the embedded commit, exercises a synthetic task
 through a stale update and verification handoff, then repeats the CLI check
 after extraction. Linux archives preserve executable permissions. The viewer
