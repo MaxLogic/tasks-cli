@@ -202,7 +202,7 @@ statistics are never shown as zero.
 
 Pinned toolchain: Flutter 3.47.9 stable with Dart 3.13.7 on Windows x64
 (`viewer/pubspec.lock` is committed). The Windows host that produced the
-current evidence also runs Rust 1.98.1.
+current evidence also runs Rust 1.100.1.
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving

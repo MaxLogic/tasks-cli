@@ -58,7 +58,7 @@ pub enum Reply {
     Large,
     LargeStream,
     Stall,
-    Authenticate(tasks_cli::server::OwnedServer),
+    Authenticate(Box<tasks_cli::server::OwnedServer>),
     Proxy(std::net::SocketAddr),
     // HTTP intermediaries may omit Content-Length on an empty GET. Preserve
     // every other header and byte so this exercises the signed wire profile.

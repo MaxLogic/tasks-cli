@@ -129,7 +129,7 @@ fn signed_https_round_trip_preserves_encoded_components_and_registered_destinati
             installation_name: "fixture".into(),
         })
         .unwrap();
-    let fixture = TlsFixture::new("localhost", false, Reply::Authenticate(server));
+    let fixture = TlsFixture::new("localhost", false, Reply::Authenticate(Box::new(server)));
     let client = HttpsClient::new(&fixture.url(), fixture.options(), signer).unwrap();
     let receipt = Uuid::new_v4();
     let response = client

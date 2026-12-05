@@ -280,63 +280,6 @@ async fn handler(
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn upload_collection_checks_actual_length_across_fragments_and_body_errors() {
-        for length in [3, 4, 5] {
-            let (mut sender, body) =
-                http_body_util::channel::Channel::<axum::body::Bytes, io::Error>::new(2);
-            tokio::spawn(async move {
-                let _ = sender
-                    .send_data(axum::body::Bytes::from_static(b"ab"))
-                    .await;
-                let _ = sender
-                    .send_data(axum::body::Bytes::from_static(b"cd"))
-                    .await;
-            });
-            let collected = upload_body(axum::body::Body::new(body), length).await;
-            if length == 4 {
-                assert_eq!(collected.unwrap().as_ref(), b"abcd");
-            } else {
-                assert!(collected.is_err(), "declared length {length} must fail");
-            }
-        }
-        let (sender, body) =
-            http_body_util::channel::Channel::<axum::body::Bytes, io::Error>::new(2);
-        sender.abort(io::Error::other("broken body"));
-        assert!(upload_body(axum::body::Body::new(body), 4).await.is_err());
-        assert!(upload_body(
-            axum::body::Body::empty(),
-            crate::attachment::frame::MAX_UPLOAD_BYTES + 1
-        )
-        .await
-        .is_err());
-        assert!(upload_body(axum::body::Body::empty(), 0)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn response_buffers_keep_admission_until_every_clone_is_released() {
-        let semaphore = Arc::new(Semaphore::new(1));
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
-        let bytes = axum::body::Bytes::from_owner(ResponseBytes {
-            bytes: vec![1; 1024],
-            _permit: Some(permit),
-        });
-        let clone = bytes.clone();
-        assert_eq!(semaphore.available_permits(), 0);
-        drop(bytes);
-        assert_eq!(semaphore.available_permits(), 0);
-        drop(clone);
-        assert_eq!(semaphore.available_permits(), 1);
-    }
-}
-
 async fn dispatch(
     state: ServiceState,
     request: Request<axum::body::Body>,
@@ -836,5 +779,62 @@ fn render_json_response(
             "worker",
             "invalid response status",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upload_collection_checks_actual_length_across_fragments_and_body_errors() {
+        for length in [3, 4, 5] {
+            let (mut sender, body) =
+                http_body_util::channel::Channel::<axum::body::Bytes, io::Error>::new(2);
+            tokio::spawn(async move {
+                let _ = sender
+                    .send_data(axum::body::Bytes::from_static(b"ab"))
+                    .await;
+                let _ = sender
+                    .send_data(axum::body::Bytes::from_static(b"cd"))
+                    .await;
+            });
+            let collected = upload_body(axum::body::Body::new(body), length).await;
+            if length == 4 {
+                assert_eq!(collected.unwrap().as_ref(), b"abcd");
+            } else {
+                assert!(collected.is_err(), "declared length {length} must fail");
+            }
+        }
+        let (sender, body) =
+            http_body_util::channel::Channel::<axum::body::Bytes, io::Error>::new(2);
+        sender.abort(io::Error::other("broken body"));
+        assert!(upload_body(axum::body::Body::new(body), 4).await.is_err());
+        assert!(upload_body(
+            axum::body::Body::empty(),
+            crate::attachment::frame::MAX_UPLOAD_BYTES + 1
+        )
+        .await
+        .is_err());
+        assert!(upload_body(axum::body::Body::empty(), 0)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn response_buffers_keep_admission_until_every_clone_is_released() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let bytes = axum::body::Bytes::from_owner(ResponseBytes {
+            bytes: vec![1; 1024],
+            _permit: Some(permit),
+        });
+        let clone = bytes.clone();
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(bytes);
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(clone);
+        assert_eq!(semaphore.available_permits(), 1);
     }
 }

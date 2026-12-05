@@ -23,16 +23,14 @@ fn valid_commit(value: &str) -> bool {
 }
 
 fn watch_git_state(manifest_dir: &Path) {
-    for args in [vec!["rev-parse", "--git-path", "HEAD"]] {
-        if let Some(path) = git_output(manifest_dir, &args) {
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                manifest_dir.join(path)
-            };
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+    if let Some(path) = git_output(manifest_dir, &["rev-parse", "--git-path", "HEAD"]) {
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            manifest_dir.join(path)
+        };
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     if let Some(reference) = git_output(manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
         if let Some(path) = git_output(manifest_dir, &["rev-parse", "--git-path", &reference]) {

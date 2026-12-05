@@ -324,8 +324,10 @@ fn refused_writes_and_audit_insert_failures_roll_back_the_entire_mutation() {
             .get::<_, Option<String>>(0))
         .unwrap()
         .is_none());
-    let mut oversized = Attribution::default();
-    oversized.session_name = Some("x".repeat(16_384));
+    let oversized = Attribution {
+        session_name: Some("x".repeat(16_384)),
+        ..Default::default()
+    };
     assert!(store.set_attribution(&oversized).is_err());
 }
 

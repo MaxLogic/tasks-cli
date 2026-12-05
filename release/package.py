@@ -58,7 +58,7 @@ def rust_notices():
                 "Dependencies retain the licenses stated below.\n\n"
                 "SQLite is in the public domain: https://sqlite.org/copyright.html\n\n"
                 "Rust standard library, MIT license option:\n"
-                "https://github.com/rust-lang/rust/blob/1.98.1/LICENSE-MIT\n\n" + rust_license]
+                "https://github.com/rust-lang/rust/blob/1.100.1/LICENSE-MIT\n\n" + rust_license]
     for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
         if package["source"] is None:
             continue

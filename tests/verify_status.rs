@@ -104,7 +104,7 @@ const PRESERVED: [(&str, &str); 6] = [
 
 #[test]
 fn schema_four_upgrade_rebuilds_status_check_with_verified_backup() {
-    assert!(CURRENT_SCHEMA_VERSION >= 5);
+    const { assert!(CURRENT_SCHEMA_VERSION >= 5) };
     let root = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4();
     v4_fixture(root.path(), &id);
