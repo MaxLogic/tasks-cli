@@ -54,9 +54,9 @@ void main() {
       expect(File(instance.lockPath).existsSync(), isTrue);
       expect(File(instance.portPath).existsSync(), isTrue);
 
-      final document =
-          jsonDecode(File(instance.portPath).readAsStringSync())
-              as Map<String, Object?>;
+      final document = jsonDecode(
+        File(instance.portPath).readAsStringSync(),
+      ) as Map<String, Object?>;
       expect(document['port'], instance.port);
       expect(document['pid'], isA<int>());
     },
@@ -180,9 +180,9 @@ void main() {
     );
     addTearDown(() => claim.instance!.dispose());
     expect(claim.isPrimary, isTrue);
-    final document =
-        jsonDecode(File(_portPath(_root.path)).readAsStringSync())
-            as Map<String, Object?>;
+    final document = jsonDecode(
+      File(_portPath(_root.path)).readAsStringSync(),
+    ) as Map<String, Object?>;
     expect(document['port'], claim.instance!.port);
   });
 

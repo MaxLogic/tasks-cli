@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,7 @@ import 'package:tasks_viewer/ui/accessible_virtual_list.dart';
 import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/editor_dialogs.dart';
 import 'package:tasks_viewer/ui/viewer_controls.dart';
+
 import '../support/model_store.dart';
 import '../support/model_viewer_driver.dart';
 import '../support/paged_selection_oracle.dart';
@@ -1253,94 +1255,72 @@ void main() {
   for (final projects in [false, true]) {
     for (final size in sizes) {
       final seed = seeds[projects ? 1 : 0] ^ size;
-      testWidgets('store property ${projects ? 'Projects' : 'Tasks'} size=$size seed=$seed', (
-        tester,
-      ) async {
-        final elapsed = Stopwatch()..start();
-        final random = Random(seed), trace = <String>[];
-        final d = ModelViewerDriver(
-          tester,
-          ModelStore(
-            count: projects ? 2 : size,
-            projectCount: projects ? size : 2,
-            seed: seed,
-          ),
-        );
-        await d.mount();
-        d.onPump = () => invariants(d);
-        final run = Run(tester, d, projects, random, size);
-        final kinds = [
-          for (final op in Op.values)
-            if ((size > 100 || !pagedOps.contains(op)) &&
-                (fullMatrix ||
-                    !(projects ? routineTasksOnly : routineProjectsOnly)
-                        .contains(op)))
-              op,
-        ];
-        final effective = {for (final op in kinds) op: 0};
-        final repeats = fullMatrix ? 2 : 1;
-        final ops = [for (var i = 0; i < repeats; i++) ...kinds]
-          ..shuffle(random);
-        while (fullMatrix && ops.length < max(28, requestedCount)) {
-          ops.add(kinds[random.nextInt(kinds.length)]);
-        }
-        try {
-          for (var step = 0; step < ops.length; step++) {
-            final op = ops[step];
-            trace.add('$step:${op.name}');
-            d.store.step = 'prepare $step';
-            d.store.failure = null;
-            if (d.h.model.editor.isEditing) {
-              await d.h.model.editor.discardDraft();
+      testWidgets(
+        'store property ${projects ? 'Projects' : 'Tasks'} size=$size seed=$seed',
+        (tester) async {
+          final elapsed = Stopwatch()..start();
+          final random = Random(seed), trace = <String>[];
+          final d = ModelViewerDriver(
+            tester,
+            ModelStore(
+              count: projects ? 2 : size,
+              projectCount: projects ? size : 2,
+              seed: seed,
+            ),
+          );
+          await d.mount();
+          d.onPump = () => invariants(d);
+          final run = Run(tester, d, projects, random, size);
+          final kinds = [
+            for (final op in Op.values)
+              if ((size > 100 || !pagedOps.contains(op)) &&
+                  (fullMatrix ||
+                      !(projects ? routineTasksOnly : routineProjectsOnly)
+                          .contains(op)))
+                op,
+          ];
+          final effective = {for (final op in kinds) op: 0};
+          final repeats = fullMatrix ? 2 : 1;
+          final ops = [for (var i = 0; i < repeats; i++) ...kinds]
+            ..shuffle(random);
+          while (fullMatrix && ops.length < max(28, requestedCount)) {
+            ops.add(kinds[random.nextInt(kinds.length)]);
+          }
+          try {
+            for (var step = 0; step < ops.length; step++) {
+              final op = ops[step];
+              trace.add('$step:${op.name}');
+              d.store.step = 'prepare $step';
+              d.store.failure = null;
+              if (d.h.model.editor.isEditing) {
+                await d.h.model.editor.discardDraft();
+                await d.settle();
+              }
+              if (compoundOps.contains(op)) {
+                await run.resetFilters();
+                d.store.step =
+                    '$seed/$size/${projects ? 'projects' : 'tasks'}/$step:${op.name}';
+                await switch (op) {
+                  Op.pendingNavigation => pendingNavigation(run),
+                  Op.retainedTransition => retainedTransition(run),
+                  Op.attachmentReload => attachmentReload(run),
+                  Op.dirtyRefusal => dirtyRefusal(run),
+                  Op.savedRecovery => savedRecovery(run),
+                  _ => tabKeys(run),
+                };
+                await run.resetFilters();
+                effective[op] = effective[op]! + 1;
+                settledInvariants(d);
+                continue;
+              }
+              // Preconditions are real operations too, logged separately from the
+              // generated trigger. They never overwrite controller result internals.
+              d.h.model.projectList.clearFilters();
               await d.settle();
-            }
-            if (compoundOps.contains(op)) {
-              await run.resetFilters();
-              d.store.step =
-                  '$seed/$size/${projects ? 'projects' : 'tasks'}/$step:${op.name}';
-              await switch (op) {
-                Op.pendingNavigation => pendingNavigation(run),
-                Op.retainedTransition => retainedTransition(run),
-                Op.attachmentReload => attachmentReload(run),
-                Op.dirtyRefusal => dirtyRefusal(run),
-                Op.savedRecovery => savedRecovery(run),
-                _ => tabKeys(run),
-              };
-              await run.resetFilters();
-              effective[op] = effective[op]! + 1;
-              settledInvariants(d);
-              continue;
-            }
-            // Preconditions are real operations too, logged separately from the
-            // generated trigger. They never overwrite controller result internals.
-            d.h.model.projectList.clearFilters();
-            await d.settle();
-            if (d.h.model.selectedProjectId == null) {
-              await d.select(ViewerRegion.projects, 0);
-            }
-            var tasks = d.h.model.tasks!;
-            if (d.store
-                .orderedTasks(tasks.projectId, const TaskQuery())
-                .isEmpty) {
-              d.store.mutate(tasks.projectId, 1, status: 'todo');
-            }
-            tasks.clearFilters();
-            await d.start(tasks.refresh(userInitiated: false));
-            await d.select(
-              ViewerRegion.tasks,
-              random.nextInt(tasks.totalCount),
-            );
-            final region = projects
-                ? ViewerRegion.projects
-                : ViewerRegion.tasks;
-            await d.select(
-              region,
-              random.nextInt(
-                projects ? d.h.model.projectList.totalCount : tasks.totalCount,
-              ),
-            );
-            tasks = d.h.model.tasks!;
-            if (projects) {
+              if (d.h.model.selectedProjectId == null) {
+                await d.select(ViewerRegion.projects, 0);
+              }
+              var tasks = d.h.model.tasks!;
               if (d.store
                   .orderedTasks(tasks.projectId, const TaskQuery())
                   .isEmpty) {
@@ -1352,407 +1332,443 @@ void main() {
                 ViewerRegion.tasks,
                 random.nextInt(tasks.totalCount),
               );
-              await d.focus(region);
-            }
-            final dynamic c = projects ? d.h.model.projectList : tasks;
-            d.store.step =
-                '$seed/$size/${projects ? 'projects' : 'tasks'}/$step:${op.name}';
-            final old = before(d, projects);
-            d.store.reads.clear();
-            switch (op) {
-              case Op.sort:
-                if (projects) {
-                  final prior = d.h.model.projectList.sort;
-                  d.h.model.projectList.setSort(
-                    prior == ProjectSort.name
-                        ? ProjectSort.lastWrite
-                        : ProjectSort.name,
-                  );
-                  expect(d.h.model.projectList.sort, isNot(prior));
-                } else {
-                  final prior = tasks.sort;
-                  tasks.setSort(
-                    TaskSort.values[(prior.index + 1) % TaskSort.values.length],
-                  );
-                  expect(tasks.sort, isNot(prior));
-                }
-                await d.settle();
-                expectJob(d, projects, old);
-              case Op.reverse:
-                final prior = c.direction;
-                await pressAlt(tester, LogicalKeyboardKey.keyI);
-                await d.settle();
-                expect(c.direction, isNot(prior));
-                expectJob(d, projects, old);
-              case Op.f5:
-                await pressKey(tester, LogicalKeyboardKey.f5);
-                await d.settle();
-                expect(d.store.reads, isNotEmpty);
-                expectJob(d, projects, old);
-                expect(c.selectedIndex, isNotNull);
-              case Op.windowReturn:
-                // The sampling clock is injected; age the last sample by 31 seconds,
-                // then send the real lifecycle resume event.
-                final clock = taskSampleClock;
-                taskSampleClock = () =>
-                    DateTime.now().millisecondsSinceEpoch - 31000;
-                await d.start(tasks.refresh(userInitiated: false));
-                taskSampleClock = clock;
-                d.store.reads.clear();
-                tester.binding.handleAppLifecycleStateChanged(
-                  AppLifecycleState.inactive,
-                );
-                tester.binding.handleAppLifecycleStateChanged(
-                  AppLifecycleState.resumed,
-                );
-                await d.settle();
-                expect(d.store.reads, isNotEmpty);
-                expectJob(d, projects, old);
-              case Op.save:
-                // Alternate an unchanged-position save and a moving,
-                // filter-removing save through the real editor workflow.
-                final removes = effective[Op.save]!.isOdd;
-                tasks.setSort(removes ? TaskSort.updated : TaskSort.id);
-                await d.settle();
-                d.store.writer.includeTaskState = true;
-                final findText = d.h.model.detail!.detail!.body;
-                d.h.model.detail!.setFindText(findText);
-                await pressKey(tester, LogicalKeyboardKey.f2);
-                await d.settle();
-                await pressKey(tester, LogicalKeyboardKey.f4);
-                await d.settle();
-                final id = tasks.selectedTaskId!;
-                final count = d.store.writer.requests.length;
-                await tester.enterText(
-                  textFieldWithLabel('Title (Alt+T)'),
-                  'Generated $seed step $step',
-                );
-                d.h.model.editor.setField(
-                  EditorField.body,
-                  // Other generated scenarios use body as a match-all query.
-                  // Keep that token while replacing the full old Find text.
-                  'Committed body $seed/$step',
-                );
-                if (removes) {
-                  d.h.model.editor.setField(EditorField.status, 'done');
-                }
-                final taskOld = before(d, false);
-                d.store.reads.clear();
-                d.store.detailRequests.clear();
-                await pressControl(tester, LogicalKeyboardKey.keyS);
-                await d.settle();
-                expect(d.store.writer.requests.length, count + 1);
-                expect(
-                  d.store.records[tasks.projectId]![id]!.title,
-                  'Generated $seed step $step',
-                );
-                expect(d.store.detailRequests, isEmpty);
-                expect(d.h.model.detail!.findText, findText);
-                expect(d.h.model.detail!.matchCount, 0);
-                expect(d.h.model.editor.isEditing, isFalse);
-                expect(d.h.model.editor.isDirty, isFalse);
-                expectJob(d, false, taskOld, savedId: id);
-                d.store.writer.includeTaskState = false;
-              case Op.listStatus:
-                await d.focus(ViewerRegion.tasks);
-                // The cached row still owns the write version. A conflicting
-                // implicit action must not leave a hidden editor after Esc.
-                final conflictId = tasks.selectedTaskId!;
-                d.store.mutate(
-                  tasks.projectId,
-                  conflictId,
-                  title: 'External $seed/$step',
-                );
-                final priorWrites = d.store.writer.requests.length;
-                await pressKey(
-                  tester,
-                  d.h.model.editor.base!.status == 'blocked'
-                      ? LogicalKeyboardKey.keyX
-                      : LogicalKeyboardKey.keyB,
-                );
-                await d.settle();
-                expect(find.byType(ViewerConflictDialog), findsOneWidget);
-                await pressKey(tester, LogicalKeyboardKey.escape);
-                await d.settle();
-                expect(d.store.writer.requests.length, priorWrites + 1);
-                expect(d.h.model.editor.isEditing, isFalse);
-                expect(d.h.model.editor.isDirty, isFalse);
-                expect(
-                  d.h.list(ViewerRegion.tasks).focusedRowIndex,
-                  tasks.selectedIndex,
-                );
-                await d.start(d.h.model.refresh(userInitiated: false));
-                final taskOld = before(d, false);
-                d.store.reads.clear();
-                final count = d.store.writer.requests.length;
-                await pressKey(tester, LogicalKeyboardKey.keyD);
-                await d.settle();
-                expect(d.store.writer.requests.length, count + 1);
-                expect(
-                  d.store.records[tasks.projectId]![taskOld.id]!.status,
-                  'done',
-                );
-                expectJob(d, false, taskOld);
-              case Op.filter:
-                d.h.handles(region).filterFocus.requestFocus();
-                await d.settle();
-                final unfocused = before(d, projects);
-                if (projects) {
-                  d.h.model.projectList.setQuery('Project 00');
-                  await d.start(d.h.model.projectList.submitQuery());
-                } else {
-                  tasks.setQuery('needle');
-                  await d.start(tasks.submitQuery());
-                }
-                expect(c.query, isNotEmpty);
-                expectJob(d, projects, unfocused);
-              case Op.navigation:
-                // Navigation must be effective even for the one-row fixture.
-                await run.ensureTwoRows();
-                final prior = projects
-                    ? d.h.model.selectedProjectId
-                    : tasks.selectedTaskId;
-                final rows = projects
-                    ? d.store.projectSnapshots[c.snapshotToken]!
-                          .map<Object>((p) => p.projectId)
-                          .toList()
-                    : d.store.taskSnapshots[c.snapshotToken]!
-                          .map<Object>((t) => t.id)
-                          .toList();
-                final target = rows.first == prior ? rows.length - 1 : 0;
-                final neighbour = neighbourPage(target, rows.length);
-                final expectedReads =
-                    (c.isRowReady(target) as bool ? 0 : 1) +
-                    (neighbour != null &&
-                            !(c.isPageCached(neighbour * 100) as bool)
-                        ? 1
-                        : 0);
-                d.store.reads.clear();
-                await pressKey(
-                  tester,
-                  target == 0
-                      ? LogicalKeyboardKey.home
-                      : LogicalKeyboardKey.end,
-                );
-                await d.settle();
-                expect(
-                  projects ? d.h.model.selectedProjectId : tasks.selectedTaskId,
-                  rows[target],
-                );
-                expect(rows[target], isNot(prior));
-                expect(
-                  d.store.reads.where(
-                    (r) => r.scope == (projects ? 'projects' : 'tasks'),
-                  ),
-                  hasLength(expectedReads),
-                  reason: 'Exact navigation reads ${d.store.step}',
-                );
-              case Op.focusEntry:
-                final id = projects
-                    ? d.h.model.selectedProjectId
-                    : tasks.selectedTaskId;
-                await d.focus(
-                  projects ? ViewerRegion.tasks : ViewerRegion.projects,
-                );
-                expect(d.h.list(region).hasListFocus, isFalse);
-                await pressKey(
-                  tester,
-                  projects ? LogicalKeyboardKey.f1 : LogicalKeyboardKey.f2,
-                );
-                await d.settle();
-                expect(d.h.list(region).hasListFocus, isTrue);
-                expect(
-                  projects ? d.h.model.selectedProjectId : tasks.selectedTaskId,
-                  id,
-                );
-              case Op.attachment:
-                final id = tasks.selectedTaskId!;
-                final base = d.store.records[tasks.projectId]![id]!;
-                final updated = base.withAttachmentWrite(
-                  version: base.version + 1,
-                  updatedMs: base.updatedMs + 1,
-                  attachments: base.attachments,
-                );
-                d.store.records[tasks.projectId]![id] = updated;
-                d.store.version++;
-                final epoch = tasks.resultEpoch;
-                final reads = d.store.reads.length;
-                d.store.attachmentRows.putIfAbsent(
-                  tasks.snapshotToken!,
-                  () => {},
-                )[id] = d.store.row(
-                  updated,
-                );
-                d.h.model.applyAttachmentWrite(
-                  tasks.projectId,
-                  updated,
-                  0,
-                  base.version,
-                  historyVisible: false,
-                );
-                await d.settle();
-                expect(
-                  tasks.itemAt(tasks.selectedIndex!)!.version,
-                  base.version + 1,
-                );
-                expect(tasks.resultEpoch, epoch);
-                expect(d.store.reads.length, reads);
-                expect(tasks.selectedTaskId, id);
-              case Op.externalMutation:
-                final id = tasks.selectedTaskId!;
-                final version = d.store.version;
-                d.store.mutate(
-                  tasks.projectId,
-                  id,
-                  title: 'External $seed/$step',
-                );
-                await d.start(d.h.model.refresh());
-                expect(d.store.version, version + 1);
-                expect(d.h.model.detail?.taskId, id);
-                expect(tasks.selectedItem?.title, 'External $seed/$step');
-              case Op.failure:
-                final token = c.snapshotToken;
-                d.store.failure = (r) =>
-                    r.scope == (projects ? 'projects' : 'tasks')
-                    ? const ViewerCliErrorFailure(
-                        code: 'locked',
-                        message: 'scripted',
-                        exitCode: 4,
-                      )
-                    : null;
-                await d.start(c.refresh() as Future<void>);
-                expect(c.refreshFailure, isNotNull);
-                expect(c.snapshotToken, token);
-                expect(
-                  projects ? d.h.model.selectedProjectId : tasks.selectedTaskId,
-                  old.id,
-                );
-                d.store.failure = null;
-                d.store.reads.clear();
-                await d.start(c.retry() as Future<void>);
-                expect(c.refreshFailure, isNull);
-                expectJob(d, projects, old);
-              case Op.projectSwitch:
-                // Saves may have changed last-write ordering since the displayed token.
-                // Establish the latest catalog before choosing positions from the store.
-                await d.start(d.h.model.projectList.refresh());
-                if (d.h.model.projectList.totalCount < 2) {
-                  final p = testProjectItem(2, name: 'Project 002');
-                  d.store.projects.add(p);
-                  d.store.records[p.projectId] = {1: testTaskDetail(1)};
-                  d.store.version++;
-                  await d.start(d.h.model.projectList.refresh());
-                }
-                final id = d.h.model.selectedProjectId;
-                final taskId = d.h.model.tasks!.selectedTaskId;
-                final rows = ordered(d, true);
-                final away = rows.indexOf(id!) == 0 ? 1 : 0;
-                await d.select(ViewerRegion.projects, away);
-                expect(d.h.model.selectedProjectId, isNot(id));
-                await d.select(ViewerRegion.projects, rows.indexOf(id));
-                expect(d.h.model.selectedProjectId, id);
-                expect(d.h.model.tasks!.selectedTaskId, taskId);
-              case Op.interleave:
-                final prior = c.direction;
-                c.setDirection(
-                  prior == SortDirection.ascending
-                      ? SortDirection.descending
-                      : SortDirection.ascending,
-                );
-                await d.pump(75);
-                expect(d.store.activeReads, greaterThan(0));
-                // A newer navigation intent during the job retargets staged rows.
-                final list = d.h.list(region);
-                final selected = c.selectedIndex as int?;
-                if (selected != null && c.totalCount > 1) {
-                  list.goToIndex(selected == 0 ? 1 : 0);
-                  await d.pump(25);
-                } else {
-                  final superseding = c.refresh() as Future<void>;
-                  await d.pump(25);
-                  expect(
-                    d.store.reads.where((r) => r.outcome == 'cancelled'),
-                    isNotEmpty,
-                  );
-                  unawaited(superseding);
-                }
-                final retarget = before(d, projects);
-                await d.settle();
-                expect(c.direction, isNot(prior));
-                expect(
+              final region = projects
+                  ? ViewerRegion.projects
+                  : ViewerRegion.tasks;
+              await d.select(
+                region,
+                random.nextInt(
                   projects
-                      ? d.h.model.selectedProjectId
-                      : d.h.model.tasks!.selectedTaskId,
-                  retarget.id,
+                      ? d.h.model.projectList.totalCount
+                      : tasks.totalCount,
+                ),
+              );
+              tasks = d.h.model.tasks!;
+              if (projects) {
+                if (d.store
+                    .orderedTasks(tasks.projectId, const TaskQuery())
+                    .isEmpty) {
+                  d.store.mutate(tasks.projectId, 1, status: 'todo');
+                }
+                tasks.clearFilters();
+                await d.start(tasks.refresh(userInitiated: false));
+                await d.select(
+                  ViewerRegion.tasks,
+                  random.nextInt(tasks.totalCount),
                 );
-              default:
-                fail('Compound operations run before the generic setup');
+                await d.focus(region);
+              }
+              final dynamic c = projects ? d.h.model.projectList : tasks;
+              d.store.step =
+                  '$seed/$size/${projects ? 'projects' : 'tasks'}/$step:${op.name}';
+              final old = before(d, projects);
+              d.store.reads.clear();
+              switch (op) {
+                case Op.sort:
+                  if (projects) {
+                    final prior = d.h.model.projectList.sort;
+                    d.h.model.projectList.setSort(
+                      prior == ProjectSort.name
+                          ? ProjectSort.lastWrite
+                          : ProjectSort.name,
+                    );
+                    expect(d.h.model.projectList.sort, isNot(prior));
+                  } else {
+                    final prior = tasks.sort;
+                    tasks.setSort(
+                      TaskSort.values[(prior.index + 1) %
+                          TaskSort.values.length],
+                    );
+                    expect(tasks.sort, isNot(prior));
+                  }
+                  await d.settle();
+                  expectJob(d, projects, old);
+                case Op.reverse:
+                  final prior = c.direction;
+                  await pressAlt(tester, LogicalKeyboardKey.keyI);
+                  await d.settle();
+                  expect(c.direction, isNot(prior));
+                  expectJob(d, projects, old);
+                case Op.f5:
+                  await pressKey(tester, LogicalKeyboardKey.f5);
+                  await d.settle();
+                  expect(d.store.reads, isNotEmpty);
+                  expectJob(d, projects, old);
+                  expect(c.selectedIndex, isNotNull);
+                case Op.windowReturn:
+                  // The sampling clock is injected; age the last sample by 31 seconds,
+                  // then send the real lifecycle resume event.
+                  final clock = taskSampleClock;
+                  taskSampleClock = () =>
+                      DateTime.now().millisecondsSinceEpoch - 31000;
+                  await d.start(tasks.refresh(userInitiated: false));
+                  taskSampleClock = clock;
+                  d.store.reads.clear();
+                  tester.binding.handleAppLifecycleStateChanged(
+                    AppLifecycleState.inactive,
+                  );
+                  tester.binding.handleAppLifecycleStateChanged(
+                    AppLifecycleState.resumed,
+                  );
+                  await d.settle();
+                  expect(d.store.reads, isNotEmpty);
+                  expectJob(d, projects, old);
+                case Op.save:
+                  // Alternate an unchanged-position save and a moving,
+                  // filter-removing save through the real editor workflow.
+                  final removes = effective[Op.save]!.isOdd;
+                  tasks.setSort(removes ? TaskSort.updated : TaskSort.id);
+                  await d.settle();
+                  d.store.writer.includeTaskState = true;
+                  final findText = d.h.model.detail!.detail!.body;
+                  d.h.model.detail!.setFindText(findText);
+                  await pressKey(tester, LogicalKeyboardKey.f2);
+                  await d.settle();
+                  await pressKey(tester, LogicalKeyboardKey.f4);
+                  await d.settle();
+                  final id = tasks.selectedTaskId!;
+                  final count = d.store.writer.requests.length;
+                  await tester.enterText(
+                    textFieldWithLabel('Title (Alt+T)'),
+                    'Generated $seed step $step',
+                  );
+                  d.h.model.editor.setField(
+                    EditorField.body,
+                    // Other generated scenarios use body as a match-all query.
+                    // Keep that token while replacing the full old Find text.
+                    'Committed body $seed/$step',
+                  );
+                  if (removes) {
+                    d.h.model.editor.setField(EditorField.status, 'done');
+                  }
+                  final taskOld = before(d, false);
+                  d.store.reads.clear();
+                  d.store.detailRequests.clear();
+                  await pressControl(tester, LogicalKeyboardKey.keyS);
+                  await d.settle();
+                  expect(d.store.writer.requests.length, count + 1);
+                  expect(
+                    d.store.records[tasks.projectId]![id]!.title,
+                    'Generated $seed step $step',
+                  );
+                  expect(d.store.detailRequests, isEmpty);
+                  expect(d.h.model.detail!.findText, findText);
+                  expect(d.h.model.detail!.matchCount, 0);
+                  expect(d.h.model.editor.isEditing, isFalse);
+                  expect(d.h.model.editor.isDirty, isFalse);
+                  expectJob(d, false, taskOld, savedId: id);
+                  d.store.writer.includeTaskState = false;
+                case Op.listStatus:
+                  await d.focus(ViewerRegion.tasks);
+                  // The cached row still owns the write version. A conflicting
+                  // implicit action must not leave a hidden editor after Esc.
+                  final conflictId = tasks.selectedTaskId!;
+                  d.store.mutate(
+                    tasks.projectId,
+                    conflictId,
+                    title: 'External $seed/$step',
+                  );
+                  final priorWrites = d.store.writer.requests.length;
+                  await pressKey(
+                    tester,
+                    d.h.model.editor.base!.status == 'blocked'
+                        ? LogicalKeyboardKey.keyX
+                        : LogicalKeyboardKey.keyB,
+                  );
+                  await d.settle();
+                  expect(find.byType(ViewerConflictDialog), findsOneWidget);
+                  await pressKey(tester, LogicalKeyboardKey.escape);
+                  await d.settle();
+                  expect(d.store.writer.requests.length, priorWrites + 1);
+                  expect(d.h.model.editor.isEditing, isFalse);
+                  expect(d.h.model.editor.isDirty, isFalse);
+                  expect(
+                    d.h.list(ViewerRegion.tasks).focusedRowIndex,
+                    tasks.selectedIndex,
+                  );
+                  await d.start(d.h.model.refresh(userInitiated: false));
+                  final taskOld = before(d, false);
+                  d.store.reads.clear();
+                  final count = d.store.writer.requests.length;
+                  await pressKey(tester, LogicalKeyboardKey.keyD);
+                  await d.settle();
+                  expect(d.store.writer.requests.length, count + 1);
+                  expect(
+                    d.store.records[tasks.projectId]![taskOld.id]!.status,
+                    'done',
+                  );
+                  expectJob(d, false, taskOld);
+                case Op.filter:
+                  d.h.handles(region).filterFocus.requestFocus();
+                  await d.settle();
+                  final unfocused = before(d, projects);
+                  if (projects) {
+                    d.h.model.projectList.setQuery('Project 00');
+                    await d.start(d.h.model.projectList.submitQuery());
+                  } else {
+                    tasks.setQuery('needle');
+                    await d.start(tasks.submitQuery());
+                  }
+                  expect(c.query, isNotEmpty);
+                  expectJob(d, projects, unfocused);
+                case Op.navigation:
+                  // Navigation must be effective even for the one-row fixture.
+                  await run.ensureTwoRows();
+                  final prior = projects
+                      ? d.h.model.selectedProjectId
+                      : tasks.selectedTaskId;
+                  final rows = projects
+                      ? d.store.projectSnapshots[c.snapshotToken]!
+                            .map<Object>((p) => p.projectId)
+                            .toList()
+                      : d.store.taskSnapshots[c.snapshotToken]!
+                            .map<Object>((t) => t.id)
+                            .toList();
+                  final target = rows.first == prior ? rows.length - 1 : 0;
+                  final neighbour = neighbourPage(target, rows.length);
+                  final expectedReads =
+                      (c.isRowReady(target) as bool ? 0 : 1) +
+                      (neighbour != null &&
+                              !(c.isPageCached(neighbour * 100) as bool)
+                          ? 1
+                          : 0);
+                  d.store.reads.clear();
+                  await pressKey(
+                    tester,
+                    target == 0
+                        ? LogicalKeyboardKey.home
+                        : LogicalKeyboardKey.end,
+                  );
+                  await d.settle();
+                  expect(
+                    projects
+                        ? d.h.model.selectedProjectId
+                        : tasks.selectedTaskId,
+                    rows[target],
+                  );
+                  expect(rows[target], isNot(prior));
+                  expect(
+                    d.store.reads.where(
+                      (r) => r.scope == (projects ? 'projects' : 'tasks'),
+                    ),
+                    hasLength(expectedReads),
+                    reason: 'Exact navigation reads ${d.store.step}',
+                  );
+                case Op.focusEntry:
+                  final id = projects
+                      ? d.h.model.selectedProjectId
+                      : tasks.selectedTaskId;
+                  await d.focus(
+                    projects ? ViewerRegion.tasks : ViewerRegion.projects,
+                  );
+                  expect(d.h.list(region).hasListFocus, isFalse);
+                  await pressKey(
+                    tester,
+                    projects ? LogicalKeyboardKey.f1 : LogicalKeyboardKey.f2,
+                  );
+                  await d.settle();
+                  expect(d.h.list(region).hasListFocus, isTrue);
+                  expect(
+                    projects
+                        ? d.h.model.selectedProjectId
+                        : tasks.selectedTaskId,
+                    id,
+                  );
+                case Op.attachment:
+                  final id = tasks.selectedTaskId!;
+                  final base = d.store.records[tasks.projectId]![id]!;
+                  final updated = base.withAttachmentWrite(
+                    version: base.version + 1,
+                    updatedMs: base.updatedMs + 1,
+                    attachments: base.attachments,
+                  );
+                  d.store.records[tasks.projectId]![id] = updated;
+                  d.store.version++;
+                  final epoch = tasks.resultEpoch;
+                  final reads = d.store.reads.length;
+                  d.store.attachmentRows.putIfAbsent(
+                    tasks.snapshotToken!,
+                    () => {},
+                  )[id] = d.store.row(
+                    updated,
+                  );
+                  d.h.model.applyAttachmentWrite(
+                    tasks.projectId,
+                    updated,
+                    0,
+                    base.version,
+                    historyVisible: false,
+                  );
+                  await d.settle();
+                  expect(
+                    tasks.itemAt(tasks.selectedIndex!)!.version,
+                    base.version + 1,
+                  );
+                  expect(tasks.resultEpoch, epoch);
+                  expect(d.store.reads.length, reads);
+                  expect(tasks.selectedTaskId, id);
+                case Op.externalMutation:
+                  final id = tasks.selectedTaskId!;
+                  final version = d.store.version;
+                  d.store.mutate(
+                    tasks.projectId,
+                    id,
+                    title: 'External $seed/$step',
+                  );
+                  await d.start(d.h.model.refresh());
+                  expect(d.store.version, version + 1);
+                  expect(d.h.model.detail?.taskId, id);
+                  expect(tasks.selectedItem?.title, 'External $seed/$step');
+                case Op.failure:
+                  final token = c.snapshotToken;
+                  d.store.failure = (r) =>
+                      r.scope == (projects ? 'projects' : 'tasks')
+                      ? const ViewerCliErrorFailure(
+                          code: 'locked',
+                          message: 'scripted',
+                          exitCode: 4,
+                        )
+                      : null;
+                  await d.start(c.refresh() as Future<void>);
+                  expect(c.refreshFailure, isNotNull);
+                  expect(c.snapshotToken, token);
+                  expect(
+                    projects
+                        ? d.h.model.selectedProjectId
+                        : tasks.selectedTaskId,
+                    old.id,
+                  );
+                  d.store.failure = null;
+                  d.store.reads.clear();
+                  await d.start(c.retry() as Future<void>);
+                  expect(c.refreshFailure, isNull);
+                  expectJob(d, projects, old);
+                case Op.projectSwitch:
+                  // Saves may have changed last-write ordering since the displayed token.
+                  // Establish the latest catalog before choosing positions from the store.
+                  await d.start(d.h.model.projectList.refresh());
+                  if (d.h.model.projectList.totalCount < 2) {
+                    final p = testProjectItem(2, name: 'Project 002');
+                    d.store.projects.add(p);
+                    d.store.records[p.projectId] = {1: testTaskDetail(1)};
+                    d.store.version++;
+                    await d.start(d.h.model.projectList.refresh());
+                  }
+                  final id = d.h.model.selectedProjectId;
+                  final taskId = d.h.model.tasks!.selectedTaskId;
+                  final rows = ordered(d, true);
+                  final away = rows.indexOf(id!) == 0 ? 1 : 0;
+                  await d.select(ViewerRegion.projects, away);
+                  expect(d.h.model.selectedProjectId, isNot(id));
+                  await d.select(ViewerRegion.projects, rows.indexOf(id));
+                  expect(d.h.model.selectedProjectId, id);
+                  expect(d.h.model.tasks!.selectedTaskId, taskId);
+                case Op.interleave:
+                  final prior = c.direction;
+                  c.setDirection(
+                    prior == SortDirection.ascending
+                        ? SortDirection.descending
+                        : SortDirection.ascending,
+                  );
+                  await d.pump(75);
+                  expect(d.store.activeReads, greaterThan(0));
+                  // A newer navigation intent during the job retargets staged rows.
+                  final list = d.h.list(region);
+                  final selected = c.selectedIndex as int?;
+                  if (selected != null && c.totalCount > 1) {
+                    list.goToIndex(selected == 0 ? 1 : 0);
+                    await d.pump(25);
+                  } else {
+                    final superseding = c.refresh() as Future<void>;
+                    await d.pump(25);
+                    expect(
+                      d.store.reads.where((r) => r.outcome == 'cancelled'),
+                      isNotEmpty,
+                    );
+                    unawaited(superseding);
+                  }
+                  final retarget = before(d, projects);
+                  await d.settle();
+                  expect(c.direction, isNot(prior));
+                  expect(
+                    projects
+                        ? d.h.model.selectedProjectId
+                        : d.h.model.tasks!.selectedTaskId,
+                    retarget.id,
+                  );
+                default:
+                  fail('Compound operations run before the generic setup');
+              }
+              effective[op] = effective[op]! + 1;
+              settledInvariants(d);
             }
-            effective[op] = effective[op]! + 1;
-            settledInvariants(d);
-          }
-          for (final count in effective.entries) {
-            expect(
-              count.value,
-              greaterThanOrEqualTo(repeats),
-              reason: 'Every operation effective: ${count.key}',
+            for (final count in effective.entries) {
+              expect(
+                count.value,
+                greaterThanOrEqualTo(repeats),
+                reason: 'Every operation effective: ${count.key}',
+              );
+            }
+            final paged = size > 100;
+            final tasksRun = fullMatrix || !projects;
+            final projectsRun = fullMatrix || projects;
+            for (final mode in [
+              if (tasksRun) ...[
+                'attachment:successful',
+                'attachment:failed',
+                'attachment:failedTwice',
+                'attachment:superseded',
+              ],
+              if (projectsRun) ...['refusal:located', 'refusal:retained'],
+              if (tasksRun) ...[
+                'saved:reverse',
+                'saved:owed',
+                'saved:warningCleared',
+              ],
+              if (fullMatrix) ...[
+                'saved:retry',
+                'saved:filter',
+                'tab:clean:located',
+                'tab:clean:retained',
+                'tab:dirty:located',
+                'tab:dirty:retained',
+              ],
+              if (projectsRun) 'retained:other',
+              if (!projects) 'retained:saved',
+              if (paged) ...[
+                'retained:materialized',
+                if (tasksRun) ...[
+                  if (fullMatrix) 'navigation:loads',
+                  'navigation:fails',
+                  'navigation:recovers',
+                  'navigation:stale',
+                  'navigation:reversed',
+                  'navigation:immediate',
+                ],
+                if (projectsRun) 'refusal:unlocated',
+                if (!projects) 'attachment:inFlightPage',
+              ],
+            ]) {
+              expect(
+                run.modes[mode],
+                isNotNull,
+                reason: 'Mode $mode never ran',
+              );
+            }
+          } catch (e, st) {
+            debugPrint(
+              'FAILING INPUT seed=$seed size=$size projects=$projects count=${ops.length}\n${trace.join('\n')}\n$e\n$st',
+            );
+            rethrow;
+          } finally {
+            await d.close();
+            elapsed.stop();
+            debugPrint(
+              'PROPERTY_RUNTIME seed=$seed size=$size projects=$projects operations=${ops.length} effective=$effective modes=${run.modes} seconds=${elapsed.elapsedMilliseconds / 1000}',
             );
           }
-          final paged = size > 100;
-          final tasksRun = fullMatrix || !projects;
-          final projectsRun = fullMatrix || projects;
-          for (final mode in [
-            if (tasksRun) ...[
-              'attachment:successful',
-              'attachment:failed',
-              'attachment:failedTwice',
-              'attachment:superseded',
-            ],
-            if (projectsRun) ...['refusal:located', 'refusal:retained'],
-            if (tasksRun) ...[
-              'saved:reverse',
-              'saved:owed',
-              'saved:warningCleared',
-            ],
-            if (fullMatrix) ...[
-              'saved:retry',
-              'saved:filter',
-              'tab:clean:located',
-              'tab:clean:retained',
-              'tab:dirty:located',
-              'tab:dirty:retained',
-            ],
-            if (projectsRun) 'retained:other',
-            if (!projects) 'retained:saved',
-            if (paged) ...[
-              'retained:materialized',
-              if (tasksRun) ...[
-                if (fullMatrix) 'navigation:loads',
-                'navigation:fails',
-                'navigation:recovers',
-                'navigation:stale',
-                'navigation:reversed',
-                'navigation:immediate',
-              ],
-              if (projectsRun) 'refusal:unlocated',
-              if (!projects) 'attachment:inFlightPage',
-            ],
-          ]) {
-            expect(run.modes[mode], isNotNull, reason: 'Mode $mode never ran');
-          }
-        } catch (e, st) {
-          debugPrint(
-            'FAILING INPUT seed=$seed size=$size projects=$projects count=${ops.length}\n${trace.join('\n')}\n$e\n$st',
-          );
-          rethrow;
-        } finally {
-          await d.close();
-          elapsed.stop();
-          debugPrint(
-            'PROPERTY_RUNTIME seed=$seed size=$size projects=$projects operations=${ops.length} effective=$effective modes=${run.modes} seconds=${elapsed.elapsedMilliseconds / 1000}',
-          );
-        }
-      });
+        },
+      );
     }
   }
 }

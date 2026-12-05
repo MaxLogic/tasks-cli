@@ -7,6 +7,7 @@ import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/ui/settings_dialog.dart';
 import 'package:tasks_viewer/ui/viewer_motion.dart';
 import 'package:tasks_viewer/ui/commands.dart';
+
 import '../support/viewer_test_support.dart';
 
 void main() {

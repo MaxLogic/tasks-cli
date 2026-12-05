@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,7 @@ import 'package:tasks_viewer/data/cli_client.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
+
 import '../support/viewer_test_support.dart' as support;
 import 'real_cli_attachments_test.dart' as real;
 import 'real_cli_attachment_keyboard_test.dart' as keyboard;
@@ -110,9 +112,8 @@ void main() {
         ))!;
         final source = File('${h.root.path}/paste.log')
           ..writeAsStringSync('fixture');
-        File(
-          '${h.clipboardFixture!.path}/files.json',
-        ).writeAsStringSync(jsonEncode([source.path]));
+        File('${h.clipboardFixture!.path}/files.json')
+            .writeAsStringSync(jsonEncode([source.path]));
         final announcements = await keyboard.mount(tester, h);
         final model = tester
             .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
@@ -169,9 +170,8 @@ void main() {
           ))!;
           final source = File('${h.root.path}/paste.log')
             ..writeAsStringSync('fixture');
-          File(
-            '${h.clipboardFixture!.path}/files.json',
-          ).writeAsStringSync(jsonEncode(text ? [] : [source.path]));
+          File('${h.clipboardFixture!.path}/files.json')
+              .writeAsStringSync(jsonEncode(text ? [] : [source.path]));
           h.dialogs.files = [source.path];
           await tester.runAsync(h.controller.addFiles);
           final announcements = await keyboard.mount(

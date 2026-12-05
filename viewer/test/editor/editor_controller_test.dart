@@ -212,27 +212,24 @@ void main() {
       expect(controller.isDirty, isTrue);
     });
 
-    test(
-      'keeps the bound project and the last task id once the record goes',
-      () {
-        // Characterises the current code: with a project already bound,
-        // observeDetail(null) drops the record while taskId/canonicalTaskId keep
-        // naming the vanished task. The hand-off report calls this out.
-        final harness = editorHarness(detail: editorDetail());
+    test('keeps the bound project and the last task id once the record goes', () {
+      // Characterises the current code: with a project already bound,
+      // observeDetail(null) drops the record while taskId/canonicalTaskId keep
+      // naming the vanished task. The hand-off report calls this out.
+      final harness = editorHarness(detail: editorDetail());
 
-        harness.controller.observeDetail(null);
+      harness.controller.observeDetail(null);
 
-        expect(harness.controller.projectId, editorProjectId);
-        expect(harness.controller.taskId, editorTaskId);
-        expect(harness.controller.canonicalTaskId, 'T-007');
-        expect(harness.controller.base, isNull);
+      expect(harness.controller.projectId, editorProjectId);
+      expect(harness.controller.taskId, editorTaskId);
+      expect(harness.controller.canonicalTaskId, 'T-007');
+      expect(harness.controller.base, isNull);
 
-        // Nothing can reopen the editor without a record.
-        harness.controller.beginEdit();
-        expect(harness.controller.isEditing, isFalse);
-        expect(harness.controller.draft, isNull);
-      },
-    );
+      // Nothing can reopen the editor without a record.
+      harness.controller.beginEdit();
+      expect(harness.controller.isEditing, isFalse);
+      expect(harness.controller.draft, isNull);
+    });
   });
 
   group('beginEdit', () {

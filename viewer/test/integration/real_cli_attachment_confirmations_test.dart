@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,46 +9,42 @@ import 'package:tasks_viewer/data/settings_store.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
+
 import '../support/viewer_test_support.dart' as support;
 import 'real_cli_attachments_test.dart' as real;
 import 'real_cli_attachment_keyboard_test.dart' as keyboard;
 
 void main() {
-  test(
-    'confirmation choices survive the settings wire format and reject wrong types',
-    () {
-      final decoded = decodeSettingsDocument(
+  test('confirmation choices survive the settings wire format and reject wrong types', () {
+    final decoded = decodeSettingsDocument(
+      jsonEncode({
+        'schema_version': 1,
+        'confirmations': {
+          'attachment_paste': false,
+          'attachment_detach': false,
+        },
+      }),
+    );
+    expect(jsonDecode(encodeSettingsDocument(decoded))['confirmations'], {
+      'attachment_paste': false,
+      'attachment_detach': false,
+    });
+    expect(
+      () => decodeSettingsDocument(
         jsonEncode({
           'schema_version': 1,
-          'confirmations': {
-            'attachment_paste': false,
-            'attachment_detach': false,
-          },
+          'confirmations': {'attachment_paste': 'false'},
         }),
-      );
-      expect(jsonDecode(encodeSettingsDocument(decoded))['confirmations'], {
-        'attachment_paste': false,
-        'attachment_detach': false,
-      });
-      expect(
-        () => decodeSettingsDocument(
-          jsonEncode({
-            'schema_version': 1,
-            'confirmations': {'attachment_paste': 'false'},
-          }),
-        ),
-        throwsFormatException,
-      );
-      expect(
-        jsonDecode(
-          encodeSettingsDocument(
-            decodeSettingsDocument('{"schema_version":1}'),
-          ),
-        )['confirmations'],
-        {'attachment_paste': true, 'attachment_detach': true},
-      );
-    },
-  );
+      ),
+      throwsFormatException,
+    );
+    expect(
+      jsonDecode(
+        encodeSettingsDocument(decodeSettingsDocument('{"schema_version":1}')),
+      )['confirmations'],
+      {'attachment_paste': true, 'attachment_detach': true},
+    );
+  });
 
   testWidgets(
     'confirmation checkbox persists skip across restart and Settings re-enables each choice',
@@ -58,9 +55,8 @@ void main() {
       ))!;
       final source = File('${h.root.path}/paste.log')
         ..writeAsStringSync('persisted confirmation fixture');
-      File(
-        '${h.clipboardFixture!.path}/files.json',
-      ).writeAsStringSync(jsonEncode([source.path]));
+      File('${h.clipboardFixture!.path}/files.json')
+          .writeAsStringSync(jsonEncode([source.path]));
       final store = SettingsStore(settingsRoot: h.environment.settingsRoot);
       ViewerSettingsDraft? savedDraft;
       var announcements = await keyboard.mount(
@@ -86,9 +82,8 @@ void main() {
       await support.pressAlt(tester, LogicalKeyboardKey.keyG);
       expect(tester.widget<CheckboxListTile>(skip).value, isTrue);
       expect(
-        Focus.of(
-          tester.element(find.text("Don't show this again (Alt+G)")),
-        ).hasFocus,
+        Focus.of(tester.element(find.text("Don't show this again (Alt+G)")))
+            .hasFocus,
         isTrue,
       );
       await tester.tap(find.text('Cancel (Alt+C)'));
@@ -107,9 +102,7 @@ void main() {
       await tester.pumpAndSettle();
       await real.waitFor(
         tester,
-        () =>
-            announcements.liveRegionText ==
-            'Attached 1 file to ATT-001. Re-enable this confirmation in Settings > Confirmations.',
+        () => announcements.liveRegionText == 'Attached 1 file to ATT-001. Re-enable this confirmation in Settings > Confirmations.',
       );
       await tester.runAsync(() => store.save(savedDraft!));
       await support.pressKey(tester, LogicalKeyboardKey.f3);
@@ -124,9 +117,7 @@ void main() {
       await tester.pumpAndSettle();
       await real.waitFor(
         tester,
-        () =>
-            announcements.liveRegionText ==
-            'Detached paste.log. Re-enable this confirmation in Settings > Confirmations.',
+        () => announcements.liveRegionText == 'Detached paste.log. Re-enable this confirmation in Settings > Confirmations.',
       );
       await tester.runAsync(() => store.save(savedDraft!));
       final loaded = (await tester.runAsync(store.load))!;

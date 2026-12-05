@@ -821,9 +821,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   decoration: BoxDecoration(
                                     border: Border.all(
                                       color: _volumeNode.hasFocus
-                                          ? Theme.of(
-                                              context,
-                                            ).colorScheme.primary
+                                          ? Theme.of(context)
+                                                .colorScheme
+                                                .primary
                                           : Colors.transparent,
                                       width: 3,
                                     ),
@@ -836,12 +836,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                     min: 0,
                                     max: 100,
                                     divisions: 10,
-                                    activeColor: Theme.of(
-                                      context,
-                                    ).colorScheme.primary,
-                                    thumbColor: Theme.of(
-                                      context,
-                                    ).colorScheme.onPrimary,
+                                    activeColor: Theme.of(context)
+                                        .colorScheme
+                                        .primary,
+                                    thumbColor: Theme.of(context)
+                                        .colorScheme
+                                        .onPrimary,
                                     onChanged: (value) =>
                                         _setVolume((value / 10).round() * 10),
                                   ),

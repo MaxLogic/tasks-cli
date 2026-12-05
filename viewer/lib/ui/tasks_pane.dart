@@ -1235,9 +1235,8 @@ class _FiltersButtonLabel extends StatelessWidget {
           const SizedBox(width: ViewerSpace.s),
           Text(
             scope,
-            style: Theme.of(
-              context,
-            ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: colors.onSurfaceVariant),
           ),
         ],
       ),

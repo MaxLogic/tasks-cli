@@ -223,9 +223,8 @@ void main() {
           List<String>.generate(count, (int index) => 'l$index').join(', ');
 
       expect(
-        validateEditorFields(
-          baseFields(labelsText: labels(33)),
-        ).errors[EditorField.labels],
+        validateEditorFields(baseFields(labelsText: labels(33)))
+            .errors[EditorField.labels],
         contains('32'),
       );
       expect(

@@ -2,10 +2,14 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+
 import 'viewer_icons.dart';
 import 'viewer_motion.dart';
+
 import 'package:flutter/services.dart';
+
 import '../data/models.dart';
 import 'attachment_dialogs.dart' show AttachmentDialogFrame;
 

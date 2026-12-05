@@ -1,6 +1,7 @@
 // Material glyphs are decorative; audit the actual rendered action surfaces.
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,7 @@ import 'package:tasks_viewer/ui/attachment_preview_dialog.dart';
 import 'package:tasks_viewer/ui/editor_dialogs.dart';
 import 'package:tasks_viewer/ui/viewer_icons.dart';
 import 'package:tasks_viewer/ui/settings_dialog.dart';
+
 import '../attachments/attachment_contract_test.dart' as att;
 import '../details/details_pane_test.dart' show pumpTaskDetails;
 import '../helpers/semantics_audit.dart';

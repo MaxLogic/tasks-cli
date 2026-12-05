@@ -8,6 +8,7 @@ library;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+
 import 'viewer_icons.dart';
 
 import '../data/models.dart';
@@ -207,9 +208,8 @@ class ViewerStatusLine extends StatelessWidget {
 
   /// Height of this line at [width], count and detail both wrapped.
   double heightFor(BuildContext context, double width) {
-    final style = DefaultTextStyle.of(
-      context,
-    ).style.merge(Theme.of(context).textTheme.bodySmall);
+    final style = DefaultTextStyle.of(context).style
+        .merge(Theme.of(context).textTheme.bodySmall);
     double measure(String value) {
       final painter = TextPainter(
         text: TextSpan(text: value, style: style),

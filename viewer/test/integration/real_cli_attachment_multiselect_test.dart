@@ -103,8 +103,7 @@ void main() {
       expect(
         detail.version,
         4,
-        reason:
-            'One version increment per batch, then the skipped-confirmation detach',
+        reason: 'One version increment per batch, then the skipped-confirmation detach',
       );
       expect(detail.attachments, isEmpty);
       await tester.pumpWidget(const SizedBox());

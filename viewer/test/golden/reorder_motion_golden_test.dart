@@ -3,6 +3,7 @@ library;
 
 import 'dart:io';
 import 'dart:ui' show Tristate;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +17,7 @@ import 'package:tasks_viewer/ui/projects_pane.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/tasks_pane.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
+
 import '../support/viewer_test_support.dart';
 
 const _baseline = String.fromEnvironment(

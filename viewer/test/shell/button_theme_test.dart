@@ -97,9 +97,9 @@ void main() {
             .first;
         final icon = find.descendant(of: button, matching: find.byType(Icon));
         final foreground = IconTheme.of(tester.element(icon)).color!;
-        final textColour = DefaultTextStyle.of(
-          tester.element(find.text(label)),
-        ).style.color;
+        final textColour = DefaultTextStyle.of(tester.element(find.text(label)))
+            .style
+            .color;
         expect(foreground, textColour);
         expect(tester.widget<Icon>(icon).semanticLabel, isNull);
         final material = tester.widget<Material>(

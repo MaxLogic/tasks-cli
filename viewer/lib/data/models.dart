@@ -1676,17 +1676,18 @@ final class TaskDetail {
         for (var index = 0; index < rawDeps.length; index++)
           _requireIntValue(rawDeps[index], '$path.deps[$index]'),
       ]),
-      dependencySummaries:
-          List<DependencySummary>.unmodifiable(<DependencySummary>[
-            for (var index = 0; index < rawSummaries.length; index++)
-              DependencySummary.fromJson(
-                _requireObject(
-                  rawSummaries[index],
-                  '$path.dependency_summaries[$index]',
-                ),
-                path: '$path.dependency_summaries[$index]',
+      dependencySummaries: List<DependencySummary>.unmodifiable(
+        <DependencySummary>[
+          for (var index = 0; index < rawSummaries.length; index++)
+            DependencySummary.fromJson(
+              _requireObject(
+                rawSummaries[index],
+                '$path.dependency_summaries[$index]',
               ),
-          ]),
+              path: '$path.dependency_summaries[$index]',
+            ),
+        ],
+      ),
       ruleVersion: _requireInt(json, 'rule_version', path),
       rules: _requireString(json, 'rules', path),
       createdMs: _requireInt(json, 'created_ms', path),

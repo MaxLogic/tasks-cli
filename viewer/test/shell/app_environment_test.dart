@@ -46,13 +46,12 @@ void main() {
 
   test('discovery does not claim paths that are absent', () {
     final environment =
-        ViewerEnvironment.fromLaunchArgs(
-          const ViewerLaunchArgs(),
-        ).withDiscoveredDefaults(
-          standardDataRoot: r'C:\missing-store',
-          bundledTasksExe: r'C:\missing\tasks.exe',
-          fileExists: (_) => false,
-        );
+        ViewerEnvironment.fromLaunchArgs(const ViewerLaunchArgs())
+            .withDiscoveredDefaults(
+              standardDataRoot: r'C:\missing-store',
+              bundledTasksExe: r'C:\missing\tasks.exe',
+              fileExists: (_) => false,
+            );
 
     expect(environment.dataRoot, isNull);
     expect(environment.tasksExe, isNull);

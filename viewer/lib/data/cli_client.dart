@@ -1050,8 +1050,7 @@ class ViewerCliClient
     if (!_pendingReceipts.any((item) => item.requestId == requestId)) {
       throw const ViewerCliErrorFailure(
         code: 'write_not_dispatched',
-        message:
-            'The original CLI exited without retaining a request. The draft is preserved.',
+        message: 'The original CLI exited without retaining a request. The draft is preserved.',
         exitCode: 6,
       );
     }

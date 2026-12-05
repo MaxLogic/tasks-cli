@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/ui/accessible_virtual_list.dart';
 import 'package:tasks_viewer/ui/tasks_pane.dart';
 import 'package:tasks_viewer/ui/viewer_motion.dart';
+
 import '../details/details_pane_test.dart' show pumpTaskDetails;
 import '../support/viewer_test_support.dart';
 

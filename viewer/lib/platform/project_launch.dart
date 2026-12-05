@@ -1,8 +1,10 @@
 import 'dart:io';
 
 /// Starts a desktop application without putting a project path through a shell.
-typedef ProjectProcessStart =
-    Future<void> Function(String executable, List<String> arguments);
+typedef ProjectProcessStart = Future<void> Function(
+  String executable,
+  List<String> arguments,
+);
 
 enum ProjectLaunchTarget { explorer, alacritty, terminal }
 

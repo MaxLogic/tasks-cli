@@ -392,9 +392,8 @@ void main() {
       expect(resolution.executable, isNull);
       expect(resolution.attemptedPaths.length, 2);
       expect(
-        const ViewerExecutableNotFoundFailure(<String>[
-          r'C:\a\tasks.exe',
-        ]).message,
+        const ViewerExecutableNotFoundFailure(<String>[r'C:\a\tasks.exe'])
+            .message,
         contains('never searches PATH'),
       );
     });
@@ -547,9 +546,9 @@ void main() {
           '-',
         ]);
         expect(dataLaunch.handle.stdinClosed, isTrue);
-        final sent =
-            jsonDecode(utf8.decode(dataLaunch.handle.stdinBytes))
-                as Map<String, Object?>;
+        final sent = jsonDecode(
+          utf8.decode(dataLaunch.handle.stdinBytes),
+        ) as Map<String, Object?>;
         expect(sent, <String, Object?>{
           'query': 'Żółć',
           'state': 'all',
@@ -1095,9 +1094,9 @@ void main() {
         '-',
       ]);
       expect(launch.handle.stdinClosed, isTrue);
-      final sent =
-          jsonDecode(utf8.decode(launch.handle.stdinBytes))
-              as Map<String, Object?>;
+      final sent = jsonDecode(
+        utf8.decode(launch.handle.stdinBytes),
+      ) as Map<String, Object?>;
       expect(sent, <String, Object?>{
         'query': 'parser',
         'scope': 'all',

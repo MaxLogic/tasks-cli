@@ -5,6 +5,7 @@ import 'package:tasks_viewer/app.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/data/settings_store.dart';
 import 'package:tasks_viewer/ui/pane_splitter.dart';
+
 import '../support/viewer_test_support.dart';
 
 void main() {

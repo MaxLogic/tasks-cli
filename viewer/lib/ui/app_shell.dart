@@ -312,8 +312,10 @@ class ViewerWorkspace {
 }
 
 /// Builds the panes for the current shell.
-typedef WorkspaceBuilder =
-    ViewerWorkspace Function(BuildContext context, ViewerShellApi api);
+typedef WorkspaceBuilder = ViewerWorkspace Function(
+  BuildContext context,
+  ViewerShellApi api,
+);
 
 /// The application window: toolbar, region scopes, panes and status region.
 class ViewerShell extends StatefulWidget {

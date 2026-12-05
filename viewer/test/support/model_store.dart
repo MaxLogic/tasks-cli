@@ -4,8 +4,10 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/data/editor_models.dart';
+
 import 'viewer_test_support.dart';
 
 String modelFold(String value) =>
@@ -218,9 +220,8 @@ class ModelStore extends FakeWorkspaceReads {
           (p) =>
               _projectMatches(p, q.state) &&
               (search.isEmpty ||
-                  modelFold(
-                    '${p.projectId} ${p.name} ${p.roots.join(' ')}',
-                  ).contains(search)),
+                  modelFold('${p.projectId} ${p.name} ${p.roots.join(' ')}')
+                      .contains(search)),
         )
         .toList();
     rows.sort((a, b) {

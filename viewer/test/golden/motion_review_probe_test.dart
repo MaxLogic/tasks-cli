@@ -1,5 +1,6 @@
 // Opt-in review screenshots; no checked-in reference images.
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,7 @@ import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
 import 'package:tasks_viewer/ui/viewer_motion.dart';
+
 import '../support/viewer_test_support.dart';
 
 const _out = String.fromEnvironment('TASKS_VIEWER_MOTION_RENDER_ROOT');
@@ -60,8 +62,7 @@ void main() {
             1: testTaskDetail(
               1,
               title: 'Button icons and transitions',
-              body:
-                  'Use the keyboard to find a project, read its tasks, and edit a task.\n\nAnimations follow Windows. Focus and announcements take effect immediately.\n\nThis is synthetic review data.',
+              body: 'Use the keyboard to find a project, read its tasks, and edit a task.\n\nAnimations follow Windows. Focus and announcements take effect immediately.\n\nThis is synthetic review data.',
               rules:
                   '# Viewer rules\nPreserve names, focus and stored task data.',
             ),

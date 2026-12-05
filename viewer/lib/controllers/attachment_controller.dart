@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+
 import '../data/cli_client.dart';
 import '../data/models.dart';
 import '../platform/file_dialogs.dart';

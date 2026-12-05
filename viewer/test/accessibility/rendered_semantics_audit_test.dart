@@ -70,9 +70,9 @@ void main() {
         ),
       );
 
-      final problems = auditRenderedSemantics(
-        tester,
-      ).map((failure) => failure.problem).toList();
+      final problems = auditRenderedSemantics(tester)
+          .map((failure) => failure.problem)
+          .toList();
       expect(problems, contains('enabled button or link has no tap action'));
       expect(problems, contains('interactive control has no accessible name'));
       expect(

@@ -9,6 +9,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
+
 import 'platform/motion_preference.dart';
 
 import 'app_environment.dart';

@@ -7,6 +7,7 @@ library;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+
 import '../data/models.dart';
 
 /// Where a binding is active. Only the focused scope resolves its access keys.
@@ -885,8 +886,7 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     scope: CommandScope.details,
     group: HelpGroup.details,
     label: 'Paste attachments',
-    description:
-        'Attach clipboard images or files from any task details tab. Editable fields and dialogs keep native paste.',
+    description: 'Attach clipboard images or files from any task details tab. Editable fields and dialogs keep native paste.',
     activators: <ShortcutActivator>[_pasteKey],
   ),
   for (final entry in <String, (String, LogicalKeyboardKey)>{
@@ -910,10 +910,8 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     scope: CommandScope.details,
     group: HelpGroup.details,
     label: 'Attachment preview and paste',
-    shortcutText:
-        'Ctrl+V; Ctrl+click; Shift+click/arrows/Home/End/PageUp/PageDown; Ctrl+Up/Down; Ctrl+Space; Ctrl+A; Delete; Enter; Ctrl+Plus/Minus; Ctrl+0/1; arrows; Alt+H/T',
-    description:
-        'Ctrl+V attaches images or files from the task list or any task details tab. Editable fields and dialogs keep native paste. On attachments, Ctrl+click toggles selection, Shift+click or Shift+arrows/Home/End/PageUp/PageDown selects a range, and Ctrl+Shift adds the range to the selection. Ctrl+Up/Down moves focus without selecting. Ctrl+Space toggles the focused row and Ctrl+A selects all. A check marks selected files; an arrow marks the View/Save as target, even when the list loses focus. Delete or Alt+X detaches all selected files with one confirmation. View, double-click and Save as use the focused row. In image preview zoom, fit/actual size and pan. In text preview read Head or Tail. Escape or Alt+C closes a preview.',
+    shortcutText: 'Ctrl+V; Ctrl+click; Shift+click/arrows/Home/End/PageUp/PageDown; Ctrl+Up/Down; Ctrl+Space; Ctrl+A; Delete; Enter; Ctrl+Plus/Minus; Ctrl+0/1; arrows; Alt+H/T',
+    description: 'Ctrl+V attaches images or files from the task list or any task details tab. Editable fields and dialogs keep native paste. On attachments, Ctrl+click toggles selection, Shift+click or Shift+arrows/Home/End/PageUp/PageDown selects a range, and Ctrl+Shift adds the range to the selection. Ctrl+Up/Down moves focus without selecting. Ctrl+Space toggles the focused row and Ctrl+A selects all. A check marks selected files; an arrow marks the View/Save as target, even when the list loses focus. Delete or Alt+X detaches all selected files with one confirmation. View, double-click and Save as use the focused row. In image preview zoom, fit/actual size and pan. In text preview read Head or Tail. Escape or Alt+C closes a preview.',
   ),
   // ---------------------------------------------------------------- editor
   CommandSpec(
@@ -1061,8 +1059,7 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     scope: CommandScope.settings,
     group: HelpGroup.dialogs,
     label: 'Confirmations',
-    description:
-        'Focus the confirmation checkboxes. Tab moves between choices; Space toggles whether each confirmation is shown.',
+    description: 'Focus the confirmation checkboxes. Tab moves between choices; Space toggles whether each confirmation is shown.',
     activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyF)],
   ),
   for (final scope in [
@@ -1074,8 +1071,7 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
       scope: scope,
       group: HelpGroup.dialogs,
       label: "Don't show this again",
-      description:
-          'Toggle whether this confirmation is skipped next time. The choice is saved only when accepting the action.',
+      description: 'Toggle whether this confirmation is skipped next time. The choice is saved only when accepting the action.',
       activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyG)],
     ),
   CommandSpec(

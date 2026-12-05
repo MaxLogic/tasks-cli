@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,7 @@ import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/platform/file_dialogs.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 import 'package:tasks_viewer/ui/attachment_preview_dialog.dart';
+
 import '../data/cli_client_test.dart' as transport;
 import '../support/viewer_test_support.dart' as support;
 import 'attachment_contract_test.dart' as att;

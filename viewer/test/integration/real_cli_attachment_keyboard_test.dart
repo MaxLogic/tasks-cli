@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,7 @@ import 'package:tasks_viewer/ui/commands.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/settings_dialog.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
+
 import '../support/viewer_test_support.dart' as support;
 import 'real_cli_attachments_test.dart' as real;
 
@@ -33,9 +35,8 @@ void main() {
       ))!;
       final source = File('${h.root.path}/paste.png')
         ..writeAsBytesSync(base64Decode(real.png));
-      File(
-        '${h.clipboardFixture!.path}/files.json',
-      ).writeAsStringSync(jsonEncode([source.path]));
+      File('${h.clipboardFixture!.path}/files.json')
+          .writeAsStringSync(jsonEncode([source.path]));
       final announcements = await mount(tester, h);
       if (location == 'tasks') {
         await support.pressKey(tester, LogicalKeyboardKey.f2);
@@ -101,9 +102,8 @@ void main() {
       ))!;
       final source = File('${h.root.path}/paste.log')
         ..writeAsStringSync('clipboard fixture');
-      File(
-        '${h.clipboardFixture!.path}/files.json',
-      ).writeAsStringSync(jsonEncode([source.path]));
+      File('${h.clipboardFixture!.path}/files.json')
+          .writeAsStringSync(jsonEncode([source.path]));
       h.dialogs.files = [source.path];
       await tester.runAsync(h.controller.addFiles);
       await mount(tester, h);

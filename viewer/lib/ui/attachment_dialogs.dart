@@ -1,6 +1,8 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import '../controllers/attachment_controller.dart';
 import '../controllers/editor_controller.dart';
 import '../data/models.dart';
@@ -441,11 +443,9 @@ class AttachmentPanelState extends State<AttachmentPanel> {
                 ),
               ),
               Tooltip(
-                message:
-                    'Detach selected attachments (Delete on the attachment list)',
+                message: 'Detach selected attachments (Delete on the attachment list)',
                 child: Semantics(
-                  hint:
-                      'Delete also detaches the selected attachments from the list',
+                  hint: 'Delete also detaches the selected attachments from the list',
                   child: TextButton.icon(
                     onPressed: detach,
                     icon: const Icon(ViewerIcons.detach),
@@ -487,10 +487,8 @@ class AttachmentPanelState extends State<AttachmentPanel> {
                   epoch: c.task.attachments,
                 ),
                 itemExtent: 64,
-                listLabel:
-                    'Attachments (Alt+A). Delete detaches the selected attachments',
-                emptyLabel:
-                    'No attachments. Add files (Alt+F) or paste an image or files (Ctrl+V).',
+                listLabel: 'Attachments (Alt+A). Delete detaches the selected attachments',
+                emptyLabel: 'No attachments. Add files (Alt+F) or paste an image or files (Ctrl+V).',
                 itemKeyBuilder: (i) => ValueKey(c.task.attachments[i].id),
                 rowSemanticsBuilder: (i) => AccessibleRowSemantics(
                   label: rowLabel(context, c.task.attachments[i]),

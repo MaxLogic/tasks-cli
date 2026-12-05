@@ -188,54 +188,59 @@ void main() {
     expect(client.pendingReceipts, isEmpty);
     editor.dispose();
   });
-  test('confirmed reconciliation retries only the failed detail read', () async {
-    final launcher = _Launcher();
-    final client = await _client(launcher);
-    final editor = ViewerEditorController(writer: client, detailReader: client);
-    final base = TaskDetail.fromJson(
-      (jsonDecode(fixture.showDocument()) as Map<String, dynamic>)['data']
-          as Map<String, dynamic>,
-    );
-    editor.observeDetail(base, projectId: fixture.projectUuid);
-    editor.beginEdit();
-    editor.setField(EditorField.title, 'Changed');
-    launcher.replies.add(_Reply(_update(id: 99)));
-    await editor.save();
-    launcher.replies
-      ..add(_Reply(_update()))
-      ..add(const _Reply('', render: _ack))
-      ..add(
-        const _Reply(
-          '',
-          exit: 5,
-          stderr:
-              '{"schema_version":1,"error":{"code":"service_unavailable","message":"Outage"}}',
-        ),
+  test(
+    'confirmed reconciliation retries only the failed detail read',
+    () async {
+      final launcher = _Launcher();
+      final client = await _client(launcher);
+      final editor = ViewerEditorController(
+        writer: client,
+        detailReader: client,
       );
-    expect(
-      (await editor.retryReconciliation()).outcome,
-      EditorSaveOutcome.failed,
-    );
-    expect(editor.isAwaitingReconciliation, isTrue);
-    expect(client.pendingReceipts, isEmpty);
-    final fresh =
-        jsonDecode(fixture.showDocument(title: 'Changed'))
-            as Map<String, dynamic>;
-    (fresh['data'] as Map<String, dynamic>)['version'] = 8;
-    launcher.replies.add(_Reply(jsonEncode(fresh)));
-    expect(
-      (await editor.retryReconciliation()).outcome,
-      EditorSaveOutcome.reconciled,
-    );
-    expect(
-      launcher.launches
-          .where((launch) => launch.arguments.contains('reconcile'))
-          .length,
-      1,
-    );
-    expect(editor.isEditing, isFalse);
-    editor.dispose();
-  });
+      final base = TaskDetail.fromJson(
+        (jsonDecode(fixture.showDocument()) as Map<String, dynamic>)['data']
+            as Map<String, dynamic>,
+      );
+      editor.observeDetail(base, projectId: fixture.projectUuid);
+      editor.beginEdit();
+      editor.setField(EditorField.title, 'Changed');
+      launcher.replies.add(_Reply(_update(id: 99)));
+      await editor.save();
+      launcher.replies
+        ..add(_Reply(_update()))
+        ..add(const _Reply('', render: _ack))
+        ..add(
+          const _Reply(
+            '',
+            exit: 5,
+            stderr: '{"schema_version":1,"error":{"code":"service_unavailable","message":"Outage"}}',
+          ),
+        );
+      expect(
+        (await editor.retryReconciliation()).outcome,
+        EditorSaveOutcome.failed,
+      );
+      expect(editor.isAwaitingReconciliation, isTrue);
+      expect(client.pendingReceipts, isEmpty);
+      final fresh = jsonDecode(
+        fixture.showDocument(title: 'Changed'),
+      ) as Map<String, dynamic>;
+      (fresh['data'] as Map<String, dynamic>)['version'] = 8;
+      launcher.replies.add(_Reply(jsonEncode(fresh)));
+      expect(
+        (await editor.retryReconciliation()).outcome,
+        EditorSaveOutcome.reconciled,
+      );
+      expect(
+        launcher.launches
+            .where((launch) => launch.arguments.contains('reconcile'))
+            .length,
+        1,
+      );
+      expect(editor.isEditing, isFalse);
+      editor.dispose();
+    },
+  );
   test('completed preflight outage leaves no false pending write', () async {
     final launcher = _Launcher();
     final client = await _client(launcher);
@@ -244,8 +249,7 @@ void main() {
         const _Reply(
           '',
           exit: 5,
-          stderr:
-              '{"schema_version":1,"error":{"code":"service_unavailable","message":"Service unavailable"}}',
+          stderr: '{"schema_version":1,"error":{"code":"service_unavailable","message":"Service unavailable"}}',
         ),
       )
       ..add(_Reply(_recovery(const [])));
@@ -339,9 +343,9 @@ void main() {
         ..add(const _Reply('', render: _ack));
       final result = await client.updateTask(fixture.projectUuid, _request());
       expect(result.version, 8);
-      final request =
-          jsonDecode(utf8.decode(launcher.launches[2].handle.stdinBytes))
-              as Map<String, dynamic>;
+      final request = jsonDecode(
+        utf8.decode(launcher.launches[2].handle.stdinBytes),
+      ) as Map<String, dynamic>;
       final id = request['request_id'] as String;
       expect(
         id,
@@ -400,50 +404,44 @@ void main() {
     expect(client.pendingReceipts, isEmpty);
   });
 
-  test(
-    'a timed-out preflight waits for process exit before clearing absent evidence',
-    () async {
-      final launcher = _Launcher();
-      final client = await _client(
-        launcher,
-        readTimeout: const Duration(milliseconds: 25),
-      );
-      final editor = ViewerEditorController(
-        writer: client,
-        detailReader: client,
-      );
-      final base = TaskDetail.fromJson(
-        (jsonDecode(fixture.showDocument()) as Map<String, dynamic>)['data']
-            as Map<String, dynamic>,
-      );
-      editor.observeDetail(base, projectId: fixture.projectUuid);
-      editor.beginEdit();
-      editor.setField(EditorField.title, 'Changed');
-      launcher.replies.add(const _Reply('', delayed: true));
-      await editor.save();
-      final original = launcher.launches.last.handle as _DelayedHandle;
-      expect(editor.isAwaitingReconciliation, isTrue);
-      final early = await editor.retryReconciliation();
-      expect(early.message, contains('still running'));
-      expect(editor.isAwaitingReconciliation, isTrue);
-      expect(original.killCount, 0);
-      original.ended.complete(5);
-      await Future<void>.delayed(Duration.zero);
-      launcher.replies
-        ..add(_Reply(_recovery(const [])))
-        ..add(_Reply(fixture.showDocument()));
-      await editor.retryReconciliation();
-      expect(editor.isAwaitingReconciliation, isFalse);
-      expect(editor.draft!.title, 'Changed');
-      expect(editor.saveEnabled, isTrue);
-      expect(client.pendingReceipts, isEmpty);
-      expect(
-        launcher.launches.where((p) => p.arguments.contains('reconcile')),
-        isEmpty,
-      );
-      editor.dispose();
-    },
-  );
+  test('a timed-out preflight waits for process exit before clearing absent evidence', () async {
+    final launcher = _Launcher();
+    final client = await _client(
+      launcher,
+      readTimeout: const Duration(milliseconds: 25),
+    );
+    final editor = ViewerEditorController(writer: client, detailReader: client);
+    final base = TaskDetail.fromJson(
+      (jsonDecode(fixture.showDocument()) as Map<String, dynamic>)['data']
+          as Map<String, dynamic>,
+    );
+    editor.observeDetail(base, projectId: fixture.projectUuid);
+    editor.beginEdit();
+    editor.setField(EditorField.title, 'Changed');
+    launcher.replies.add(const _Reply('', delayed: true));
+    await editor.save();
+    final original = launcher.launches.last.handle as _DelayedHandle;
+    expect(editor.isAwaitingReconciliation, isTrue);
+    final early = await editor.retryReconciliation();
+    expect(early.message, contains('still running'));
+    expect(editor.isAwaitingReconciliation, isTrue);
+    expect(original.killCount, 0);
+    original.ended.complete(5);
+    await Future<void>.delayed(Duration.zero);
+    launcher.replies
+      ..add(_Reply(_recovery(const [])))
+      ..add(_Reply(fixture.showDocument()));
+    await editor.retryReconciliation();
+    expect(editor.isAwaitingReconciliation, isFalse);
+    expect(editor.draft!.title, 'Changed');
+    expect(editor.saveEnabled, isTrue);
+    expect(client.pendingReceipts, isEmpty);
+    expect(
+      launcher.launches.where((p) => p.arguments.contains('reconcile')),
+      isEmpty,
+    );
+    editor.dispose();
+  });
 
   test(
     'a timed-out dispatched write checks its receipt after original exit',
@@ -620,56 +618,52 @@ void main() {
   );
 
   for (final freshReadFails in [false, true]) {
-    test(
-      'refusal punctuation composes with fresh read failure=$freshReadFails',
-      () async {
-        final launcher = _Launcher();
-        final client = await _client(launcher);
-        final editor = ViewerEditorController(
-          writer: client,
-          detailReader: client,
-        );
-        addTearDown(editor.dispose);
-        final document =
-            jsonDecode(fixture.showDocument()) as Map<String, dynamic>;
-        editor.observeDetail(
-          TaskDetail.fromJson(document['data'] as Map<String, dynamic>),
-          projectId: fixture.projectUuid,
-        );
-        editor.beginEdit();
-        editor.setField(EditorField.title, 'Changed');
-        launcher.replies.add(_Reply(_update(id: 99)));
-        await editor.save();
-        document['data']['version'] = 8;
-        launcher.replies
-          ..add(
-            const _Reply(
-              '',
-              stderr:
-                  '{"error":{"code":"validation","message":"Original refusal"}}',
-              exit: 2,
-            ),
-          )
-          ..add(const _Reply('', render: _ack))
-          ..add(
-            freshReadFails
-                ? const _Reply(
-                    '',
-                    stderr:
-                        '{"error":{"code":"authentication","message":"Read refused"}}',
-                    exit: 5,
-                  )
-                : _Reply(jsonEncode(document)),
-          );
-        final result = await editor.retryReconciliation();
-        expect(
-          result.message,
+    test('refusal punctuation composes with fresh read failure=$freshReadFails', () async {
+      final launcher = _Launcher();
+      final client = await _client(launcher);
+      final editor = ViewerEditorController(
+        writer: client,
+        detailReader: client,
+      );
+      addTearDown(editor.dispose);
+      final document =
+          jsonDecode(fixture.showDocument()) as Map<String, dynamic>;
+      editor.observeDetail(
+        TaskDetail.fromJson(document['data'] as Map<String, dynamic>),
+        projectId: fixture.projectUuid,
+      );
+      editor.beginEdit();
+      editor.setField(EditorField.title, 'Changed');
+      launcher.replies.add(_Reply(_update(id: 99)));
+      await editor.save();
+      document['data']['version'] = 8;
+      launcher.replies
+        ..add(
+          const _Reply(
+            '',
+            stderr:
+                '{"error":{"code":"validation","message":"Original refusal"}}',
+            exit: 2,
+          ),
+        )
+        ..add(const _Reply('', render: _ack))
+        ..add(
           freshReadFails
-              ? 'The pending change was refused: Original refusal. Error code: validation. Could not read the current task: Read refused. Error code: authentication.'
-              : 'The pending change was refused: Original refusal. Error code: validation. The task also changed in the store.',
+              ? const _Reply(
+                  '',
+                  stderr: '{"error":{"code":"authentication","message":"Read refused"}}',
+                  exit: 5,
+                )
+              : _Reply(jsonEncode(document)),
         );
-      },
-    );
+      final result = await editor.retryReconciliation();
+      expect(
+        result.message,
+        freshReadFails
+            ? 'The pending change was refused: Original refusal. Error code: validation. Could not read the current task: Read refused. Error code: authentication.'
+            : 'The pending change was refused: Original refusal. Error code: validation. The task also changed in the store.',
+      );
+    });
   }
 
   test(
@@ -725,9 +719,9 @@ void main() {
       editor.setField(EditorField.title, 'Changed');
       launcher.replies.add(_Reply(_update(id: 99)));
       await editor.save();
-      final fresh =
-          jsonDecode(fixture.showDocument(title: 'Changed'))
-              as Map<String, dynamic>;
+      final fresh = jsonDecode(
+        fixture.showDocument(title: 'Changed'),
+      ) as Map<String, dynamic>;
       (fresh['data'] as Map<String, dynamic>)['version'] = 8;
       launcher.replies
         ..add(_Reply(_update()))

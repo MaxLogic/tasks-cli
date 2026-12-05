@@ -114,16 +114,17 @@ class HistoryRequest {
   final int? event;
 }
 
-typedef DetailResponder =
-    Future<TaskDetail> Function(String projectId, int taskId);
-typedef HistoryResponder =
-    Future<TaskHistoryPage> Function(
-      String projectId,
-      int taskId, {
-      int? after,
-      required int limit,
-      int? event,
-    });
+typedef DetailResponder = Future<TaskDetail> Function(
+  String projectId,
+  int taskId,
+);
+typedef HistoryResponder = Future<TaskHistoryPage> Function(
+  String projectId,
+  int taskId, {
+  int? after,
+  required int limit,
+  int? event,
+});
 
 /// Records every request and answers from the responders.
 ///
@@ -716,9 +717,13 @@ void main() {
     test('switching tasks clears the open event', () async {
       final reader = FakeDetailReader(
         detailResponder: (projectId, taskId) async => detailFor(taskId),
-        historyResponder:
-            (projectId, taskId, {after, required limit, event}) async =>
-                historyPage(<HistoryEvent>[historyEvent(event ?? 1)]),
+        historyResponder: (
+          projectId,
+          taskId, {
+          after,
+          required limit,
+          event,
+        }) async => historyPage(<HistoryEvent>[historyEvent(event ?? 1)]),
       );
       final controller = buildDetailController(reader);
       addTearDown(controller.dispose);

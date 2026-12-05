@@ -223,62 +223,58 @@ void main() {
       },
     );
 
-    test(
-      'stages native minidumps before native init in ask mode and uploads only on approval',
-      () async {
-        final runDir = Directory(
-          joinViewerPath(
-            joinViewerPath(root.path, 'sentry-native'),
-            'abc123.run',
-          ),
-        )..createSync(recursive: true);
-        final dumpFile = File(joinViewerPath(runDir.path, 'crash-1.dmp'))
-          ..writeAsBytesSync(<int>[0x4D, 0x44, 0x4D, 0x50, 1, 2, 3, 4]);
+    test('stages native minidumps before native init in ask mode and uploads only on approval', () async {
+      final runDir = Directory(
+        joinViewerPath(
+          joinViewerPath(root.path, 'sentry-native'),
+          'abc123.run',
+        ),
+      )..createSync(recursive: true);
+      final dumpFile = File(joinViewerPath(runDir.path, 'crash-1.dmp'))
+        ..writeAsBytesSync(<int>[0x4D, 0x44, 0x4D, 0x50, 1, 2, 3, 4]);
 
-        final reporter = ViewerCrashReporter(
-          settingsRoot: root.path,
-          initialMode: ViewerCrashReportingMode.ask,
-          enabledForLaunch: true,
-          dsn: _sampleDsn,
-          release: 'tasks-viewer@0.1.0+abc123',
-          backend: backend,
-          environment: const <String, String>{},
-        );
+      final reporter = ViewerCrashReporter(
+        settingsRoot: root.path,
+        initialMode: ViewerCrashReportingMode.ask,
+        enabledForLaunch: true,
+        dsn: _sampleDsn,
+        release: 'tasks-viewer@0.1.0+abc123',
+        backend: backend,
+        environment: const <String, String>{},
+      );
 
-        await reporter.initialize();
+      await reporter.initialize();
 
-        expect(backend.initCalls, 1);
-        expect(
-          backend.filesInNativeDbAtInit.where((p) => p.endsWith('.dmp')),
-          isEmpty,
-          reason:
-              'Minidump must be staged out of sentry-native before native init',
-        );
-        expect(dumpFile.existsSync(), isFalse);
-        expect(reporter.pendingReports, hasLength(1));
-        final pending = reporter.pendingReports.single;
-        expect(pending.kind, PendingCrashKind.nativeMinidump);
-        expect(pending.minidumpFileName, 'crash-1.dmp');
-        expect(backend.uploadedMinidumps, isEmpty);
+      expect(backend.initCalls, 1);
+      expect(
+        backend.filesInNativeDbAtInit.where((p) => p.endsWith('.dmp')),
+        isEmpty,
+        reason:
+            'Minidump must be staged out of sentry-native before native init',
+      );
+      expect(dumpFile.existsSync(), isFalse);
+      expect(reporter.pendingReports, hasLength(1));
+      final pending = reporter.pendingReports.single;
+      expect(pending.kind, PendingCrashKind.nativeMinidump);
+      expect(pending.minidumpFileName, 'crash-1.dmp');
+      expect(backend.uploadedMinidumps, isEmpty);
 
-        await reporter.sendPendingReport(pending);
-        expect(backend.uploadedMinidumps, hasLength(1));
-        expect(backend.uploadedMinidumps.single.fileName, 'crash-1.dmp');
-        expect(
-          backend.uploadedMinidumps.single.bytes,
-          Uint8List.fromList(<int>[0x4D, 0x44, 0x4D, 0x50, 1, 2, 3, 4]),
-        );
-        expect(File(pending.minidumpPath!).existsSync(), isFalse);
-        expect(reporter.hasPendingReports, isFalse);
-      },
-    );
+      await reporter.sendPendingReport(pending);
+      expect(backend.uploadedMinidumps, hasLength(1));
+      expect(backend.uploadedMinidumps.single.fileName, 'crash-1.dmp');
+      expect(
+        backend.uploadedMinidumps.single.bytes,
+        Uint8List.fromList(<int>[0x4D, 0x44, 0x4D, 0x50, 1, 2, 3, 4]),
+      );
+      expect(File(pending.minidumpPath!).existsSync(), isFalse);
+      expect(reporter.hasPendingReports, isFalse);
+    });
 
     test('discards staged minidump without uploading', () async {
       final nativeDir = Directory(joinViewerPath(root.path, 'sentry-native'))
         ..createSync(recursive: true);
-      File(
-        joinViewerPath(nativeDir.path, 'crash-discard.dmp'),
-      ).writeAsBytesSync(<int>[0x4D, 0x44, 0x4D, 0x50]);
+      File(joinViewerPath(nativeDir.path, 'crash-discard.dmp'))
+          .writeAsBytesSync(<int>[0x4D, 0x44, 0x4D, 0x50]);
 
       final reporter = ViewerCrashReporter(
         settingsRoot: root.path,

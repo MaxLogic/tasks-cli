@@ -8,6 +8,7 @@
 library;
 
 import 'package:flutter/foundation.dart';
+
 import 'models.dart';
 
 /// The six editable fields, in the documented form order.

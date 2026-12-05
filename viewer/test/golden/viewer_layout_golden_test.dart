@@ -500,8 +500,7 @@ void main() {
               expect(
                 find.descendant(of: filters, matching: find.byType(Container)),
                 findsNothing,
-                reason:
-                    'The scope is plain text inside one button, not a nested pill',
+                reason: 'The scope is plain text inside one button, not a nested pill',
               );
               final semantics = tester.ensureSemantics();
               for (final label in ['Edit', 'Mark done', 'Copy reference']) {

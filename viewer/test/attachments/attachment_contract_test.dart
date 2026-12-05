@@ -1,6 +1,8 @@
 import '../support/fixture_directory.dart';
+
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:tasks_viewer/controllers/editor_controller.dart';
 import 'package:tasks_viewer/ui/commands.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
@@ -9,8 +11,11 @@ import 'package:tasks_viewer/ui/keyboard_help_dialog.dart';
 import 'package:tasks_viewer/ui/viewer_format.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
 import 'package:tasks_viewer/controllers/announcement_controller.dart';
+
 import '../support/viewer_test_support.dart' as support;
+
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +28,7 @@ import 'package:tasks_viewer/controllers/detail_controller.dart'
 import 'package:tasks_viewer/platform/file_dialogs.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 import 'package:tasks_viewer/ui/attachment_preview_dialog.dart';
+
 import '../data/cli_client_test.dart' as transport;
 
 final metadata = <String, Object?>{
@@ -432,35 +438,32 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
     semantics.dispose();
   });
-  test(
-    'context invalidated during file dialog cannot dispatch any attachment operation',
-    () async {
-      await rig.probe();
-      var current = true;
-      final dialogs = DeferredDialogs();
-      final c = AttachmentController(
-        client: rig.client,
-        projectId: transport.projectUuid,
-        task: task(),
-        dialogs: dialogs,
-        refresh: () async {},
-        announce: (_) {},
-        isCurrent: () => current,
-      );
-      final opening = c.addFiles();
-      await Future<void>.delayed(Duration.zero);
-      current = false;
-      dialogs.files.complete(['C:/fixture.log']);
-      await opening;
-      await c.paste((_) async => true);
-      await c.detach(c.task.attachments.first, () async => true);
-      await c.materialize(c.task.attachments.first);
-      await c.saveAs(c.task.attachments.first);
-      await c.recover();
-      expect(rig.launcher.launches.length, 1);
-      c.dispose();
-    },
-  );
+  test('context invalidated during file dialog cannot dispatch any attachment operation', () async {
+    await rig.probe();
+    var current = true;
+    final dialogs = DeferredDialogs();
+    final c = AttachmentController(
+      client: rig.client,
+      projectId: transport.projectUuid,
+      task: task(),
+      dialogs: dialogs,
+      refresh: () async {},
+      announce: (_) {},
+      isCurrent: () => current,
+    );
+    final opening = c.addFiles();
+    await Future<void>.delayed(Duration.zero);
+    current = false;
+    dialogs.files.complete(['C:/fixture.log']);
+    await opening;
+    await c.paste((_) async => true);
+    await c.detach(c.task.attachments.first, () async => true);
+    await c.materialize(c.task.attachments.first);
+    await c.saveAs(c.task.attachments.first);
+    await c.recover();
+    expect(rig.launcher.launches.length, 1);
+    c.dispose();
+  });
   test('clipboard inspection reports reading rather than saving', () async {
     await rig.probe();
     rig.launcher.answer = false;
@@ -1117,34 +1120,31 @@ void main() {
       c.dispose();
     },
   );
-  test(
-    'changed clipboard at token-checked add preserves list and asks to paste again',
-    () async {
-      await rig.probe();
-      rig.launcher.replyWith(
-        envelope('attachment_clipboard', {
-          'items': [],
-          'skipped': [],
-          'token': 'a' * 64,
-        }, project: false),
-      );
-      await rig.controller.paste((_) async {
-        rig.launcher.exit = 4;
-        rig.launcher.stderrBytes = [
-          utf8.encode(
-            jsonEncode({
-              'schema_version': 1,
-              'error': {'code': 'clipboard_changed', 'message': 'changed'},
-            }),
-          ),
-        ];
-        return true;
-      });
-      expect(rig.controller.notice, 'The clipboard changed; paste again');
-      expect(rig.refreshes, 0);
-      expect(rig.launcher.launches.length, 3);
-    },
-  );
+  test('changed clipboard at token-checked add preserves list and asks to paste again', () async {
+    await rig.probe();
+    rig.launcher.replyWith(
+      envelope('attachment_clipboard', {
+        'items': [],
+        'skipped': [],
+        'token': 'a' * 64,
+      }, project: false),
+    );
+    await rig.controller.paste((_) async {
+      rig.launcher.exit = 4;
+      rig.launcher.stderrBytes = [
+        utf8.encode(
+          jsonEncode({
+            'schema_version': 1,
+            'error': {'code': 'clipboard_changed', 'message': 'changed'},
+          }),
+        ),
+      ];
+      return true;
+    });
+    expect(rig.controller.notice, 'The clipboard changed; paste again');
+    expect(rig.refreshes, 0);
+    expect(rig.launcher.launches.length, 3);
+  });
   for (final remote in [false, true]) {
     testWidgets(
       'attachment success patches the real pane and task row without reads remote=$remote',
@@ -1792,13 +1792,9 @@ class DetailLauncher implements ProcessLauncher {
         },
       });
     } else if (args.contains('show')) {
-      final doc =
-          jsonDecode(
-                transport.showDocument(
-                  projectId: args[args.indexOf('--project') + 1],
-                ),
-              )
-              as Map<String, dynamic>;
+      final doc = jsonDecode(
+        transport.showDocument(projectId: args[args.indexOf('--project') + 1]),
+      ) as Map<String, dynamic>;
       final id = int.parse(args[args.indexOf('show') + 1].split('-').last);
       (doc['data'] as Map<String, dynamic>)['version'] = id == 42 ? version : 7;
       (doc['data'] as Map<String, dynamic>)['id'] = id;

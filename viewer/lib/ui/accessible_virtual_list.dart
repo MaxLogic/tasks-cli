@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+
 import 'viewer_motion.dart';
 
 /// What a screen reader says for one row: the identifying content once, plus an
@@ -130,8 +131,11 @@ class VirtualListController extends ChangeNotifier {
 }
 
 /// Builds the visual content of one row.
-typedef VirtualRowBuilder =
-    Widget Function(BuildContext context, int index, bool selected);
+typedef VirtualRowBuilder = Widget Function(
+  BuildContext context,
+  int index,
+  bool selected,
+);
 
 @immutable
 class ListMotionKey {

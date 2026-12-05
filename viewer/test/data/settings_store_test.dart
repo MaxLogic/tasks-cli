@@ -144,9 +144,9 @@ void main() {
     test('the document declares its own schema version', () async {
       final store = SettingsStore(settingsRoot: _root.path);
       await store.save(const ViewerSettingsDraft());
-      final decoded =
-          jsonDecode(await File(store.settingsFilePath).readAsString())
-              as Map<String, Object?>;
+      final decoded = jsonDecode(
+        await File(store.settingsFilePath).readAsString(),
+      ) as Map<String, Object?>;
       expect(decoded['schema_version'], viewerSettingsSchemaVersion);
     });
 
@@ -197,9 +197,8 @@ void main() {
 
     test('a future schema version counts as corruption, not as data', () async {
       final store = SettingsStore(settingsRoot: _root.path);
-      await File(
-        store.settingsFilePath,
-      ).writeAsString('{"schema_version": 2, "text_scale_percent": 500}');
+      await File(store.settingsFilePath)
+          .writeAsString('{"schema_version": 2, "text_scale_percent": 500}');
       final result = await store.load();
       expect(result.loadedFromFile, isFalse);
       expect(result.draft.textScalePercent, 100);
@@ -263,9 +262,9 @@ void main() {
     test('a draft survives a restart and keeps its identity', () async {
       final store = SettingsStore(settingsRoot: _root.path);
       await store.recoveryDrafts.save(draft());
-      final restored = await SettingsStore(
-        settingsRoot: _root.path,
-      ).recoveryDrafts.loadAll();
+      final restored = await SettingsStore(settingsRoot: _root.path)
+          .recoveryDrafts
+          .loadAll();
       expect(restored.length, 1);
       expect(restored.single.taskId, 'T-007');
       expect(restored.single.baseVersion, 3);
@@ -341,9 +340,9 @@ void main() {
           projectKeys: const <String>['OLD', 'NEW'],
         ),
       );
-      final restored = await SettingsStore(
-        settingsRoot: _root.path,
-      ).recoveryDrafts.loadAll();
+      final restored = await SettingsStore(settingsRoot: _root.path)
+          .recoveryDrafts
+          .loadAll();
       expect(restored.single.projectKeys, <String>['OLD', 'NEW']);
     });
 

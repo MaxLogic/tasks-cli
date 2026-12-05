@@ -34,10 +34,8 @@ void main() {
             await Future<void>.delayed(const Duration(milliseconds: 20));
             launcher.phase = null;
             final replacement = list.refresh() as Future<void>;
-            await Future.wait([
-              first,
-              replacement,
-            ]).timeout(const Duration(seconds: 2));
+            await Future.wait([first, replacement])
+                .timeout(const Duration(seconds: 2));
             expect(list.isLoading, isFalse);
             expect(list.firstLoadError, isNull);
             expect(list.refreshFailure, isNull);

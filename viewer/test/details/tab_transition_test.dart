@@ -1,10 +1,12 @@
 import 'dart:ui' show SemanticsRole;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/ui/viewer_motion.dart';
 import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/controllers/detail_controller.dart';
+
 import 'details_pane_test.dart' show pumpTaskDetails;
 import '../support/viewer_test_support.dart';
 

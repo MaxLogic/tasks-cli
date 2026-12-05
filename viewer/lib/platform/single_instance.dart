@@ -283,9 +283,8 @@ class ViewerInstance {
   }
 
   static Future<void> _writeRegistry(String portPath, int port) async {
-    final document = const JsonEncoder.withIndent(
-      '  ',
-    ).convert(<String, Object?>{'port': port, 'pid': pid});
+    final document = const JsonEncoder.withIndent('  ')
+        .convert(<String, Object?>{'port': port, 'pid': pid});
     final tempPath = '$portPath.tmp-$pid';
     final temp = File(tempPath);
     await temp.writeAsString(document, flush: true);

@@ -92,15 +92,17 @@ if ($OutPath) { Set-Content -LiteralPath $OutPath -Value $value } else { $value 
         'hwnd=$consoleWindow',
         reason: 'The control child must inherit the test console window.',
       );
-      final handle = await const SystemProcessLauncher()
-          .start('powershell.exe', <String>[
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            script.path,
-          ]);
+      final handle = await const SystemProcessLauncher().start(
+        'powershell.exe',
+        <String>[
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script.path,
+        ],
+      );
       await handle.closeStdin();
       final stderrText = handle.stderr.transform(utf8.decoder).join();
       final stdoutText = await handle.stdout.transform(utf8.decoder).join();

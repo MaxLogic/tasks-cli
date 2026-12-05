@@ -1037,9 +1037,8 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
             padding: const EdgeInsets.only(top: ViewerSpace.xs),
             child: Text(
               reason,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: Theme.of(context).colorScheme.error,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: Theme.of(context).colorScheme.error),
             ),
           ),
       ],

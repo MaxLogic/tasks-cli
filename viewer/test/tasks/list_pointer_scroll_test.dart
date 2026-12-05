@@ -74,9 +74,8 @@ void main() {
       expect(controller.selectedIndices, {1, 3});
       final outside = FocusNode();
       addTearDown(outside.dispose);
-      FocusScope.of(
-        tester.element(find.byType(AccessibleVirtualList)),
-      ).requestFocus(outside);
+      FocusScope.of(tester.element(find.byType(AccessibleVirtualList)))
+          .requestFocus(outside);
       await tester.pumpAndSettle();
       expect(outside.hasFocus, isTrue);
       position.jumpTo(64 * 80);

@@ -1,4 +1,5 @@
 import '../support/fixture_directory.dart';
+
 // Real local CLI boundary. Every process receives an isolated data root.
 // Clipboard cases require a separate test-hooks binary and never use the desktop.
 import 'dart:async';
@@ -440,72 +441,68 @@ void main() {
     semantics.dispose();
   });
 
-  test(
-    'real CLI destination_exists and original limit map typed errors without writes',
-    () async {
-      if (!available(cli)) return;
-      final h = await Harness.start();
-      final file = File('${h.root.path}/input.txt')
-        ..writeAsStringSync('original');
-      h.dialogs.files = [file.path];
-      await h.controller.addFiles();
-      final item = h.detail.attachments.single;
-      final out = File('${h.root.path}/exists.txt')
-        ..writeAsStringSync('keep me');
-      await expectLater(
-        h.client.attachmentCommand(h.project, [
-          'get',
-          '${h.id}',
-          item.displayId,
-          '--out',
-          out.path,
-        ]),
-        throwsA(
-          isA<ViewerCliErrorFailure>()
-              .having((e) => e.code, 'code', 'destination_exists')
-              .having((e) => e.exitCode, 'exit', 2)
-              .having(
-                (e) => attachmentFailureMessage(e),
-                'display message',
-                contains('exists'),
-              ),
-        ),
-      );
-      expect(out.readAsStringSync(), 'keep me');
-      final large = File('${h.root.path}/too-large.bin');
-      final handle = large.openSync(mode: FileMode.write);
-      handle.truncateSync(268435457);
-      handle.closeSync();
-      final version = h.detail.version;
-      await expectLater(
-        h.client.attachmentCommand(h.project, [
-          'add',
-          '${h.id}',
-          '--expect-version',
-          '$version',
-          '--file',
-          large.path,
-        ], mutation: true),
-        throwsA(
-          isA<ViewerCliErrorFailure>()
-              .having((e) => e.code, 'code', 'attachment_original_too_large')
-              .having((e) => e.exitCode, 'exit', 2)
-              .having(
-                (e) => e.message,
-                'measured quantity',
-                contains('268435457'),
-              )
-              .having((e) => e.message, 'limit', contains('268435456')),
-        ),
-      );
-      h.dialogs.files = [large.path];
-      await h.controller.addFiles();
-      expect(h.controller.notice, contains('268435456'));
-      await h.refresh();
-      expect(h.detail.version, version);
-      expect(h.detail.attachments.single.id, item.id);
-    },
-  );
+  test('real CLI destination_exists and original limit map typed errors without writes', () async {
+    if (!available(cli)) return;
+    final h = await Harness.start();
+    final file = File('${h.root.path}/input.txt')
+      ..writeAsStringSync('original');
+    h.dialogs.files = [file.path];
+    await h.controller.addFiles();
+    final item = h.detail.attachments.single;
+    final out = File('${h.root.path}/exists.txt')..writeAsStringSync('keep me');
+    await expectLater(
+      h.client.attachmentCommand(h.project, [
+        'get',
+        '${h.id}',
+        item.displayId,
+        '--out',
+        out.path,
+      ]),
+      throwsA(
+        isA<ViewerCliErrorFailure>()
+            .having((e) => e.code, 'code', 'destination_exists')
+            .having((e) => e.exitCode, 'exit', 2)
+            .having(
+              (e) => attachmentFailureMessage(e),
+              'display message',
+              contains('exists'),
+            ),
+      ),
+    );
+    expect(out.readAsStringSync(), 'keep me');
+    final large = File('${h.root.path}/too-large.bin');
+    final handle = large.openSync(mode: FileMode.write);
+    handle.truncateSync(268435457);
+    handle.closeSync();
+    final version = h.detail.version;
+    await expectLater(
+      h.client.attachmentCommand(h.project, [
+        'add',
+        '${h.id}',
+        '--expect-version',
+        '$version',
+        '--file',
+        large.path,
+      ], mutation: true),
+      throwsA(
+        isA<ViewerCliErrorFailure>()
+            .having((e) => e.code, 'code', 'attachment_original_too_large')
+            .having((e) => e.exitCode, 'exit', 2)
+            .having(
+              (e) => e.message,
+              'measured quantity',
+              contains('268435457'),
+            )
+            .having((e) => e.message, 'limit', contains('268435456')),
+      ),
+    );
+    h.dialogs.files = [large.path];
+    await h.controller.addFiles();
+    expect(h.controller.notice, contains('268435456'));
+    await h.refresh();
+    expect(h.detail.version, version);
+    expect(h.detail.attachments.single.id, item.id);
+  });
 
   test(
     'real clipboard fixture inspect confirm token add empty and changed',

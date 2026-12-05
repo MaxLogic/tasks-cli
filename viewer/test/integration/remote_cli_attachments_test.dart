@@ -63,13 +63,11 @@ void main() {
               '--directory',
               '${fixture.root.path}/wrong-key',
             ]);
-            File(
-              '${h.environment.dataRoot}/client/signing-key.pem',
-            ).writeAsBytesSync(
-              File(
-                '${fixture.root.path}/wrong-key/signing-key.pem',
-              ).readAsBytesSync(),
-            );
+            File('${h.environment.dataRoot}/client/signing-key.pem')
+                .writeAsBytesSync(
+                  File('${fixture.root.path}/wrong-key/signing-key.pem')
+                      .readAsBytesSync(),
+                );
           });
           await tester.pumpWidget(
             MaterialApp(
@@ -121,8 +119,7 @@ void main() {
             expect(
               info.supportsAttachments,
               capable,
-              reason:
-                  'viewer info operations must agree with the actual server capability',
+              reason: 'viewer info operations must agree with the actual server capability',
             );
             tester.view.physicalSize = const Size(1600, 900);
             tester.view.devicePixelRatio = 1;
@@ -273,8 +270,7 @@ void main() {
       expect(
         receipt.taskId,
         h.id,
-        reason:
-            'Retained receipt must identify the task for the attachment recovery button',
+        reason: 'Retained receipt must identify the task for the attachment recovery button',
       );
       expect(h.controller.pendingRequestId, receipt.requestId);
       expect(h.controller.enabled, isFalse);
@@ -470,9 +466,9 @@ class RemoteFixture {
       process.stderr
           .transform(utf8.decoder)
           .listen(
-            (s) => File(
-              '${root.path}/server.log',
-            ).writeAsStringSync(s, mode: FileMode.append),
+            (s) =>
+                File('${root.path}/server.log')
+                    .writeAsStringSync(s, mode: FileMode.append),
           );
       for (var attempt = 0; ; attempt++) {
         try {
@@ -552,9 +548,8 @@ class RemoteFixture {
           }
           await socket.close();
         } on Object catch (error) {
-          File(
-            '${root.path}/proxy.log',
-          ).writeAsStringSync('$error\n', mode: FileMode.append);
+          File('${root.path}/proxy.log')
+              .writeAsStringSync('$error\n', mode: FileMode.append);
           request.response.statusCode = 502;
           await request.response.close();
         }

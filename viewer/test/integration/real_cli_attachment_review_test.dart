@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,7 @@ import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 import 'package:tasks_viewer/ui/attachment_preview_dialog.dart';
 import 'package:tasks_viewer/ui/commands.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
+
 import '../support/viewer_test_support.dart' as support;
 import 'real_cli_attachments_test.dart' as real;
 import 'real_cli_attachment_keyboard_test.dart' as keyboard;
@@ -172,31 +174,27 @@ void main() {
       expect(
         state.item?.id,
         h.detail.attachments.single.id,
-        reason:
-            'A highlighted row must remain actionable after the list clamps selection',
+        reason: 'A highlighted row must remain actionable after the list clamps selection',
       );
       expect(find.byType(AttachmentPreviewDialog), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );
 
-  test(
-    'real materialize exposes progress and every blocked View/Save reports a reason',
-    () async {
-      if (!real.available(real.cli)) return;
-      final h = await real.Harness.start();
-      final file = File('${h.root.path}/progress.log')
-        ..writeAsStringSync('progress');
-      h.dialogs.files = [file.path];
-      await h.controller.addFiles();
-      final item = h.detail.attachments.single;
-      final pending = h.controller.materialize(item);
-      expect(h.controller.busy, isTrue);
-      expect(h.controller.notice, contains('Opening'));
-      expect(await pending, isNotNull);
-      expect(h.controller.busy, isFalse);
-    },
-  );
+  test('real materialize exposes progress and every blocked View/Save reports a reason', () async {
+    if (!real.available(real.cli)) return;
+    final h = await real.Harness.start();
+    final file = File('${h.root.path}/progress.log')
+      ..writeAsStringSync('progress');
+    h.dialogs.files = [file.path];
+    await h.controller.addFiles();
+    final item = h.detail.attachments.single;
+    final pending = h.controller.materialize(item);
+    expect(h.controller.busy, isTrue);
+    expect(h.controller.notice, contains('Opening'));
+    expect(await pending, isNotNull);
+    expect(h.controller.busy, isFalse);
+  });
 
   test(
     'blocked materialize and save replace stale notices with a reason',

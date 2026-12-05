@@ -226,9 +226,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final thickness = Theme.of(
-      tester.element(find.byType(ViewerShell)),
-    ).dividerTheme.thickness!;
+    final thickness = Theme.of(tester.element(find.byType(ViewerShell)))
+        .dividerTheme
+        .thickness!;
     expect(thickness, 2);
     final dividers = tester.widgetList<Divider>(
       find.descendant(

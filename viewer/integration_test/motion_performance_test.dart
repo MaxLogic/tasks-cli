@@ -5,6 +5,7 @@ library;
 
 import 'dart:math' as math;
 import 'dart:ui' show FrameTiming;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -15,6 +16,7 @@ import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
+
 import '../test/support/viewer_test_support.dart';
 
 /// Generate only requested pages. The timed route measures viewer UI work,
