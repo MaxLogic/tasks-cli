@@ -82,13 +82,23 @@ impl HttpsClient {
                 "timeouts must be greater than zero",
             ));
         }
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .https_only(true)
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(options.connect_timeout)
             .timeout(options.request_timeout);
+        // Trust the bundled Mozilla roots plus an optional private CA, on every
+        // platform alike. reqwest's default platform verifier would instead
+        // consult the OS store and handle extra private roots inconsistently.
+        let mut roots = Vec::with_capacity(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + 1);
+        for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            roots.push(
+                reqwest::Certificate::from_der(der)
+                    .map_err(|_| ClientError::Configuration("invalid bundled root certificate"))?,
+            );
+        }
         if let Some(path) = options.private_ca {
             let file = std::fs::File::open(path)
                 .map_err(|_| ClientError::Configuration("cannot open private CA file"))?;
@@ -108,11 +118,10 @@ impl HttpsClient {
                     "private CA file has no certificates",
                 ));
             }
-            for certificate in certificates {
-                builder = builder.add_root_certificate(certificate);
-            }
+            roots.extend(certificates);
         }
         let client = builder
+            .tls_certs_only(roots)
             .build()
             .map_err(|_| ClientError::Configuration("cannot initialize HTTPS client"))?;
         Ok(Self {

@@ -5,7 +5,6 @@ use base64::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use http::{HeaderMap, HeaderValue, Method, Uri};
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -259,8 +258,7 @@ impl SigningIdentity {
         content_type: &str,
     ) -> Result<HeaderMap, SigningError> {
         let mut nonce = [0; 32];
-        OsRng
-            .try_fill_bytes(&mut nonce)
+        getrandom::fill(&mut nonce)
             .map_err(|_| SigningError::Validation("OS randomness unavailable"))?;
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

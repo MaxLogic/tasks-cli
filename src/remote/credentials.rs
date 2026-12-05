@@ -4,17 +4,20 @@ use ed25519_dalek::{
     pkcs8::{spki::der::pem::LineEnding, DecodePrivateKey, EncodePrivateKey},
     SigningKey,
 };
-use rand_core::OsRng;
 use std::{
     io::{Read, Write},
     path::Path,
 };
+use zeroize::Zeroizing;
 
 /// Explicit setup only. Refuse existing keys rather than silently rotating them.
 pub fn generate_key(directory: &Path) -> Result<[u8; 32], AppError> {
     private_fs::create_dir(directory)?;
     let mut file = private_fs::create_file(&directory.join("signing-key.pem"))?;
-    let key = SigningKey::generate(&mut OsRng);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut())
+        .map_err(|_| AppError::Database("OS randomness unavailable".into()))?;
+    let key = SigningKey::from_bytes(&seed);
     let pem = key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|_| AppError::Database("cannot encode signing key as PKCS#8 PEM".into()))?;
