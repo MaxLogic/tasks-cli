@@ -9,8 +9,8 @@ autobins = false
 default = ["remote", "telemetry"]
 telemetry = ["dep:sentry"]
 test-hooks = ["dep:image"]
-remote = ["dep:http", "dep:ed25519-dalek", "dep:base64", "dep:sfv", "dep:getrandom", "dep:zeroize", "dep:reqwest", "dep:webpki-root-certs", "dep:toml"]
-server = ["remote", "telemetry", "dep:axum", "dep:tokio", "dep:http-body-util"]
+remote = ["dep:http", "dep:ed25519-dalek", "dep:base64", "dep:getrandom", "dep:zeroize", "dep:reqwest", "dep:webpki-root-certs", "dep:toml"]
+server = ["remote", "telemetry", "dep:axum", "dep:tokio", "dep:http-body-util", "dep:sfv"]
 
 [[bin]]
 name = "tasks"
