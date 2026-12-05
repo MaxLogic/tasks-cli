@@ -5,6 +5,7 @@
 /// Escape mapped to the safe non-sending action (Don't send).
 library;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../platform/crash_reporting.dart';

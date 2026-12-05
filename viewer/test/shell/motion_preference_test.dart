@@ -1,9 +1,10 @@
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:window_manager/window_manager.dart';
 import 'package:tasks_viewer/app.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
+import 'package:tasks_viewer/platform/viewer_window.dart';
 import 'package:tasks_viewer/ui/settings_dialog.dart';
 import 'package:tasks_viewer/ui/viewer_motion.dart';
 import 'package:tasks_viewer/ui/commands.dart';
@@ -69,9 +70,7 @@ void main() {
     );
     expect(motionOff(), isFalse);
     enabled = false;
-    for (final listener in windowManager.listeners) {
-      listener.onWindowFocus();
-    }
+    viewerWindowFocus.notifyFocused();
     await tester.pump();
     expect(motionOff(), isTrue);
     enabled = true;

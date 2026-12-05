@@ -2,6 +2,7 @@
 // Optionally pass PROBE_OUT and --update-goldens to retain review renders.
 import 'dart:io';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -40,6 +41,8 @@ ThemeData _theme(Brightness b, bool hc) => viewerButtonTheme(
 );
 
 void main() {
+  // Loaded before any tree: see loadSegoe in paged_selection_status_layout_test.dart.
+  setUpAll(_fonts);
   for (final (name, b, hc) in [
     ('dark', Brightness.dark, false),
     ('darkhc', Brightness.dark, true),
@@ -49,7 +52,6 @@ void main() {
     testWidgets(
       'states $name',
       (t) async {
-        await _fonts();
         t.view.physicalSize = const Size(900, 420);
         t.view.devicePixelRatio = 1;
         addTearDown(t.view.reset);

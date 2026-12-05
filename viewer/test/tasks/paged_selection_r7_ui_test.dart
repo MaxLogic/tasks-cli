@@ -1,5 +1,6 @@
 import 'dart:async';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -243,31 +244,36 @@ void main() {
         await d.close();
       },
     );
-    for (final width in [1366.0, 1600.0]) {
-      testWidgets('UX-R6-5 status growth reveals focused row $region $width', (
-        tester,
-      ) async {
-        await loadSegoe();
-        tester.view.physicalSize = Size(width, width == 1366 ? 768 : 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        final d = await mount(tester);
-        tester.view.physicalSize = Size(width, width == 1366 ? 768 : 900);
-        await d.pump();
-        await d.select(region, 150);
-        final focus = FocusManager.instance.primaryFocus!;
-        final dynamic c = projects ? d.h.model.projectList : d.h.model.tasks!;
-        d.store.failure = (_) => locked;
-        unawaited(c.refresh() as Future<void>);
-        await d.settle();
-        expect(c.refreshFailure, isNotNull);
-        expect(FocusManager.instance.primaryFocus, same(focus));
-        await tester.pumpAndSettle();
-        final viewport = tester.getRect(view(d, region));
-        expect(focus.rect.top, greaterThanOrEqualTo(viewport.top - 0.5));
-        expect(focus.rect.bottom, lessThanOrEqualTo(viewport.bottom + 0.5));
-        await d.close();
-      });
-    }
+    group('with Segoe UI', () {
+      setUpAll(loadSegoe);
+      for (final width in [1366.0, 1600.0]) {
+        testWidgets(
+          'UX-R6-5 status growth reveals focused row $region $width',
+          (tester) async {
+            tester.view.physicalSize = Size(width, width == 1366 ? 768 : 900);
+            tester.view.devicePixelRatio = 1;
+            addTearDown(tester.view.reset);
+            final d = await mount(tester);
+            tester.view.physicalSize = Size(width, width == 1366 ? 768 : 900);
+            await d.pump();
+            await d.select(region, 150);
+            final focus = FocusManager.instance.primaryFocus!;
+            final dynamic c = projects
+                ? d.h.model.projectList
+                : d.h.model.tasks!;
+            d.store.failure = (_) => locked;
+            unawaited(c.refresh() as Future<void>);
+            await d.settle();
+            expect(c.refreshFailure, isNotNull);
+            expect(FocusManager.instance.primaryFocus, same(focus));
+            await tester.pumpAndSettle();
+            final viewport = tester.getRect(view(d, region));
+            expect(focus.rect.top, greaterThanOrEqualTo(viewport.top - 0.5));
+            expect(focus.rect.bottom, lessThanOrEqualTo(viewport.bottom + 0.5));
+            await d.close();
+          },
+        );
+      }
+    });
   }
 }

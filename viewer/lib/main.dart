@@ -10,12 +10,11 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/services.dart' show rootBundle;
-import 'package:screen_retriever/screen_retriever.dart';
-import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'app_environment.dart';
@@ -30,6 +29,7 @@ import 'platform/announcement_player.dart';
 import 'platform/crash_reporting.dart';
 import 'platform/single_instance.dart';
 import 'platform/startup_registration.dart';
+import 'platform/viewer_window.dart';
 import 'platform/window_state.dart';
 import 'platform/viewer_startup.dart';
 import 'ui/real_workspace.dart';
@@ -152,31 +152,21 @@ void _installCloseGuard(
   ViewerSingleInstance instance,
   ViewerCrashReporter crashReporter,
 ) {
-  final listener = _ViewerCloseListener(guard, instance, crashReporter);
   try {
-    windowManager.addListener(listener);
-    unawaited(windowManager.setPreventClose(true));
+    final guarded = listenToViewerWindow(
+      mayClose: () async {
+        if (!await guard()) return false;
+        await crashReporter.close();
+        // The instance lock and the activation port die with this window.
+        await instance.dispose();
+        return true;
+      },
+    );
+    if (!guarded) {
+      stderr.writeln('Could not install the window close guard: no window.');
+    }
   } on Object catch (error) {
     stderr.writeln('Could not install the window close guard: $error');
-  }
-}
-
-/// Platform close request, routed to the live workspace model.
-class _ViewerCloseListener extends WindowListener {
-  _ViewerCloseListener(this.guard, this.instance, this.crashReporter);
-
-  final ViewerCloseGuard guard;
-  final ViewerSingleInstance instance;
-  final ViewerCrashReporter crashReporter;
-
-  @override
-  Future<void> onWindowClose() async {
-    if (await guard()) {
-      await crashReporter.close();
-      // The instance lock and the activation port die with this window.
-      await instance.dispose();
-      await windowManager.destroy();
-    }
   }
 }
 
@@ -194,11 +184,7 @@ bool runningUnderTestHarness() =>
 /// Brings the already running window forward; never called in a test process.
 Future<void> activateRunningViewer() async {
   try {
-    if (await windowManager.isMinimized()) {
-      await windowManager.restore();
-    }
-    await windowManager.show();
-    await windowManager.focus();
+    activateViewerWindow();
   } on Object catch (error) {
     stderr.writeln('Could not activate the running viewer window: $error');
   }
@@ -287,24 +273,12 @@ Future<AnnouncementController> _buildAnnouncements({
 /// Places the window on its monitor before the first frame is requested.
 Future<void> _showViewerWindow() async {
   try {
-    await windowManager.ensureInitialized();
     final plan = await resolveWindowPlan();
-    final options = WindowOptions(
-      size: plan.bounds.size,
-      center: false,
+    showViewerWindow(
+      bounds: plan.bounds,
       minimumSize: const Size(640, 480),
       title: viewerWindowTitle(),
-      titleBarStyle: TitleBarStyle.normal,
-      windowButtonVisibility: true,
     );
-    await windowManager.waitUntilReadyToShow(options, () async {
-      // Order matters: the window is hidden until now, so placing it first
-      // makes Maximize use the selected monitor's work area.
-      await windowManager.setBounds(plan.bounds);
-      await windowManager.maximize();
-      await windowManager.show();
-      await windowManager.focus();
-    });
   } on Object catch (error) {
     // A window-management failure must not stop the viewer: the shell still
     // runs and reports problems through its status region.
@@ -320,19 +294,9 @@ Future<ViewerWindowPlan> resolveWindowPlan({String? lastUsedDisplayId}) async {
   var displays = const <ViewerDisplay>[];
   String? primaryDisplayId;
   try {
-    final reported = await screenRetriever.getAllDisplays();
-    primaryDisplayId = (await screenRetriever.getPrimaryDisplay()).id;
-    displays = reported
-        .map(
-          (display) => ViewerDisplay.fromReportedGeometry(
-            id: display.id,
-            size: display.size,
-            workPosition: display.visiblePosition,
-            workSize: display.visibleSize,
-            scaleFactor: display.scaleFactor,
-          ),
-        )
-        .toList(growable: false);
+    final reported = readViewerDisplays();
+    displays = reported.displays;
+    primaryDisplayId = reported.primaryId;
   } on Object catch (error) {
     stderr.writeln('Could not read monitor geometry: $error');
   }

@@ -6,6 +6,7 @@
 /// work. Escape is always the safe Cancel/Close action and never Discard.
 library;
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../controllers/editor_controller.dart';

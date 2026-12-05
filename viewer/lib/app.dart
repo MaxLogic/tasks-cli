@@ -7,10 +7,11 @@ library;
 
 import 'dart:async';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:window_manager/window_manager.dart';
 
 import 'platform/motion_preference.dart';
+import 'platform/viewer_window.dart';
 
 import 'app_environment.dart';
 import 'controllers/announcement_controller.dart';
@@ -93,7 +94,7 @@ class TasksViewerApp extends StatefulWidget {
 }
 
 class _TasksViewerAppState extends State<TasksViewerApp>
-    with WidgetsBindingObserver, WindowListener {
+    with WidgetsBindingObserver {
   late bool _windowsAnimationsEnabled =
       (widget.windowsAnimationsEnabled ?? readWindowsAnimationsEnabled)();
   bool get _motionOff =>
@@ -108,7 +109,7 @@ class _TasksViewerAppState extends State<TasksViewerApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    windowManager.addListener(this);
+    viewerWindowFocus.addListener(_refreshMotion);
   }
 
   void _refreshMotion() {
@@ -119,8 +120,6 @@ class _TasksViewerAppState extends State<TasksViewerApp>
     }
   }
 
-  @override
-  void onWindowFocus() => _refreshMotion();
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _refreshMotion();
@@ -142,7 +141,7 @@ class _TasksViewerAppState extends State<TasksViewerApp>
 
   @override
   void dispose() {
-    windowManager.removeListener(this);
+    viewerWindowFocus.removeListener(_refreshMotion);
     WidgetsBinding.instance.removeObserver(this);
     if (widget.announcements == null) {
       _announcements.dispose();
