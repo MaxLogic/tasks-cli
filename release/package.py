@@ -26,7 +26,7 @@ def digest(path):
 def write_hashes(root):
     lines = [f"{digest(p)}  {p.relative_to(root).as_posix()}\n"
              for p in sorted(root.rglob("*")) if p.is_file() and p.name != "SHA256SUMS.txt"]
-    (root / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+    (root / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8", newline="\n")
 
 
 def check_hashes(root):
@@ -152,6 +152,11 @@ def package(component, platform, source, output, commit):
         stage.mkdir()
         if component == "cli":
             shutil.copy2(source, stage / ("tasks.exe" if platform == "windows" else "tasks"))
+            if platform == "linux":
+                # Release builds keep line tables for crash symbolication. Windows moves
+                # them into an unshipped PDB; on Linux they stay in the ELF, so strip the
+                # shipped copy. Symbol upload reads the unstripped build output.
+                subprocess.run(["strip", "--strip-debug", str(stage / "tasks")], check=True)
         else:
             check_hashes(source)
             metadata = json.loads((source / "bundle-metadata.json").read_text())
@@ -180,7 +185,7 @@ def package(component, platform, source, output, commit):
         check_hashes(extracted / name)
         smoke(extracted / name / cli.name, commit)
     destination.with_name(destination.name + ".sha256").write_text(
-        f"{digest(destination)}  {destination.name}\n", encoding="utf-8")
+        f"{digest(destination)}  {destination.name}\n", encoding="utf-8", newline="\n")
     print(destination)
     return destination
 
