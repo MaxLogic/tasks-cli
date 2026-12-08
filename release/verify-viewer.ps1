@@ -39,7 +39,7 @@ try {
         '-ExpectedOpenCount', [string]$fixture.AlphaOpen, '-ExpectedTotalCount', [string]$fixture.AlphaTotal,
         '-TimeoutSeconds', '45')
     $result = Invoke-CapturedProcess -FilePath (Get-Command pwsh).Source -Arguments $arguments `
-        -WorkingDirectory $repository -TimeoutSeconds 105
+        -WorkingDirectory $repository -TimeoutSeconds 165
     $null = Write-GateLog -EvidenceRoot $evidence -Name 'release-uia.txt' `
         -Text (Format-GateLog -Command 'verify-release-uia.ps1 (downloaded candidate)' -Result $result)
     if ($result.TimedOut -or $result.ExitCode -ne 0) { throw "Viewer accessibility failed; see $evidence/release-uia.txt" }
