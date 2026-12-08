@@ -289,6 +289,13 @@ function Invoke-ReleaseUiaAttempt {
     describe either the successful snapshot or why the attempt failed, so
     the caller can decide whether a bare-FLUTTERVIEW timeout deserves one
     retry.
+
+    The first UIA query waits AttachDelaySeconds after launch, like a screen
+    reader started after the viewer. Flutter's Windows embedder drops
+    semantics updates until the first WM_GETOBJECT, so a viewer that sends its
+    full tree only once (at its first frame) passes an early query but leaves
+    a late screen reader with an empty tree (TSK-080). The delay makes that
+    late attach part of every run instead of a timing accident.
     #>
     param(
         [Parameter(Mandatory)][string]$ViewerExe,
@@ -299,7 +306,8 @@ function Invoke-ReleaseUiaAttempt {
         [Parameter(Mandatory)][string]$ExpectedProjectName,
         [Parameter(Mandatory)][int]$ExpectedOpenCount,
         [Parameter(Mandatory)][int]$ExpectedTotalCount,
-        [Parameter(Mandatory)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][int]$TimeoutSeconds,
+        [int]$AttachDelaySeconds = 5
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -314,6 +322,10 @@ function Invoke-ReleaseUiaAttempt {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $process = [System.Diagnostics.Process]::Start($startInfo)
     try {
+        $attachAt = [datetime]::UtcNow.AddSeconds($AttachDelaySeconds)
+        while ([datetime]::UtcNow -lt $attachAt -and -not $process.HasExited) {
+            Start-Sleep -Milliseconds 100
+        }
         $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
         $condition = [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $process.Id)

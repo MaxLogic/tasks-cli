@@ -12,7 +12,6 @@ import 'dart:io';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:flutter/semantics.dart';
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/services.dart' show rootBundle;
 
@@ -93,9 +92,11 @@ Future<void> main(List<String> arguments) async {
   }
 
   WidgetsFlutterBinding.ensureInitialized();
-  // Keep the Windows accessibility tree available even when the screen reader
-  // attaches after the viewer has already started.
-  SemanticsBinding.instance.ensureSemantics();
+  // Semantics stay off until Windows asks for the accessibility tree. Do not
+  // force them on here: the Windows embedder drops semantics updates until its
+  // first WM_GETOBJECT, and a framework-held handle then never resends the
+  // full tree, so a screen reader that attaches after the first frame would
+  // get an empty or broken tree.
   final crashReporter = ViewerCrashReporter(
     settingsRoot: environment.settingsRoot,
     initialMode: currentSettings.crashReporting,
