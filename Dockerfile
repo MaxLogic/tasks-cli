@@ -8,8 +8,9 @@ COPY src ./src
 # Linux fdatasync persists database/WAL data and retrieval metadata (including
 # size), without requiring unrelated inode timestamps to join the ext4 journal.
 # SQLite otherwise conservatively aliases it to fsync. Keep synchronous=FULL.
+ARG BUILD_JOBS=2
 RUN LIBSQLITE3_FLAGS=-DHAVE_FDATASYNC=1 \
-    cargo build --release --locked --features server --bin tasks-server --jobs 2
+    cargo build --release --locked --features server --bin tasks-server --jobs "$BUILD_JOBS"
 
 FROM debian:bookworm-slim AS runtime
 RUN groupadd --gid 10001 tasks && useradd --uid 10001 --gid 10001 --no-create-home tasks \

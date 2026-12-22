@@ -1,0 +1,92 @@
+# Hosted tasks on PostgreSQL 18
+
+A release client needs an enrolled HTTPS profile. A release server needs
+PostgreSQL. Debug builds and isolated test fixtures retain the old SQLite
+execution path for regression tests and offline conversion.
+
+## Storage and service boundaries
+
+Give the server its own database and a dedicated login with no cluster-level
+privileges. Remove public database and schema access. Allow only this login
+and database on a private application network. The current driver uses a
+local socket or a private network without TLS. Never publish the database
+port. Terminate client HTTPS at a trusted proxy that preserves signed requests.
+
+Set `TASKS_PG_CONFIG` to an absolute, read-only file accessible only to the
+service account. It contains a PostgreSQL connection string, for example
+`host=db dbname=tasks user=tasks password=REPLACE_ME connect_timeout=5`.
+Keep it out of images, command lines and client profiles. Use a supervisor
+that restarts the server after a database outage. Only one authority may
+hold the session advisory lock. The server requires PostgreSQL 18 or later.
+
+PostgreSQL owns the project catalogue, tasks, dependencies, labels, history,
+imports, attachments, request receipts, client credentials, replay protection
+and cross-project links. Each project retains its UUID and task numbering.
+Markdown bodies and rules use UTF-8 bytes because historical text can contain
+NUL. The directory, report and relationships query PostgreSQL directly.
+
+On each start, the server builds a private, disposable SQLite working copy
+under `--data-root` for the established FTS5, export, validation and snapshot
+code. Use empty ephemeral storage with space for all projects, indexes,
+temporary files and concurrent operations. This is separate from the migration
+source. Startup cost grows with total data. The server binds after it rebuilds
+and checks the working copy. Never share this directory or restore it as the
+authority. Do not edit the PostgreSQL tables while the service runs.
+
+Changed rows and the request receipt commit in one synchronous PostgreSQL
+transaction before publication in the local working copy. A lost session or
+uncertain commit requires a fresh process. Recover an interrupted request with
+its existing ID. A singleton connection serializes PostgreSQL work. Deploy one
+server instance.
+
+## First installation
+
+Build the image from the repository Dockerfile or build the server binary
+with `cargo build --release --locked --features server --bin tasks-server`.
+Set the configuration file for each server command below. Run the following
+only against an empty database. Keep admin commands offline.
+
+```text
+tasks-server --data-root /work admin init
+tasks remote keygen --directory /private/client
+tasks-server --data-root /work admin register --registration-file /private/public-registration.json
+tasks-server --data-root /work serve --listen 0.0.0.0:8080
+tasks remote configure --server-url https://tasks.example.org --server-id UUID --credential-id UUID --credential-file /private/client/signing-key.pem
+tasks projects
+```
+
+Save only the public keygen JSON as the registration file. Keep the signing
+key on its client. Use the actual server and credential UUIDs from the admin
+output. Repeat enrollment per installation. To remove an installation, stop
+the service and run `admin revoke CREDENTIAL_UUID` with the same configuration.
+
+## Existing server
+
+1. Rehearse on an isolated copy of a verified full backup and a fresh database.
+   Check server identity, credentials, project counts, attachment reads,
+   history, signed operations, duplicate requests and available working space.
+2. Quiesce the service and its scheduled maintenance. Keep the original root
+   unchanged, including WAL files. Copy it to a new offline staging directory.
+3. Run `tasks-server --data-root /staging admin import-postgres`. It expects a
+   schema 2 authority and schema 9 projects. The process checks database
+   integrity and foreign keys, copies typed rows, and verifies row counts and
+   length-delimited SHA-256 digests before committing. A second import refuses
+   an existing schema. Search indexes are derived. Never import a live root.
+4. Start the new image with a fresh work directory, the same HTTPS routes
+   and the PostgreSQL configuration. Check signed reads before resuming writes.
+   Existing clients retain their original profiles. Deploy new clients after
+   the server. Replace file-based backup jobs with PostgreSQL dumps and test
+   restore into an isolated cluster. Preserve pre-cutover SQLite backups.
+5. Before any new writes, rollback can restore the old image, config and
+   untouched files after stopping the candidate. Once writes resume, take a
+   PostgreSQL dump first and reconcile differences before changing authority.
+   Never fall back to a stale copy automatically.
+
+## Testing
+
+Use an isolated development login with schema creation rights. Point
+`TASKS_TEST_PG_CONFIG` at a private test connection file, then run
+`cargo test --locked --features server --test postgres_authority -- --ignored`.
+The test creates a unique disposable schema, migrates synthetic projects,
+uses the real HTTPS client and signed server, restarts, reconciles a lost
+response, and removes only that schema.

@@ -203,7 +203,7 @@ fn sha256(path: &Path) -> Result<(String, u64), ServiceError> {
     Ok((format!("{:x}", digest.finalize()), bytes))
 }
 
-fn check_db(conn: &Connection) -> Result<(), ServiceError> {
+pub(super) fn check_db(conn: &Connection) -> Result<(), ServiceError> {
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     let foreign_keys: i64 =
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -297,7 +297,7 @@ fn catalog_evidence(root: &Path) -> Result<DatabaseEvidence, ServiceError> {
     })
 }
 
-fn project_ids(root: &Path) -> Result<Vec<Uuid>, ServiceError> {
+pub(super) fn project_ids(root: &Path) -> Result<Vec<Uuid>, ServiceError> {
     let directory = root.join("projects");
     if !directory.exists() {
         return Ok(Vec::new());

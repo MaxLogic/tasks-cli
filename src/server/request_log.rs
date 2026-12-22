@@ -174,6 +174,13 @@ fn operation(method: &Method, uri: &Uri) -> (Option<Uuid>, &'static str) {
     if path == "/v1/viewer/projects" && method == Method::POST {
         return (None, "viewer_projects");
     }
+    match path {
+        "/v1/report" => return (None, "report"),
+        "/v1/directory" => return (None, "directory"),
+        "/v1/links" => return (None, "link_edit"),
+        p if p.starts_with("/v1/links/") => return (None, "links"),
+        _ => {}
+    }
     if path == "/v1/projects" {
         return (
             None,

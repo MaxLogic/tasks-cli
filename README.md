@@ -2,9 +2,9 @@
 
 A shared task backlog for coding agents and the architect who coordinates them.
 
-`tasks` keeps one SQLite task list per project. The database lives outside the
-working tree and is keyed by a project UUID, so switching branches, adding a
-worktree or re-cloning the repository leaves the backlog untouched. Every write
+The HTTPS server stores all projects in one PostgreSQL database. Each project
+keeps its UUID, key and local task numbers across branches, worktrees and
+machines. Every write
 states the task version it read, and a stale write fails instead of
 overwriting someone else's change.
 
@@ -23,9 +23,8 @@ The agent workflow around it lives in the bundled [skills](integration/README.md
   snapshot, the changed fields and the available context about who made the change.
 - **Implementation separate from acceptance.** `to-verify` marks work waiting for
   a verification gate; the `needs-human` label marks decisions for the user.
-- **Local first.** A local CLI needs no account, server or runtime beyond the
-  executable. An optional self-hosted HTTPS server provides shared access
-  across machines.
+- **One authority.** Each installation signs requests to the same server.
+  Local profiles hold credentials and pending request receipts.
 - **A Windows viewer** for reading and editing tasks, with keyboard navigation,
   conflict handling, saved drafts and screen-reader support.
 
@@ -35,9 +34,8 @@ tool has no built-in assignee or task lease.
 ## Install
 
 The CLI runs on Windows x64 and Linux x64; the viewer runs on Windows 11 x64.
-macOS has not been built or tested. Portable packages contain everything needed
-at runtime, including SQLite and, for the viewer, its Flutter runtime and a
-matching CLI.
+macOS has not been built or tested. Enroll each client with a running
+[PostgreSQL-backed server](docs/postgresql.md) before the quick tour.
 
 [Download portable packages](https://github.com/MaxLogic/tasks-cli/releases/latest)
 for the Windows CLI, Linux CLI or Windows viewer. See [installation](installation.md)
@@ -77,9 +75,6 @@ The project key (2-6 letters or digits, starting with a letter) is chosen at
 `init` and can be changed later with `tasks project-key --set NEW`. Input accepts
 `APP-1`, `app-001`, a bare `1` and the legacy `T-1` form for the same task.
 
-For an isolated trial with an architect supervising two worktrees, follow
-[the architect walkthrough](integration/architect-workflow.md).
-
 ## Everyday commands
 
 ```text
@@ -101,6 +96,43 @@ Global options (`--data-root`, `--project`, `--format`, `--windows-exe`) work
 before or after the subcommand. Bodies are read from a file, or from standard
 input with `-`. Pages hold 1 to 100 rows; pass the `next_after` cursor from one
 page unchanged to `--after` for the next.
+
+### Projects, reports and links
+
+These commands use the configured server and work outside a project directory.
+Use `tasks projects` for the whole directory, including archived projects.
+`tasks projects APP` resolves a code to the project's full name and UUID.
+
+```text
+tasks report --hours 24 --limit 50 --format json
+tasks report --hours 24 --limit 50 --changes-offset 50 --decisions-offset 0
+tasks link APP-12 LIB-7
+tasks link APP-12 https://tracker.example.org/browse/BUG-19 --kind issue
+tasks link APP-12 https://ci.example.org/runs/891 --kind evidence
+tasks links APP-12
+tasks open-link APP-12 8 --browser edge --profile "Profile 2"
+tasks unlink APP-12 8
+```
+
+The report covers recent changes and all outstanding human decisions. Only
+changes use the time window (1–8760 hours). Each section has its own offset
+and returns up to `--limit` rows (1–200). Check `changes_more` and
+`decisions_more` and advance the offset for the section you want to continue.
+
+Use project-qualified task IDs on both ends of a relationship. A task target
+defaults to `relates` and leaves readiness unchanged. Keep blocking dependencies
+within one project using `--deps`. A URL defaults to `issue` for an external
+report. Use `evidence` for a test result, review or other supporting material.
+Save stable HTTP(S) URLs up to 2048 bytes without credentials or temporary
+access tokens.
+
+Use the numeric link ID from `tasks links` when opening or removing a link.
+Opening requires both a browser and a profile. For `edge` or `chrome`, pass
+the profile directory name, such as `Default` or `Profile 2`. For `firefox`,
+pass the profile name. For `firefox-container`, pass a container name and
+install an extension that handles `ext+container` first. The CLI passes this
+selection to the browser on this machine and never retries in another profile.
+The browser handles sign-in. A successful launch only confirms process startup.
 
 ### Statuses and picking work
 
@@ -242,34 +274,24 @@ for the validation rules.
 
 ```text
 tasks bind --root "D:\Work\Project\subdir" --project UUID
-tasks --project UUID doctor
+tasks projects APP
 ```
 
-Data lives under `%LOCALAPPDATA%\MaxLogic\tasks-cli` on Windows and under
-`$XDG_DATA_HOME/MaxLogic/tasks-cli` (or `~/.local/share/MaxLogic/tasks-cli`) on
-Linux. Each project database is `projects/<UUID>/TASKS.sqlite`. `--data-root`
-selects an isolated root, which is what the tests use.
+Client configuration and recovery files live under `%LOCALAPPDATA%\MaxLogic\tasks-cli`
+on Windows and `$XDG_DATA_HOME/MaxLogic/tasks-cli` (default `~/.local/share/MaxLogic/tasks-cli`)
+on Linux. `--data-root` selects a different client profile.
 
 ## Windows and WSL
 
-Windows and native Linux keep separate storage, and one live database is never
-opened from both. To use the Windows backlog from WSL, delegate to the Windows
-executable:
-
-```bash
-TASKS_WINDOWS_EXE=/mnt/f/Tools/tasks.exe tasks list
-tasks --windows-exe /mnt/f/Tools/tasks.exe show APP-12
-```
-
-The Linux CLI converts path arguments with `wslpath`, passes stdin, stdout,
-stderr and the exit code through, and never falls back to Linux storage if the
-Windows executable fails to start. A native Linux run refuses `/mnt/<drive>` and
-remote data roots.
+Enroll each installation separately. A configured Linux profile takes precedence
+over Windows delegation. WSL can also delegate to an enrolled Windows executable
+with `--windows-exe`. Missing enrollment never starts a standalone backlog in
+the production build.
 
 ## Remote server
 
 Remote profiles send signed HTTPS requests to `tasks-server`, which owns the
-project databases. Remote writes keep request receipts, so a lost reply can be
+PostgreSQL database. Remote writes keep request receipts, so a lost reply can be
 reconciled instead of repeated. Remote access needs the server online, and local
 maintenance commands (`import`, `bulk-import`, `backup`, `migrate`, `doctor`) are
 refused against a remote profile. The server is built from this source; see
@@ -277,52 +299,13 @@ refused against a remote profile. The server is built from this source; see
 
 Each request signs the client protocol version and configured server UUID.
 Incompatible versions fail with an actionable update-required error (exit 5),
-without retrying. Deploy the server before updating clients. Ordinary commands
-make no capability-discovery request; attachment get and keyed detach keep their
-metadata/key safety requests. Existing capability-cache files are ignored.
-
-## Importing a Markdown backlog
-
-```text
-tasks --project UUID import --file TASKS.md
-tasks --project UUID import --file TASKS.md --map-file sections.json --apply --expect-sha256 HASH_FROM_PREVIEW
-tasks --project UUID export --out TASKS-export.md
-```
-
-Import previews by default. Apply requires the SHA-256 printed by the preview
-and an empty project, re-reads the source before writing and commits tasks,
-dependencies, rules, history and source provenance in one transaction. Unknown
-sections, duplicate IDs or a source that changed since the preview stop the
-apply with nothing written. Running the same import twice is a no-op.
-
-Export writes a deterministic Markdown snapshot that the importer reads back.
-It is for reading and review. The SQLite backup is the recovery authority.
+without retrying. Deploy the server before updating clients. Link mutations check the server capability before recording a pending request.
 
 ## Backup, restore and migration
 
-```text
-tasks --project UUID backup --out "D:\Backups\project.sqlite"
-```
-
-Backup uses SQLite's online backup API, validates the result (integrity,
-foreign keys, schema version and project UUID) and never overwrites an
-existing file.
-
-There is no in-place database restore command. To recover, stop task clients and restore
-into an isolated data root:
-
-```text
-mkdir D:\Recovery\projects\UUID
-copy D:\Backups\project.sqlite D:\Recovery\projects\UUID\TASKS.sqlite
-tasks --data-root D:\Recovery --project UUID doctor
-tasks --data-root D:\Recovery bind --root D:\RecoveredWorktree --project UUID
-```
-
-Do not run `init` here; it creates a new project identity.
-
-Schema upgrades are never implicit. `tasks migrate` takes and validates a fresh
-backup first, prints its path and keeps every earlier one. Older binaries refuse
-databases newer than they support.
+See [server setup and cutover](docs/postgresql.md). Keep a PostgreSQL dump for
+disaster recovery. Markdown exports support reading and review. Restore a task
+from its own history with `tasks restore`.
 
 ## Building from source
 
@@ -355,8 +338,8 @@ on Windows and Ubuntu and verifies the Windows viewer bundle.
 - Hard delete. History is append-only.
 - Automatic migration of a live project.
 - Retention of pre-migration backups. They accumulate until you remove them.
-- Full-fidelity Markdown export. Use the SQLite backup for recovery.
-- Opening one database from both Windows and native Linux. Use WSL delegation.
+- Full-fidelity Markdown export. Use a PostgreSQL dump for recovery.
+- Offline synchronization and cross-project blocking dependencies.
 
 ## License
 

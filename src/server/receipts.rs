@@ -91,6 +91,15 @@ pub fn lookup(
 /// Owning the connection ensures even a panic drops and rolls back the outer
 /// transaction. Callers must prepare/validate typed input before entering here.
 pub fn execute(
+    store: Store,
+    identity: &ReceiptIdentity,
+    canonical_request: &[u8],
+    mutation: impl FnOnce(&mut Store) -> Result<Value, AppError>,
+) -> Result<ReceiptResponse, AppError> {
+    execute_hosted(None, store, identity, canonical_request, mutation)
+}
+pub(super) fn execute_hosted(
+    pg: Option<&super::postgres::Authority>,
     mut store: Store,
     identity: &ReceiptIdentity,
     canonical_request: &[u8],
@@ -141,6 +150,9 @@ pub fn execute(
             body: serde_json::from_str(&body)?,
         });
     }
+    if pg.is_some() {
+        super::postgres::track(&store.conn)?;
+    }
     store.project_key = crate::keys::read_key(&store.conn)?;
     // The complete operation also has a savepoint: an operation consisting of
     // multiple successful store calls must not leak changes on terminal refusal.
@@ -170,7 +182,15 @@ pub fn execute(
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![identity.request_id.to_string(),identity.actor_id,identity.installation_id.to_string(),identity.route,digest,response.status,body],
     )?;
-    store.conn.execute_batch("COMMIT")?;
+    if let Some(pg) = pg {
+        super::postgres::commit(
+            pg,
+            &store,
+            response.body.get("catalog_name").and_then(Value::as_str),
+        )?;
+    } else {
+        store.conn.execute_batch("COMMIT")?;
+    }
     Ok(ReceiptResponse {
         receipt: Some(crate::remote::protocol::RequestReceipt {
             request_id: identity.request_id,

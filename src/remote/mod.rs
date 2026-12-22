@@ -4,6 +4,7 @@ pub mod client;
 pub mod command;
 pub mod config;
 pub mod credentials;
+pub(crate) mod directory;
 pub mod export;
 pub mod https;
 pub mod pending;

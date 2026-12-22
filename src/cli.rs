@@ -46,6 +46,9 @@ pub enum Command {
     #[cfg(feature = "remote")]
     #[command(subcommand)]
     Remote(RemoteCommand),
+    #[cfg(feature = "remote")]
+    #[command(flatten)]
+    Directory(DirectoryCommand),
     /// Preview silent context hook configuration; never edits harness settings.
     ContextSetup {
         /// Harness to configure: codex or claude-code.
@@ -352,6 +355,15 @@ impl Command {
             Self::Attachment(_) => "attachment",
             #[cfg(feature = "remote")]
             Self::Remote(_) => "remote",
+            #[cfg(feature = "remote")]
+            Self::Directory(command) => match command {
+                DirectoryCommand::Projects { .. } => "projects",
+                DirectoryCommand::Report { .. } => "report",
+                DirectoryCommand::Links { .. } => "links",
+                DirectoryCommand::Link { .. } => "link",
+                DirectoryCommand::Unlink { .. } => "unlink",
+                DirectoryCommand::OpenLink { .. } => "open-link",
+            },
             Self::ContextSetup { .. } => "context-setup",
             Self::ContextHook { .. } => "context-hook",
             Self::Init { .. } => "init",
@@ -379,6 +391,94 @@ impl Command {
             Self::Viewer(_) => "viewer",
         }
     }
+}
+
+#[cfg(feature = "remote")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum DirectoryCommand {
+    /// List all hosted projects, including archived projects, or resolve one project code.
+    Projects {
+        /// Project code, for example APP.
+        #[arg(value_parser = project_key_arg)]
+        code: Option<String>,
+    },
+    /// Show recent changes and outstanding human decisions across projects.
+    Report {
+        /// Look back this many hours for changes. Decisions have no time limit.
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=8760))]
+        hours: u32,
+        /// Rows per section, from 1 to 200.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+        /// Skip this many changes.
+        #[arg(long, default_value_t = 0)]
+        changes_offset: u32,
+        /// Skip this many pending decisions.
+        #[arg(long, default_value_t = 0)]
+        decisions_offset: u32,
+    },
+    /// List a task's relationships, external issues and evidence.
+    Links {
+        /// Project-qualified task ID, for example APP-12.
+        #[arg(value_parser = qualified_task)]
+        source: String,
+    },
+    /// Relate two tasks without blocking them, or record an external URL.
+    Link {
+        /// Project-qualified source task ID.
+        #[arg(value_parser = qualified_task)]
+        source: String,
+        /// Project-qualified target task ID, or an HTTP(S) URL for an issue or evidence.
+        target: String,
+        /// Link type. Defaults to relates for a task or issue for a URL.
+        #[arg(long, value_parser = ["relates", "issue", "evidence"])]
+        kind: Option<String>,
+    },
+    /// Remove one link by its numeric ID.
+    Unlink {
+        /// Project-qualified source task ID.
+        #[arg(value_parser = qualified_task)]
+        source: String,
+        /// Numeric ID from tasks links.
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        link_id: i64,
+    },
+    /// Open an issue or evidence URL in a specific local browser profile.
+    OpenLink {
+        /// Project-qualified source task ID.
+        #[arg(value_parser = qualified_task)]
+        source: String,
+        /// Numeric ID from tasks links.
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        link_id: i64,
+        /// Browser to launch. Firefox containers require the ext+container handler.
+        #[arg(long, value_enum)]
+        browser: Browser,
+        /// Edge/Chrome profile directory (e.g. "Profile 1"), Firefox profile or container name.
+        #[arg(long)]
+        profile: String,
+    },
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Browser {
+    Edge,
+    Chrome,
+    Firefox,
+    FirefoxContainer,
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn qualified_task(value: &str) -> Result<String, String> {
+    let task = crate::model::parse_task_ref(value)?;
+    if task.key.is_none() || task.id == 0 || task.id > i64::MAX as u64 {
+        return Err("use a project-qualified task ID such as APP-12".into());
+    }
+    Ok(crate::model::render_keyed_task_id(
+        task.key.as_deref(),
+        task.id,
+    ))
 }
 
 #[cfg(feature = "remote")]
@@ -414,8 +514,6 @@ pub enum RemoteCommand {
         #[arg(long, default_value_t = 15)]
         request_timeout_seconds: u64,
     },
-    /// Select local operation explicitly after pending writes are resolved.
-    Local,
     /// List outstanding request IDs without printing their task content.
     Pending,
     /// Resend an exact stored request/key to recover its original outcome.

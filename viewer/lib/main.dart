@@ -210,6 +210,7 @@ ViewerDataReader buildViewerReaders(
     update: client,
     clipboard: client,
     projectArchive: client,
+    report: client,
     drafts: drafts,
     probe: client.probe,
   );

@@ -10,6 +10,7 @@ abstract final class ViewerIcons {
   static const IconData check = Icons.check;
   static const IconData retry = Icons.replay;
   static const IconData refresh = Icons.refresh;
+  static const IconData report = Icons.view_list_outlined;
   static const IconData settings = Icons.settings_outlined;
   static const IconData help = Icons.help_outline;
   static const IconData clearSearch = Icons.clear;

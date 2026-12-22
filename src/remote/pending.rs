@@ -66,7 +66,7 @@ impl PendingWrite {
             ("POST", ["", "v1", "projects", project, "tasks", task, "attachments", "detach"]) => {
                 self.format_version == 1 && valid_project_task(project, task)
             }
-            ("POST", ["", "v1", "projects"]) => true,
+            ("POST", ["", "v1", "projects" | "links"]) => true,
             (method, ["", "v1", "projects", project, resource]) => {
                 let canonical = Uuid::parse_str(project)
                     .is_ok_and(|id| !id.is_nil() && id.to_string() == *project);

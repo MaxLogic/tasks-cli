@@ -152,18 +152,6 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                 json!({"backend":"remote","server_id":server_id,"credential_id":credential_id}),
             )?;
         }
-        RemoteCommand::Local => {
-            std::fs::create_dir_all(root)?;
-            let pending = PendingStore::new(root)?;
-            let _lock = pending.lock()?;
-            if !pending.list()?.is_empty() {
-                return Err(AppError::Validation(
-                    "reconcile pending writes before selecting local operation".into(),
-                ));
-            }
-            config::save(root, &Profile::Local)?;
-            print_json(json!({"backend":"local"}))?;
-        }
         RemoteCommand::Pending => {
             std::fs::create_dir_all(root)?;
             let store = PendingStore::new(root)?;
@@ -200,6 +188,12 @@ pub fn execute(cli: &Cli, root: &Path, profile: &Profile) -> Result<(), AppError
 }
 
 fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), AppError> {
+    if let Command::Directory(command) = &cli.command {
+        return print(
+            super::directory::execute(command, root, client)?,
+            cli.format,
+        );
+    }
     if let Command::Attachment(command @ crate::cli::AttachmentCommand::Clipboard) = &cli.command {
         print(
             super::attachment::execute(client, root, "", command)?,
@@ -583,9 +577,19 @@ fn execute_viewer(
                 let parts=pending.target.split('/').collect::<Vec<_>>();
                 let project_id=parts.get(3).filter(|s| Uuid::parse_str(s).is_ok()).copied()
                     .or_else(||pending.payload.get("project_id").and_then(serde_json::Value::as_str));
-                let operation=if pending.target.ends_with("/attachments") {"attachment_add"} else if pending.target.ends_with("/attachments/detach") {"attachment_detach"} else if pending.target.ends_with("/viewer/update") {"viewer_update"} else if pending.target.ends_with("/archive") {"archive"}
-                    else if pending.target == "/v1/projects" {"init"} else if pending.method == "PATCH" {"update"}
-                    else if pending.target.ends_with("/tasks") {"create"} else if pending.target.ends_with("/rules") {"rules_set"} else {"project_key"};
+                let operation = match pending.target.as_str() {
+                    "/v1/links" if pending.payload.get("remove").is_some() => "unlink",
+                    "/v1/links" => "link",
+                    "/v1/projects" => "init",
+                    path if path.ends_with("/attachments") => "attachment_add",
+                    path if path.ends_with("/attachments/detach") => "attachment_detach",
+                    path if path.ends_with("/viewer/update") => "viewer_update",
+                    path if path.ends_with("/archive") => "archive",
+                    _ if pending.method == "PATCH" => "update",
+                    path if path.ends_with("/tasks") => "create",
+                    path if path.ends_with("/rules") => "rules_set",
+                    _ => "project_key",
+                };
                 Ok(json!({"request_id":id,"project_id":project_id,"operation":operation,
                     "task_id":pending.recovery_task_id(),
                     "archived":pending.payload.get("archived"),"outcome_known":store.confirmation(&pending)?.is_some()}))

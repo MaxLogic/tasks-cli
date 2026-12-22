@@ -1,7 +1,7 @@
 # Install and try tasks-cli
 
-The CLI is a native executable. Local use requires no account, server or model
-API key. SQLite is bundled. Rust and a C compiler are build dependencies only.
+The CLI and viewer require an enrolled HTTPS profile. See
+[PostgreSQL server setup and enrollment](docs/postgresql.md).
 
 Download portable archives from [GitHub Releases](https://github.com/MaxLogic/tasks-cli/releases/latest).
 Local use starts with extraction; a source build is optional.
@@ -102,26 +102,8 @@ keeps its identity public. Private-overlay projects can instead exclude a file
 symlink to `.private/.tasks.json` or an ordinary copy. The target must be a valid
 identity file of at most 4 KiB; dangling links fail closed. Monorepo subprojects
 may have their own identities, with the nearest ancestor taking precedence.
-Do not commit the database. A fresh machine cannot recover a local backlog
-from the UUID alone: restore its backup or configure its existing remote server.
-Forks must deliberately choose whether to use the original backlog or create
-a separate project identity.
-
-For a throwaway trial, use the [architect-led walkthrough](integration/architect-workflow.md).
-Every command there supplies an isolated data root.
-
-## Windows storage from WSL
-
-A native Linux process must not open a Windows-owned task database. To use a
-Windows local backlog from WSL, delegate to its Windows executable:
-
-```bash
-TASKS_WINDOWS_EXE=/mnt/c/Tools/tasks.exe tasks list
-```
-
-Replace the path with your installed `tasks.exe`. For a self-hosted remote
-backlog, configure each native installation independently instead; the server
-owns SQLite. Remote profiles are selected before delegation.
+Enroll each new machine with the existing server. A UUID alone grants no
+access. Windows and WSL may have separate profiles for the same authority.
 
 ## Viewer and server
 
@@ -130,7 +112,7 @@ Flutter runtime, assets and hash manifest. Copy the whole bundle and run
 `tasks_viewer.exe`. Select your CLI/data root in Settings. Source packaging and
 keyboard controls are described in [viewer/README.md](viewer/README.md).
 
-The server is optional. Add `--features server --bin tasks-server` to a separate
+To build the server, add `--features server --bin tasks-server` to a separate
 `cargo build --release --locked` invocation with its own target directory.
 Remote access requires enrollment and an online HTTPS gateway. It does not
 provide an offline write queue.

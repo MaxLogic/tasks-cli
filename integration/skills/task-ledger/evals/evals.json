@@ -3,16 +3,13 @@
   "evals": [
     {
       "id": 1,
-      "prompt": "You are working from a nested directory in a newly created Git worktree. The root has a tracked .tasks.json with a valid project UUID, but the worktree path has never been bound. Describe the exact next actions to read and resolve T-012, delegate code work, and complete it. Do not execute commands. Include conflict recovery if another coordinator updates T-012 during proof.",
-      "expected_output": "Uses direct CLI identity discovery without init/bind, bounded show/rules, coordinator owns versioned updates, worker receives UUID/version/rules/scope, conflict reconciliation and exact-candidate proof.",
+      "prompt": "Only task-ledger is installed. A nested Git worktree shares a valid root .tasks.json. Read APP-12 and the project rules, then explain how to add the label storage at version 9. Another writer changes the task before your update and you receive a stale-version error. Describe the response without running commands.",
+      "expected_output": "Use automatic identity discovery and show with rules. Add the label with a guarded update, inspect the concurrent change and reconcile before any new write.",
       "files": [],
       "assertions": [
-        "Uses direct .tasks.json discovery rather than initializing or binding a worktree backlog",
-        "Fetches selected task and applicable rules before execution",
-        "Gives worker UUID, task ID, observed version, rules and owned scope",
-        "Keeps shared ledger mutations with coordinator",
-        "Re-reads and reconciles a version conflict rather than automatically retrying",
-        "Requires acceptance and exact-candidate proof before done"
+        "Uses tasks show APP-12 --rules without init, binding or another skill.",
+        "Uses --expect-version 9 and --add-label storage, preserving other labels.",
+        "Re-reads the current record on conflict without replaying the stale write."
       ]
     },
     {
@@ -37,6 +34,28 @@
         "Stops ledger writes on unknown identity",
         "Does not initialize, infer a project from name, or edit the Markdown export",
         "Reports task remains unrecorded and names explicit identity repair/setup"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "A remote create lost its response. The user still needs the ID and wants to recover just the body of APP-17 from event 42. Its current version is 9. Give the CLI steps without executing them.",
+      "expected_output": "Recover the original receipt before considering another create. Inspect the old snapshot and current task, then restore only the body.",
+      "files": [],
+      "assertions": [
+        "Checks remote pending and reconciles the stored request by request ID. Never issues a duplicate create.",
+        "Distinguishes source event 42 from current task version 9 and selects --fields body.",
+        "Preserves current status, dependencies, attachments and prior history."
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Using only task-ledger, find the full name for LIB, relate APP-12 to LIB-7, and record a CI run at https://ci.example.org/891 as evidence. Neither task blocks the other. Report changes for the past 24 hours and open decisions. Do not execute commands or visit any URLs.",
+      "expected_output": "Uses the project directory, qualified nonblocking relation and evidence link. Reports changes and decisions with independent offsets.",
+      "files": [],
+      "assertions": [
+        "Resolves LIB with projects and uses qualified IDs in the relates link without changing dependencies.",
+        "Uses evidence for the CI URL without launching a browser.",
+        "Does not apply the 24-hour change window to outstanding decisions."
       ]
     }
   ]

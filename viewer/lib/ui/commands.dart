@@ -26,6 +26,8 @@ enum CommandScope {
   conflict,
   conflictReview,
   historyComparison,
+  report,
+  reportPreview,
   restoreDraft,
   enrichmentPreview,
   attachmentAttach,
@@ -45,6 +47,8 @@ bool isDialogScope(CommandScope scope) {
     case CommandScope.markDoneDirty:
     case CommandScope.conflict:
     case CommandScope.historyComparison:
+    case CommandScope.report:
+    case CommandScope.reportPreview:
     case CommandScope.conflictReview:
     case CommandScope.restoreDraft:
     case CommandScope.attachmentAttach:
@@ -440,6 +444,20 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
       ),
     ],
     alsoIn: const <HelpGroup>[HelpGroup.editor],
+  ),
+  CommandSpec(
+    id: 'global.report',
+    scope: CommandScope.global,
+    group: HelpGroup.global,
+    label: 'Cross-project report',
+    description: 'Read changes in the last 24 hours and all outstanding human decisions across projects.',
+    activators: const [
+      SingleActivator(
+        LogicalKeyboardKey.keyR,
+        control: true,
+        includeRepeats: false,
+      ),
+    ],
   ),
   CommandSpec(
     id: 'global.settings',
@@ -1006,6 +1024,32 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     ],
   ),
 
+  CommandSpec(
+    id: 'report.refresh',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Refresh report',
+    description: 'Reload both sections from the first page. Enter previews the current task.',
+    activators: const [
+      SingleActivator(LogicalKeyboardKey.f5, includeRepeats: false),
+    ],
+  ),
+  CommandSpec(
+    id: 'report.changes',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Recent changes',
+    description: 'Focus the changes list in the cross-project report.',
+    activators: [_alt(LogicalKeyboardKey.keyA)],
+  ),
+  CommandSpec(
+    id: 'report.decisions',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Human decisions',
+    description: 'Focus all outstanding decisions in the cross-project report.',
+    activators: [_alt(LogicalKeyboardKey.keyD)],
+  ),
   // -------------------------------------------------------------- settings
   CommandSpec(
     id: 'settings.cliPath',

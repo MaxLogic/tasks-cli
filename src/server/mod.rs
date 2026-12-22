@@ -1,8 +1,10 @@
 //! Server-local identity and credential state. No network admin operations.
 pub mod api;
 pub mod attachments;
+mod directory;
 mod export;
 pub mod maintenance;
+pub mod postgres;
 pub mod receipts;
 mod request_log;
 pub mod signatures;
@@ -84,6 +86,7 @@ pub struct OwnedServer {
     // Contention falls back to connect(), preserving SQLite's busy timeout.
     nonce_connection: std::sync::Mutex<Option<Connection>>,
     _ownership: ExclusiveLock,
+    pub(crate) pg: Option<postgres::Authority>,
 }
 
 impl OwnedServer {
@@ -126,6 +129,7 @@ impl OwnedServer {
             catalog_connection: std::sync::Mutex::new(connection),
             nonce_connection: std::sync::Mutex::new(Some(nonce_connection)),
             _ownership: ownership,
+            pg: None,
         })
     }
 
@@ -178,6 +182,7 @@ impl OwnedServer {
             catalog_connection: std::sync::Mutex::new(connection),
             nonce_connection: std::sync::Mutex::new(Some(nonce_connection)),
             _ownership: ownership,
+            pg: None,
         })
     }
 
@@ -345,6 +350,9 @@ impl OwnedServer {
         if key.is_weak() {
             return Err(ServiceError::Validation("weak Ed25519 public key"));
         }
+        if let Some(pg) = &self.pg {
+            return pg.register(registration);
+        }
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = Uuid::new_v4();
@@ -355,6 +363,9 @@ impl OwnedServer {
     }
 
     pub fn revoke(&self, credential: Uuid) -> Result<(), ServiceError> {
+        if let Some(pg) = &self.pg {
+            return pg.revoke(credential);
+        }
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let registration = Self::lookup(&transaction, credential, false)?;
@@ -399,6 +410,9 @@ impl OwnedServer {
     }
 
     pub fn credential(&self, credential: Uuid) -> Result<Registration, ServiceError> {
+        if let Some(pg) = &self.pg {
+            return pg.credential(credential);
+        }
         Self::lookup(&self.connect()?, credential, true)
     }
 
@@ -412,6 +426,9 @@ impl OwnedServer {
         now: i64,
     ) -> Result<(), ServiceError> {
         let _nonce = timing::Phase::Nonce.start();
+        if let Some(pg) = &self.pg {
+            return pg.consume(credential, nonce, expires, now);
+        }
         let open = timing::Phase::NonceOpen.start();
         let mut retained = match self.nonce_connection.try_lock() {
             Ok(connection) => Some(connection),

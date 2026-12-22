@@ -1052,6 +1052,88 @@ void main() {
   });
 
   group('task and detail reads', () {
+    test(
+      'report is global, paged, and previews the selected project',
+      () async {
+        final launcher = ScriptedLauncher();
+        final client = await probedClient(launcher);
+        final row = {
+          'project_id': projectUuid,
+          'project_key': null,
+          'project_name': 'Alpha',
+          'id': 42,
+          'display_id': 'T-042',
+          'title': 'Parser rewrite',
+        };
+        final data = {
+          'command': 'report',
+          'changes': [
+            {
+              ...row,
+              'operation': 'update',
+              'event_id': 9,
+              'version': 7,
+              'changed_ms': 1700000001000,
+            },
+          ],
+          'decisions': [
+            {...row, 'status': 'blocked'},
+          ],
+          'changes_more': true,
+          'decisions_more': false,
+        };
+        String document() =>
+            jsonEncode({'schema_version': 1, 'project_id': null, 'data': data});
+        launcher.replyWith(document());
+        final page = await client.fetchReport(
+          changesOffset: 50,
+          decisionsOffset: 100,
+        );
+        expect(launcher.launches.last.arguments, [
+          '--data-root',
+          r'C:\store',
+          '--format',
+          'json',
+          'report',
+          '--hours',
+          '24',
+          '--limit',
+          '50',
+          '--changes-offset',
+          '50',
+          '--decisions-offset',
+          '100',
+        ]);
+        expect(page.changesMore, isTrue);
+        expect(page.changes.single.change?.eventId, 9);
+        expect(page.decisions.single.status, 'blocked');
+        launcher.replyWith(showDocument());
+        expect((await client.fetchReportTask(page.decisions.single)).id, 42);
+        expect(
+          launcher.launches.last.arguments,
+          containsAllInOrder([
+            '--project',
+            projectUuid,
+            'viewer',
+            'show',
+            'T-042',
+          ]),
+        );
+
+        launcher.replyWith(showDocument(projectId: 'other'));
+        await expectLater(
+          client.fetchReportTask(page.changes.single),
+          throwsA(isA<ViewerMalformedResponseFailure>()),
+        );
+        data['changes_more'] = 'false';
+        launcher.replyWith(document());
+        await expectLater(
+          client.fetchReport(),
+          throwsA(isA<ViewerMalformedResponseFailure>()),
+        );
+      },
+    );
+
     test('viewer tasks routes by project UUID and sends the query', () async {
       final launcher = ScriptedLauncher();
       final client = await probedClient(launcher);

@@ -35,8 +35,7 @@ pub enum Profile {
 fn invalid() -> AppError {
     AppError::Remote {
         code: "remote_configuration",
-        message: "invalid client.toml; configure a local backend or a valid HTTPS remote profile"
-            .into(),
+        message: "invalid client.toml; configure a valid HTTPS remote profile".into(),
         request_id: None,
     }
 }

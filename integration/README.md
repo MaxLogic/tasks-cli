@@ -1,14 +1,15 @@
-# SQLite task skills
+# Using tasks with an agent
 
-`task-ledger` is the product-owned skill deployed from `integration/skills/task-ledger/`;
-it owns project identity, CLI queries, and versioned writes. The workflow skills
-`create-task` (formulation) and `resolve-task` (single-task execution and review)
-live in `agent-toolkit/skills/` alongside `orchestrate`. The example UUID is
-illustrative and must not be used for setup.
+Install the [task-ledger skill](skills/task-ledger/SKILL.md) by placing the
+entire `integration/skills/task-ledger/` directory in your agent's skill
+directory. Include `references/` so the agent can look up recovery,
+attachments, reports and links. Put `tasks` on PATH and configure project
+access before using the skill. No other skill or MCP server is required.
 
-Install/evaluate `task-ledger` together with the workflow skills. The Rust CLI discovers the
-nearest `.tasks.json`; no skill reads SQLite directly or maintains Markdown task
-state.
+The skill explains the CLI. Keep task templates, delegation, proof, review
+and completion policies in your own workflow. Read project rules before
+making changes. The CLI discovers the nearest `.tasks.json`. Treat exported
+Markdown as a snapshot.
 
 ## Explicit project setup
 
@@ -20,7 +21,7 @@ returned project UUID. Do not generate a UUID independently.
 
 The command creates root `.tasks.json` with only
 `{"project_id":"<returned-project-uuid>"}`, using lowercase canonical UUID
-text. Commit it as project configuration.
+text. Follow the repository's policy for tracking or privately linking it.
 The schema is [project-identity.schema.json](project-identity.schema.json).
 The file contains identity only, never machine-specific database paths.
 Review its changes like other project configuration. A copied UUID selects that
@@ -62,5 +63,4 @@ the test worktree through Git. They do not use the user's default store.
 For a first run, see [installation](../installation.md) and the
 [architect-led worktree example](architect-workflow.md). The architect owns
 assignment and lifecycle transitions; workers return changes and evidence.
-The three skills express that workflow through the CLI. CLI operation does not
-require installing the skills or an MCP server.
+The CLI also works without installing any skills.

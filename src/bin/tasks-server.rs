@@ -30,6 +30,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Admin {
+    ImportPostgres,
     Init,
     Migrate,
     Info,
@@ -65,8 +66,33 @@ fn main() {
     }
 }
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let config = std::env::var_os("TASKS_PG_CONFIG").map(PathBuf::from);
     match cli.command {
         Command::Admin { command } => {
+            if matches!(command, Admin::ImportPostgres) {
+                tasks_cli::server::postgres::import(
+                    &cli.data_root,
+                    config.as_deref().ok_or("TASKS_PG_CONFIG required")?,
+                )?;
+                return Ok(());
+            }
+            if let Some(file) = &config {
+                if matches!(command, Admin::Init) {
+                    let temporary = tempfile::tempdir()?;
+                    let server = OwnedServer::initialize(temporary.path())?;
+                    let id = server.server_id();
+                    drop(server);
+                    tasks_cli::server::postgres::import(temporary.path(), file)?;
+                    println!("{}", serde_json::json!({"server_id":id}));
+                    return Ok(());
+                }
+                if !matches!(
+                    command,
+                    Admin::Info | Admin::Register { .. } | Admin::Revoke { .. }
+                ) {
+                    return Err("use pg_dump and pg_restore for PostgreSQL maintenance".into());
+                }
+            }
             if matches!(command, Admin::Migrate) {
                 let result = OwnedServer::migrate_all(&cli.data_root)?;
                 println!("{}", serde_json::to_string(&result)?);
@@ -82,7 +108,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&result)?);
                 return Ok(());
             }
-            let server = OwnedServer::open(&cli.data_root)?;
+            let server = if let Some(file) = config {
+                tasks_cli::server::postgres::open(&cli.data_root, &file)?
+            } else {
+                OwnedServer::open(&cli.data_root)?
+            };
             match command {
                 Admin::Info => println!("{}", serde_json::json!({"server_id":server.server_id()})),
                 Admin::Register { registration_file } => {
@@ -123,18 +153,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         )?)?
                     );
                 }
-                Admin::Init | Admin::Migrate | Admin::Restore { .. } => {}
+                Admin::ImportPostgres | Admin::Init | Admin::Migrate | Admin::Restore { .. } => {}
             }
         }
         Command::Serve { listen } => {
-            let server = OwnedServer::open(&cli.data_root)?;
+            let server = if let Some(file) = config {
+                tasks_cli::server::postgres::open(&cli.data_root, &file)?
+            } else if cfg!(debug_assertions) || cfg!(feature = "test-hooks") {
+                OwnedServer::open(&cli.data_root)?
+            } else {
+                return Err("TASKS_PG_CONFIG is required to serve".into());
+            };
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .max_blocking_threads(8)
                 .enable_all()
                 .build()?;
+            let state = ServiceState::new(server);
+            let keep_alive = state.clone();
             runtime.block_on(async move {
-                let state=ServiceState::new(server);
+
                 let listener=tokio::net::TcpListener::bind(listen).await?;
                 let (stop_send,stop_receive)=tokio::sync::oneshot::channel::<()>();
                 let app=state.router();
@@ -155,6 +193,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     },
                 }
             })?;
+            drop(runtime);
+            drop(keep_alive);
         }
     }
     Ok(())

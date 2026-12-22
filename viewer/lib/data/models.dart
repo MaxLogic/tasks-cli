@@ -1977,6 +1977,96 @@ int _requireIntValue(Object? value, String path) {
   throw ViewerMalformedResponseFailure('field "$path" must be an integer');
 }
 
+/// One report read returns two independently paginated sections.
+abstract interface class ReportReader {
+  Future<ReportPage> fetchReport({
+    int changesOffset = 0,
+    int decisionsOffset = 0,
+  });
+  Future<TaskDetail> fetchReportTask(ReportRow row);
+  void cancelScope(String scopeKey);
+}
+
+typedef ReportChange = ({
+  int eventId,
+  int version,
+  int changedMs,
+  String operation,
+});
+typedef ReportRow = ({
+  String projectId,
+  String projectName,
+  int id,
+  String displayId,
+  String title,
+  ReportChange? change,
+  String? status,
+});
+
+final class ReportPage {
+  const ReportPage({
+    required this.changes,
+    required this.decisions,
+    required this.changesMore,
+    required this.decisionsMore,
+  });
+
+  static const limit = 50;
+  final List<ReportRow> changes, decisions;
+  final bool changesMore, decisionsMore;
+
+  factory ReportPage.fromJson(Map<String, Object?> data) {
+    const root = r'$.data';
+    List<ReportRow> read(String section, {required bool changes}) {
+      final path = '$root.$section';
+      final items = _requireList(_requiredValue(data, section, root), path);
+      if (items.length > limit) {
+        throw ViewerMalformedResponseFailure('too many rows in $path');
+      }
+      return List<ReportRow>.generate(items.length, (index) {
+        final at = '$path[$index]';
+        final row = _requireObject(items[index], at);
+        final project = _requireString(row, 'project_id', at);
+        final key = _requiredNullableString(row, 'project_key', at);
+        final id = _requireInt(row, 'id', at);
+        final display = _requireString(row, 'display_id', at);
+        if (project.trim().isEmpty ||
+            id <= 0 ||
+            display != viewerCanonicalTaskId(id, key)) {
+          throw ViewerMalformedResponseFailure('invalid task identity in $at');
+        }
+        final changedMs = changes ? _requireInt(row, 'changed_ms', at) : null;
+        if (changedMs != null && changedMs.abs() > 8640000000000000) {
+          throw ViewerMalformedResponseFailure('invalid change time in $at');
+        }
+        return (
+          projectId: project,
+          projectName: _requireString(row, 'project_name', at),
+          id: id,
+          displayId: display,
+          title: _requireString(row, 'title', at),
+          change: changedMs == null
+              ? null
+              : (
+                  eventId: _requireInt(row, 'event_id', at),
+                  version: _requireInt(row, 'version', at),
+                  operation: _requireString(row, 'operation', at),
+                  changedMs: changedMs,
+                ),
+          status: changes ? null : _requireStatus(row['status'], '$at.status'),
+        );
+      }, growable: false);
+    }
+
+    return ReportPage(
+      changes: read('changes', changes: true),
+      decisions: read('decisions', changes: false),
+      changesMore: _requireBool(data, 'changes_more', root),
+      decisionsMore: _requireBool(data, 'decisions_more', root),
+    );
+  }
+}
+
 /// The read surface a task list needs.
 abstract interface class TaskReader {
   Future<TaskPage> fetchTasks(String projectId, TaskQuery query);

@@ -319,6 +319,15 @@ fn execute(cli: Cli) -> Result<(), AppError> {
         let code = interop::delegate(&cli)?;
         std::process::exit(code);
     }
+    // Production never creates a private backlog when enrollment is missing.
+    // Debug fixtures keep the legacy engine for migration regression tests.
+    if !cfg!(any(debug_assertions, feature = "test-hooks"))
+        && !matches!(&cli.command, Command::Viewer(ViewerCommand::Info))
+    {
+        return Err(AppError::validation(
+            "an enrolled server profile is required; run tasks remote configure --help",
+        ));
+    }
     if let Command::Viewer(command) = &cli.command {
         // `viewer info` answers without touching a data root or a store.
         return execute_viewer(&cli, command);
@@ -328,6 +337,10 @@ fn execute(cli: Cli) -> Result<(), AppError> {
     }
     let data_root = resolved_root(&cli)?;
     match &cli.command {
+        #[cfg(feature = "remote")]
+        Command::Directory(_) => {
+            return Err(AppError::validation("configure a hosted profile with tasks remote configure before using cross-project commands"));
+        }
         Command::Init { root, key } => {
             let mut explicit_project = cli
                 .project
@@ -729,7 +742,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
             };
             match cli.command.clone() {
                 #[cfg(feature = "remote")]
-                Command::Remote(_) => unreachable!(),
+                Command::Remote(_) | Command::Directory(_) => unreachable!(),
                 Command::Create {
                     priority,
                     labels,

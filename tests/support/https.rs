@@ -177,11 +177,7 @@ impl TlsFixture {
                 stream.read_exact(&mut body).unwrap();
                 match &reply {
                     Reply::JsonRoutes(routes) => {
-                        let value = &routes
-                            .iter()
-                            .find(|(path, _)| *path == uri.path())
-                            .unwrap()
-                            .1;
+                        let value = &routes.iter().find(|(path, _)| *path == first[1]).unwrap().1;
                         let body = serde_json::to_vec(value).unwrap();
                         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
                         stream.write_all(&body).unwrap();

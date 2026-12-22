@@ -116,6 +116,7 @@ Global bindings:
 | `F3` | Reveal and focus the task description/body, including the editable draft body |
 | `F4` | Edit the selected task |
 | `F5` | Refresh the workspace, preserving draft and focus |
+| `Ctrl+R` | Cross-project report |
 | `F6` / `Shift+F6` | Next/previous region: Projects, Tasks, Task details, Status |
 | `F10` | Hotkey help |
 | `Ctrl+F` | Focus the text filter of the focused Projects/Tasks region, otherwise the last focused list |
@@ -160,6 +161,18 @@ bundled, so playback needs no network access and no credentials. Their
 provenance manifest travels with them in
 `data/flutter_assets/assets/announcements/manifest.json`; `catalog.json` and
 the manifest are verified against the packaged clips at build time.
+
+## Cross-project report
+
+Press Ctrl+R or use **Cross-project report** on the toolbar. Alt+A lists
+activity in the last 24 hours. Alt+D lists all outstanding human decisions,
+including older tasks. Each list has its own **Previous page** and **Next
+page** buttons. F5 reloads both from page one.
+
+Use the arrow keys to select a row. Enter opens a read-only preview of
+the current task, even when the row records an older change. Escape returns
+to the report. Escape again returns to the workspace with any unsaved edit
+intact. This view requires a CLI and server that support `tasks report`.
 
 ## Compare and restore task history
 

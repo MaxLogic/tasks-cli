@@ -18,6 +18,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../app_environment.dart';
 import '../controllers/announcement_controller.dart';
+import '../data/models.dart' show ReportReader;
 import '../data/settings_draft.dart';
 import '../platform/crash_reporting.dart';
 import '../platform/viewer_startup.dart';
@@ -28,6 +29,7 @@ import 'viewer_motion.dart';
 import 'commands.dart';
 import 'dialog_scope.dart';
 import 'keyboard_help_dialog.dart';
+import 'report_dialog.dart';
 import 'settings_dialog.dart';
 import 'status_bar.dart';
 import 'viewer_controls.dart';
@@ -104,6 +106,7 @@ class ViewerRegionHandles {
 /// shell then says so instead of pretending the command succeeded.
 class ViewerShellActions {
   const ViewerShellActions({
+    this.report,
     this.onRefresh,
     this.onEditTask,
     this.onMarkDone,
@@ -126,6 +129,7 @@ class ViewerShellActions {
   });
 
   final VoidCallback? onRefresh;
+  final ReportReader? report;
   final VoidCallback? onEditTask;
   final VoidCallback? onMarkDone;
   final VoidCallback? onEnrichClipboard;
@@ -780,6 +784,9 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
       case 'global.activate':
         widget.actions.onActivate?.call();
         return true;
+      case 'global.report':
+        unawaited(_openReport());
+        return true;
       case 'global.settings':
         unawaited(openSettings());
         return true;
@@ -896,6 +903,27 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     await showModal<void>(
       CommandScope.keyboardHelp,
       (context) => KeyboardHelpDialog(activeScope: scope),
+    );
+  }
+
+  Future<void> _openReport() async {
+    final reader = widget.actions.report;
+    if (reader == null) {
+      announce('This workspace does not support cross-project reports.');
+      return;
+    }
+    final key = GlobalKey<ReportDialogState>();
+    await showModal<void>(
+      CommandScope.report,
+      (context) => ReportDialog(
+        key: key,
+        reader: reader,
+        preview: (row) => showModal<void>(
+          CommandScope.reportPreview,
+          (context) => ReportPreview(reader: reader, row: row),
+        ),
+      ),
+      onCommand: (id) => key.currentState?.handle(id) ?? KeyEventResult.ignored,
     );
   }
 
@@ -1154,6 +1182,14 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
               ],
             ),
           ),
+          if (widget.actions.report != null) ...[
+            IconButton(
+              tooltip: 'Cross-project report (Ctrl+R)',
+              onPressed: () => unawaited(_openReport()),
+              icon: const Icon(ViewerIcons.report),
+            ),
+            const SizedBox(width: 8),
+          ],
           Tooltip(
             message: 'Refresh (F5)',
             excludeFromSemantics: true,

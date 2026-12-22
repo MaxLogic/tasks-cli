@@ -130,6 +130,7 @@ class _ViewerWorkspaceProviderState extends State<ViewerWorkspaceProvider>
           update: widget.readers.update,
           clipboard: widget.readers.clipboard,
           projectArchive: widget.readers.projectArchive,
+          report: widget.readers.report,
           drafts: widget.drafts,
           probe: widget.readers.probe,
         );
@@ -294,6 +295,7 @@ class ViewerWorkspaceHost extends StatelessWidget {
             startup: startup,
             crashReporter: crashReporter,
             actions: ViewerShellActions(
+              report: readers.report,
               onRefresh: () => unawaited(model.refresh()),
               onBack: () {
                 if (model.canGoBack) {

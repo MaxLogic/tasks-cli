@@ -73,7 +73,8 @@ pub(super) fn upload(
             crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
         let attribution = api::context(auth, Attribution::default())?;
         crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
-        return Ok(receipts::execute(
+        return Ok(receipts::execute_hosted(
+            server.pg.as_ref(),
             Store::open_rw(server.data_root(), &project.to_string())?,
             &identity,
             bytes,
@@ -139,23 +140,33 @@ fn execute(
     if let Ok((metadata, _)) = &prepared {
         store.set_attribution(&metadata.attribution)?;
     }
-    Ok(receipts::execute(store, identity, bytes, |store| {
-        let (metadata, items) = prepared?;
-        let result =
-            store.attach_borrowed(task, metadata.expect_version, &items, &Limits::PRODUCTION)?;
-        api::output(
-            store,
-            CommandPayload::AttachmentAdd {
-                id: result.id,
-                display_id: store.display_id(result.id),
-                status: result.status.to_string(),
-                version: result.version,
-                event_id: result.event_id,
-                attachments: result.attachments,
-                attachment_state: result.attachment_state,
-            },
-        )
-    })?)
+    Ok(receipts::execute_hosted(
+        server.pg.as_ref(),
+        store,
+        identity,
+        bytes,
+        |store| {
+            let (metadata, items) = prepared?;
+            let result = store.attach_borrowed(
+                task,
+                metadata.expect_version,
+                &items,
+                &Limits::PRODUCTION,
+            )?;
+            api::output(
+                store,
+                CommandPayload::AttachmentAdd {
+                    id: result.id,
+                    display_id: store.display_id(result.id),
+                    status: result.status.to_string(),
+                    version: result.version,
+                    event_id: result.event_id,
+                    attachments: result.attachments,
+                    attachment_state: result.attachment_state,
+                },
+            )
+        },
+    )?)
 }
 pub(crate) struct Download {
     pub metadata: frame::DownloadMetadata,

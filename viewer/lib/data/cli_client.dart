@@ -162,6 +162,7 @@ class ViewerCliClient
         CancellableProjectReader,
         CancellableTaskReader,
         CancellableTaskDetailReader,
+        ReportReader,
         TaskUpdateWriter,
         TaskWriteReconciler,
         ClipboardEnricher,
@@ -520,14 +521,57 @@ class ViewerCliClient
     return TaskPage.fromJson(envelope.data);
   }
 
+  @override
+  Future<ReportPage> fetchReport({
+    int changesOffset = 0,
+    int decisionsOffset = 0,
+  }) async {
+    final envelope = await runViewerCommand(
+      scopeKey: 'report',
+      arguments: [
+        '--data-root',
+        _requireDataRoot('loading the cross-project report'),
+        '--format',
+        'json',
+        'report',
+        '--hours',
+        '24',
+        '--limit',
+        ReportPage.limit.toString(),
+        '--changes-offset',
+        changesOffset.toString(),
+        '--decisions-offset',
+        decisionsOffset.toString(),
+      ],
+      expectedCommands: const {'report'},
+    );
+    if (envelope.projectId != null) {
+      throw const ViewerMalformedResponseFailure(
+        'expected a cross-project report',
+      );
+    }
+    return ReportPage.fromJson(envelope.data);
+  }
+
+  @override
+  Future<TaskDetail> fetchReportTask(ReportRow row) =>
+      _readTask(row.projectId, row.id, 'report-task');
+
   /// Loads the complete record for one task.
   @override
-  Future<TaskDetail> fetchTaskDetail(String projectId, int taskId) async {
+  Future<TaskDetail> fetchTaskDetail(String projectId, int taskId) =>
+      _readTask(projectId, taskId, 'detail');
+
+  Future<TaskDetail> _readTask(
+    String projectId,
+    int taskId,
+    String scope,
+  ) async {
     if (!_probePassed) {
       throw const ViewerProbeRequiredFailure();
     }
     final envelope = await _runViewerCommand(
-      scopeKey: 'detail',
+      scopeKey: scope,
       waitForLocalWriter: true,
       arguments: <String>[
         '--data-root',
@@ -544,7 +588,13 @@ class ViewerCliClient
       expectedCommands: const <String>{'viewer_show'},
     );
     _requireProjectEcho(envelope, projectId);
-    return TaskDetail.fromJson(envelope.data);
+    final detail = TaskDetail.fromJson(envelope.data);
+    if (detail.id != taskId) {
+      throw const ViewerMalformedResponseFailure(
+        'the tasks CLI answered for a different task',
+      );
+    }
+    return detail;
   }
 
   /// Loads one page of a task's append-only history.

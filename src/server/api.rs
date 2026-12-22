@@ -540,7 +540,7 @@ fn create_project(
     crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
     let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
     store.set_attribution(&attribution)?;
-    let result = receipts::execute(store, &id, &canonical, |store| {
+    let result = receipts::execute_hosted(server.pg.as_ref(), store, &id, &canonical, |store| {
         let request = prepared?;
         let key = request
             .project_key
@@ -697,6 +697,13 @@ pub fn handle(
     uri: &Uri,
     bytes: &[u8],
 ) -> Result<ReceiptResponse, ServiceError> {
+    if let Some(pg) = &server.pg {
+        if matches!(uri.path(), "/v1/directory" | "/v1/report" | "/v1/links")
+            || uri.path().starts_with("/v1/links/")
+        {
+            return super::directory::handle(pg, auth, method, uri, bytes);
+        }
+    }
     if *method == Method::GET && uri.path() == "/v1/info" {
         if uri.query().is_some() {
             return Err(ServiceError::Validation(
@@ -711,6 +718,9 @@ pub fn handle(
             "ed25519-signatures",
             "persistent-replay-protection",
         ];
+        if server.pg.is_some() {
+            capabilities.extend(["task-links-v1", "cross-project-report-v1"]);
+        }
         if !remote_attachment_operations().is_empty() {
             capabilities.push("attachments-v1");
         }
@@ -786,7 +796,8 @@ pub fn handle(
             let attribution = context(auth, Attribution::default())?;
             crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
             let store = Store::open_rw(server.data_root(), &project.to_string())?;
-            return Ok(receipts::execute(
+            return Ok(receipts::execute_hosted(
+                server.pg.as_ref(),
                 store,
                 &identity(auth, method, uri)?,
                 &canonical(bytes)?,
@@ -862,10 +873,16 @@ pub fn handle(
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    Ok(receipts::execute(store, &id, &canonical, |store| {
-        attribution?;
-        prepared?.apply(store, server)
-    })?)
+    Ok(receipts::execute_hosted(
+        server.pg.as_ref(),
+        store,
+        &id,
+        &canonical,
+        |store| {
+            attribution?;
+            prepared?.apply(store, server)
+        },
+    )?)
 }
 
 pub(crate) enum ExportPreparation {

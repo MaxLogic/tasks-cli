@@ -53,6 +53,7 @@ class ViewerDataReader {
     this.probe,
     this.clipboard,
     this.projectArchive,
+    this.report,
   });
 
   final ProjectReader projects;
@@ -75,6 +76,7 @@ class ViewerDataReader {
 
   /// Project archive commands; null for a read-only workspace.
   final ProjectArchiveWriter? projectArchive;
+  final ReportReader? report;
 }
 
 /// Project catalog, task browser and detail state for one window.
