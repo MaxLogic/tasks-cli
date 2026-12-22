@@ -70,10 +70,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Admin { command } => {
             if matches!(command, Admin::ImportPostgres) {
-                tasks_cli::server::postgres::import(
+                let report = tasks_cli::server::postgres::import(
                     &cli.data_root,
                     config.as_deref().ok_or("TASKS_PG_CONFIG required")?,
                 )?;
+                println!("{report}");
                 return Ok(());
             }
             if let Some(file) = &config {

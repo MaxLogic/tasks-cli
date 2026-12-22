@@ -11,6 +11,7 @@ input and never inspects another process's window. The caller owns the store.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BundleRoot,
+    [string]$FixtureCli,
     [Parameter(Mandatory)][string]$DataRoot,
     [Parameter(Mandatory)][string]$SettingsRoot,
     [Parameter(Mandatory)][string]$ExpectedProjectName,
@@ -509,6 +510,7 @@ function Invoke-ReleaseUiaProbe {
     #>
     param(
         [Parameter(Mandatory)][string]$BundleRoot,
+        [string]$FixtureCli,
         [Parameter(Mandatory)][string]$DataRoot,
         [Parameter(Mandatory)][string]$SettingsRoot,
         [Parameter(Mandatory)][string]$ExpectedProjectName,
@@ -528,6 +530,9 @@ function Invoke-ReleaseUiaProbe {
     $bundleFull = [System.IO.Path]::GetFullPath($BundleRoot)
     $viewerExe = Join-Path $bundleFull 'tasks_viewer.exe'
     $cliExe = Join-Path $bundleFull 'tasks.exe'
+    # Production clients cannot seed or open a standalone synthetic backlog.
+    # Record both hashes when the isolated test runner supplies a fixture CLI.
+    if ([string]::IsNullOrWhiteSpace($FixtureCli)) { $FixtureCli = $cliExe }
     $appImage = Join-Path $bundleFull 'data/app.so'
     foreach ($path in @($viewerExe, $cliExe, $appImage)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "The packaged executable '$path' is missing." }
@@ -535,6 +540,7 @@ function Invoke-ReleaseUiaProbe {
     if (-not (Test-Path -LiteralPath $DataRoot -PathType Container)) { throw "The synthetic store '$DataRoot' is missing." }
     if (-not (Test-Path -LiteralPath $SettingsRoot -PathType Container)) { throw "The isolated settings root '$SettingsRoot' is missing." }
 
+    $fixtureHash = (Get-FileHash -LiteralPath $FixtureCli -Algorithm SHA256).Hash.ToLowerInvariant()
     $viewerHash = (Get-FileHash -LiteralPath $viewerExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $cliHash = (Get-FileHash -LiteralPath $cliExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $appHash = (Get-FileHash -LiteralPath $appImage -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -544,7 +550,7 @@ function Invoke-ReleaseUiaProbe {
     $attemptArgs = @{
         ViewerExe = $viewerExe
         BundleFull = $bundleFull
-        CliExe = $cliExe
+        CliExe = $FixtureCli
         DataRootFull = $dataRootFull
         SettingsRootFull = $settingsRootFull
         ExpectedProjectName = $ExpectedProjectName
@@ -574,6 +580,7 @@ function Invoke-ReleaseUiaProbe {
             ViewerExe = $viewerExe
             ViewerSha256 = $viewerHash
             CliSha256 = $cliHash
+            FixtureCliSha256 = $fixtureHash
             AppSha256 = $appHash
             ProcessId = $attempt.ProcessId
             WindowName = $attempt.WindowName
@@ -603,7 +610,7 @@ function Invoke-ReleaseUiaProbe {
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        $result = Invoke-ReleaseUiaProbe -BundleRoot $BundleRoot -DataRoot $DataRoot -SettingsRoot $SettingsRoot `
+        $result = Invoke-ReleaseUiaProbe -BundleRoot $BundleRoot -FixtureCli $FixtureCli -DataRoot $DataRoot -SettingsRoot $SettingsRoot `
             -ExpectedProjectName $ExpectedProjectName -ExpectedOpenCount $ExpectedOpenCount `
             -ExpectedTotalCount $ExpectedTotalCount -TimeoutSeconds $TimeoutSeconds
         $result | ConvertTo-Json -Depth 6

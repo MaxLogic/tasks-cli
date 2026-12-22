@@ -68,9 +68,7 @@ pub(super) fn upload(
         Err(e) => return api::response(Err(e)),
     };
     let identity = api::identity(auth, &Method::POST, uri)?;
-    if !api::catalogued(server, project)? {
-        let _lock =
-            crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
+    if let Some(_guard) = api::missing_guard(server, project)? {
         let attribution = api::context(auth, Attribution::default())?;
         crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
         return Ok(receipts::execute_hosted(

@@ -9,14 +9,14 @@ import unittest
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
-RELEASE_BINARY = "tasks.exe" if os.name == "nt" else "tasks"
+FIXTURE_BINARY = "tasks.exe" if os.name == "nt" else "tasks"
 
 
 def default_executable():
     target_root = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
     if not target_root.is_absolute():
         target_root = REPO / target_root
-    return target_root / "release" / RELEASE_BINARY
+    return target_root / "debug" / FIXTURE_BINARY
 
 
 EXE = Path(

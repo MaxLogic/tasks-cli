@@ -88,8 +88,6 @@ def smoke(cli, commit):
         root = Path(temporary)
         project = root / "Project with spaces"
         project.mkdir()
-        body = root / "notes.md"
-        body.write_text("Synthetic release check.\nAcceptance: stale edits are refused.\n")
         common = [str(cli), "--data-root", str(root / "store")]
 
         def run(*args, code=0):
@@ -99,13 +97,14 @@ def smoke(cli, commit):
                 raise ValueError(f"Smoke command {args[0]}: expected {code}, "
                                  f"got {result.returncode}: {result.stderr}")
 
-        run("init", "--root", str(project), "--key", "DEMO")
-        run("create", "--title", "Check release", "--body-file", str(body), "--status", "todo")
-        run("update", "DEMO-1", "--expect-version", "1", "--status", "in-progress")
-        run("update", "DEMO-1", "--expect-version", "1", "--status", "done", code=4)
-        run("update", "DEMO-1", "--expect-version", "2", "--status", "to-verify")
-        run("update", "DEMO-1", "--expect-version", "3", "--status", "done")
-        run("show", "DEMO-1")
+            return result
+        run("viewer", "info", "--format", "json")
+        run("projects", "--help")
+        run("report", "--help")
+        refusal = run("init", "--root", str(project), "--key", "DEMO", code=2)
+        if "enrolled server profile" not in refusal.stderr or (project / ".tasks.json").exists() or (root / "store").exists():
+            raise ValueError("Unenrolled release must not create standalone task state")
+        run("remote", "keygen", "--directory", str(root / "client"))
     return version
 
 

@@ -61,7 +61,8 @@ const DATA: &[&str] = &[
 
 pub struct Authority {
     client: Mutex<Client>,
-    _cache: tempfile::TempDir,
+    cache: tempfile::TempDir,
+    _lease: crate::storage::ExclusiveLock,
 }
 impl Authority {
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Client>> {
@@ -84,9 +85,21 @@ fn connect(file: &Path) -> Result<Client> {
     db.batch_execute(
         "SET synchronous_commit=on; SET lock_timeout='10s'; SET statement_timeout='120s'",
     )?;
-    if !db.query_one("SELECT pg_try_advisory_lock(784182719031) AND current_setting('server_version_num')::integer >= 180000", &[])?.get::<_,bool>(0){
-    return Err(bad("another tasks authority holds the PostgreSQL lease"));
- }
+    if !db
+        .query_one(
+            "SELECT current_setting('server_version_num')::integer >= 180000",
+            &[],
+        )?
+        .get::<_, bool>(0)
+    {
+        return Err(bad("PostgreSQL 18 or later is required"));
+    }
+    if !db
+        .query_one("SELECT pg_try_advisory_lock(784182719031)", &[])?
+        .get::<_, bool>(0)
+    {
+        return Err(bad("another tasks authority holds the PostgreSQL lease"));
+    }
     Ok(db)
 }
 
@@ -115,10 +128,15 @@ impl Table {
             .collect::<Vec<_>>()
             .join(",");
         let types = s.columns().iter().map(|c| c.type_().clone()).collect();
+        let collated;
         let order = match name {
             "dependencies" => "task_id,depends_on_id",
             "task_labels" => "task_id,label COLLATE \"C\"",
-            "replay_nonces" => "credential_id,nonce COLLATE \"C\"",
+            "replay_nonces" => "credential_id COLLATE \"C\",nonce COLLATE \"C\"",
+            _ if fields[0].type_() == &Type::TEXT => {
+                collated = format!("{} COLLATE \"C\"", fields[0].name());
+                &collated
+            }
             _ => fields[0].name(),
         }
         .to_owned();
@@ -276,7 +294,7 @@ fn tables(tx: &mut Transaction<'_>, names: &[&'static str]) -> Result<Vec<Table>
         .collect()
 }
 
-pub fn import(root: &Path, file: &Path) -> std::result::Result<(), ServiceError> {
+pub fn import(root: &Path, file: &Path) -> std::result::Result<serde_json::Value, ServiceError> {
     let source = OwnedServer::open(root)?;
     let mut db = connect(file)?;
     let mut tx = db.transaction().map_err(AppError::from)?;
@@ -299,22 +317,65 @@ pub fn import(root: &Path, file: &Path) -> std::result::Result<(), ServiceError>
     }
     let published = Table::describe(&mut tx, "projects")?.import(&mut tx, &auth, None)?;
     tx.commit().map_err(AppError::from)?;
-    crate::output::write_stdout(format!(
-        "Verified counts and SHA-256 for all imported tables. Published projects: {published}\n"
-    ))?;
+    let mut report =
+        serde_json::json!({"published":published,"server_id":source.server_id(),"verified":true});
     for (t, n) in data.iter().zip(counts) {
-        crate::output::write_stdout(format!("{} {n}\n", t.name))?;
+        report[t.name] = n.into();
     }
-    Ok(())
+    Ok(report)
+}
+
+// Only remove recognizable working copies owned by this exact authority.
+// The local lease also protects a process still draining after a lost PG session.
+fn fresh_cache(
+    root: &Path,
+    db: &mut Client,
+) -> Result<(tempfile::TempDir, crate::storage::ExclusiveLock)> {
+    std::fs::create_dir_all(root)?;
+    let server_id: String = db
+        .query_one(
+            "SELECT server_id FROM server_identity WHERE singleton=1",
+            &[],
+        )?
+        .get(0);
+    let id = Uuid::parse_str(&server_id).map_err(|_| bad("invalid authority UUID"))?;
+    let lease = crate::storage::acquire_exclusive_lock_for(
+        &root.join(".tasks-projection.lock"),
+        std::time::Duration::ZERO,
+    )?;
+    let prefix = format!("projection-{id}-");
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(name) = name.to_str().filter(|n| n.starts_with(&prefix)) else {
+            continue;
+        };
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        let marker = item.path().join(".tasks-owned-projection");
+        if marker
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == name.len() as u64)
+            && std::fs::read_to_string(marker)? == name
+        {
+            std::fs::remove_dir_all(item.path())?;
+        }
+    }
+    let dir = tempfile::Builder::new().prefix(&prefix).tempdir_in(root)?;
+    let name = dir
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| bad("invalid working directory name"))?;
+    std::fs::write(dir.path().join(".tasks-owned-projection"), name)?;
+    Ok((dir, lease))
 }
 
 pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
     let mut db = connect(file)?;
-    let mut tx = db.transaction().map_err(AppError::from)?;
-    std::fs::create_dir_all(root)?;
-    let cache = tempfile::Builder::new()
-        .prefix("projection-")
-        .tempdir_in(root)?;
+    let (cache, lease) = fresh_cache(root, &mut db)?;
+    let mut tx = db.transaction()?;
     let dir = cache.path();
     let mut auth = Connection::open(dir.join("server.sqlite"))?;
     auth.execute_batch(include_str!("schema.sql"))?;
@@ -347,7 +408,8 @@ pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, Servic
     let mut server = OwnedServer::open(dir)?;
     server.pg = Some(Authority {
         client: Mutex::new(db),
-        _cache: cache,
+        cache,
+        _lease: lease,
     });
     Ok(server)
 }
@@ -482,7 +544,18 @@ pub(super) fn commit(pg: &Authority, store: &Store, catalog: Option<&str>) -> Re
     }
     // Once COMMIT is sent its outcome may be unknown. Never reuse a possibly
     // stale projection. The service manager restarts and rebuilds from PostgreSQL.
-    if tx.commit().is_err() || s.execute_batch("COMMIT").is_err() {
+    let publish = || -> std::result::Result<(), ServiceError> {
+        tx.commit()?;
+        s.execute_batch("COMMIT")?;
+        if let Some(name) = catalog {
+            OwnedServer::connect_at(pg.cache.path())?.execute(
+                "INSERT INTO projects VALUES (?1,?2)",
+                [scope.as_str(), name],
+            )?;
+        }
+        Ok(())
+    };
+    if publish().is_err() {
         eprintln!("uncertain commit, restart required for receipt reconciliation");
         std::process::exit(5);
     }

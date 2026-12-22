@@ -46,6 +46,12 @@ fn migrate_serve_restart_and_reconcile() {
     let old = OwnedServer::initialize(&src).unwrap();
     let id = old.server_id();
     let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
+    let extra = old.register(&old.credential(credential).unwrap()).unwrap();
+    for token in [credential, extra] {
+        for nonce in ["z", "A", "_", "Z", "-"] {
+            old.consume_nonce(token, nonce, 1120, 1000).unwrap();
+        }
+    }
     let mut ids = vec![];
     for key in ["FIX", "WEB"] {
         let source = temp.path().join("seeds");
@@ -71,10 +77,19 @@ fn migrate_serve_restart_and_reconcile() {
     drop(old);
     authority::import(&src, &cfg).unwrap();
     assert!(authority::import(&src, &cfg).is_err());
+    let cache = temp.path().join("cache");
+    let orphan = format!("projection-{id}-stale");
+    let stale_dir = cache.join(&orphan);
+    let sibling = cache.join(format!("projection-{id}-unowned"));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(stale_dir.join(".tasks-owned-projection"), orphan).unwrap();
     let mut lost = String::new();
     for round in 0..2 {
         let server = authority::open(&temp.path().join("cache"), &cfg).unwrap();
         assert_eq!(server.server_id(), id);
+        assert!(sibling.is_dir());
+        assert!(!stale_dir.exists());
         assert!(authority::open(&temp.path().join("different"), &cfg).is_err());
         let state = ServiceState::new(server);
         let backend = HttpBackend::new(state.clone());
@@ -168,7 +183,18 @@ fn migrate_serve_restart_and_reconcile() {
                 "--key",
                 "NEW",
             ]);
+            let published = exec(&["projects", "NEW"])["items"][0]["project_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                exec(&["--project", &published, "project-key"])["project_key"],
+                "NEW"
+            );
             exec(&["link", "FIX-1", "WEB-1"]);
+            exec(&["--project", &ids[1], "project-key", "--set", "SITE"]);
+            assert_eq!(exec(&["links", "FIX-1"])["items"][0]["target"], "SITE-001");
+            exec(&["--project", &ids[1], "project-key", "--set", "WEB"]);
             exec(&[
                 "link",
                 "FIX-1",
@@ -229,6 +255,20 @@ fn migrate_serve_restart_and_reconcile() {
             exec(&["report", "--limit", "1", "--decisions-offset", "1"])["decisions"],
             serde_json::json!([])
         );
+        if round == 1 {
+            let req = Uuid::new_v4().to_string();
+            exec(&[
+                "--project",
+                &ids[0],
+                "viewer",
+                "archive",
+                "--request-id",
+                &req,
+            ]);
+            exec(&["viewer", "acknowledge", &req]);
+            assert_eq!(exec(&["projects", "FIX"])["items"][0]["archived"], true);
+            assert_eq!(exec(&["report"])["decisions"], serde_json::json!([]));
+        }
         drop(gateway);
         drop(backend);
         drop(state);
@@ -268,4 +308,30 @@ fn migrate_serve_restart_and_reconcile() {
             .get::<_, i64>(0),
         4
     );
+    let name = format!("tasks_fresh_{}", Uuid::new_v4().simple());
+    schema
+        .0
+        .batch_execute(&format!("CREATE SCHEMA {name}"))
+        .unwrap();
+    let fresh = Schema(Client::connect(config.trim(), NoTls).unwrap(), name);
+    std::fs::write(
+        &cfg,
+        format!("{} options=-csearch_path={}", config.trim(), fresh.1),
+    )
+    .unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_tasks-server"))
+        .env("TASKS_PG_CONFIG", &cfg)
+        .arg("--data-root")
+        .arg(&cache)
+        .args(["admin", "init"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let init: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let server = authority::open(&cache, &cfg).unwrap();
+    assert_eq!(init, serde_json::json!({"server_id":server.server_id()}));
 }

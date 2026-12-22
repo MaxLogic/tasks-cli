@@ -108,6 +108,17 @@ pub(crate) fn catalogued(server: &OwnedServer, id: Uuid) -> Result<bool, Service
         |r| r.get(0),
     )?)
 }
+/// An earlier negative lookup can become stale while a creator owns the registry.
+pub(super) fn missing_guard(
+    server: &OwnedServer,
+    id: Uuid,
+) -> Result<Option<crate::storage::ExclusiveLock>, ServiceError> {
+    if catalogued(server, id)? {
+        return Ok(None);
+    }
+    let lock = crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
+    Ok((!catalogued(server, id)?).then_some(lock))
+}
 pub(crate) fn identity(
     auth: &AuthenticatedRequest,
     method: &Method,
@@ -563,7 +574,7 @@ fn create_project(
         value["catalog_name"] = json!(request.name);
         Ok(value)
     })?;
-    if result.status == 200 {
+    if result.status == 200 && server.pg.is_none() {
         let name = result
             .body
             .get("catalog_name")
@@ -787,12 +798,10 @@ pub fn handle(
             "project route does not accept query parameters",
         )));
     }
-    if !catalogued(server, project)? {
+    if let Some(_guard) = missing_guard(server, project)? {
         if super::signatures::is_mutation(method, uri) {
             // Keep a terminal missing-project refusal under the same UUID, so
             // a later project creation cannot turn its replay into a write.
-            let _lock =
-                crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
             let attribution = context(auth, Attribution::default())?;
             crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
             let store = Store::open_rw(server.data_root(), &project.to_string())?;

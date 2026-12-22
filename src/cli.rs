@@ -2,7 +2,7 @@ use crate::model::{ListCursor, Priority, SourceSchema, TaskStatus};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-/// Shared SQLite task backlog for one project, independent of Git branches.
+/// Shared project backlogs on an enrolled tasks server.
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "tasks",
@@ -10,7 +10,7 @@ use std::path::PathBuf;
     disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// Directory holding project databases (default: per-user data directory).
+    /// Client profile directory (default: per-user data directory).
     #[arg(long, global = true)]
     pub data_root: Option<PathBuf>,
     /// Project UUID; default is the project bound to the current directory.

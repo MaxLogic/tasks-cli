@@ -1096,11 +1096,11 @@ function Invoke-VerifyWindows {
     $hookBuildArgs = @('build', '--release', '--locked', '--bin', 'tasks', '--bin', 'tasks-server', '--features', 'server,test-hooks', '--target-dir', $hookTargetDir)
     $plainBuildCommand = "cargo $($plainBuildArgs -join ' ')"
     $hookBuildCommand = "cargo $($hookBuildArgs -join ' ')"
-    $cliDefine = "TASKS_VIEWER_TEST_CLI=$CliExecutable"
+    $cliDefine = "TASKS_VIEWER_TEST_CLI=$hookCli"
     $integrationDefines = @(
         "--dart-define=TASKS_VIEWER_TEST_HOOK_CLI=$hookCli",
         "--dart-define=TASKS_VIEWER_TEST_CLIPBOARD_CLI=$hookCli",
-        "--dart-define=TASKS_VIEWER_TEST_SERVER=$plainServer",
+        "--dart-define=TASKS_VIEWER_TEST_SERVER=$hookServer",
         "--dart-define=TASKS_VIEWER_TEST_HOOK_SERVER=$hookServer"
     )
     if ([string]::IsNullOrWhiteSpace($PackageToolPath)) {
@@ -1181,8 +1181,33 @@ function Invoke-VerifyWindows {
         Add-VerifyGate -Gates $gates -Id 'G01' -Name 'release CLI build' -Status 'passed' `
             -Command $plainBuildCommand -Log $buildLog -Detail "sha256 $plainCliHash"
 
+        foreach ($build in @(
+                @{ Arguments = $serverBuildArgs; Log = '01-cargo-build-server.txt'; Files = @($plainServer) }
+                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer) }
+            )) {
+            $command = "cargo $($build.Arguments -join ' ')"
+            Write-VerifyMessage -Message "verify: $command"
+            $result = Invoke-CapturedProcess -FilePath 'cargo' -Arguments $build.Arguments `
+                -WorkingDirectory $repositoryFull -TimeoutSeconds $GateTimeoutSeconds
+            $log = Write-GateLog -EvidenceRoot $evidence -Name $build.Log `
+                -Text (Format-GateLog -Command $command -Result $result)
+            if ($result.TimedOut -or $result.ExitCode -ne 0) {
+                throw "$command failed with exit code $($result.ExitCode); see $log"
+            }
+            foreach ($file in $build.Files) {
+                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                    throw "The integration build did not produce '$file'."
+                }
+            }
+        }
+        $hookedCliText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($hookCli))
+        foreach ($hook in @('TASKS_PRECOMMIT_READY_FILE', 'TASKS_HOLD_PRECOMMIT_MS')) {
+            if (-not $hookedCliText.Contains($hook, [System.StringComparison]::Ordinal)) {
+                throw "The test-hooks build at '$hookCli' still has no $hook string."
+            }
+        }
         Write-VerifyMessage -Message "verify: seeding the throwaway store in '$fixtureResolved'"
-        $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureResolved -CliExecutable $CliExecutable `
+        $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureResolved -CliExecutable $hookCli `
             -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
             -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
         $fixtureCopy = Join-Path -Path $evidence -ChildPath 'fixture.json'
@@ -1197,7 +1222,7 @@ function Invoke-VerifyWindows {
                 "alpha_total: $($fixture.AlphaTotal)"
                 "alpha_open: $($fixture.AlphaOpen)"
                 "beta_total: $($fixture.BetaTotal)"
-                "cli: $CliExecutable"
+                "fixture CLI: $hookCli"
                 "cli_sha256: $plainCliHash"
                 "manifest_sha256: $(Get-FileSha256 -Path $fixture.ManifestPath)"
             ) -join "`n")
@@ -1241,35 +1266,10 @@ function Invoke-VerifyWindows {
         Add-VerifyGate -Gates $gates -Id 'G04' -Name 'flutter analyze' -Status 'passed' `
             -Command 'flutter analyze --no-pub --fatal-infos' -Log $analyzeLog
 
-        foreach ($build in @(
-                @{ Arguments = $serverBuildArgs; Log = '01-cargo-build-server.txt'; Files = @($plainServer) }
-                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer) }
-            )) {
-            $command = "cargo $($build.Arguments -join ' ')"
-            Write-VerifyMessage -Message "verify: $command"
-            $result = Invoke-CapturedProcess -FilePath 'cargo' -Arguments $build.Arguments `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $GateTimeoutSeconds
-            $log = Write-GateLog -EvidenceRoot $evidence -Name $build.Log `
-                -Text (Format-GateLog -Command $command -Result $result)
-            if ($result.TimedOut -or $result.ExitCode -ne 0) {
-                throw "$command failed with exit code $($result.ExitCode); see $log"
-            }
-            foreach ($file in $build.Files) {
-                if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-                    throw "The integration build did not produce '$file'."
-                }
-            }
-        }
-        $hookedCliText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($hookCli))
-        foreach ($hook in @('TASKS_PRECOMMIT_READY_FILE', 'TASKS_HOLD_PRECOMMIT_MS')) {
-            if (-not $hookedCliText.Contains($hook, [System.StringComparison]::Ordinal)) {
-                throw "The test-hooks build at '$hookCli' still has no $hook string."
-            }
-        }
         $fixtureDefine = "TASKS_VIEWER_E2E_FIXTURE=$($fixture.ManifestPath)"
         $goldenDefine = "TASKS_VIEWER_GOLDEN_BASELINE=$GoldenBaseline"
         $fullJsonReport = Join-Path $evidence '05-flutter-test-events.json'
-        Write-VerifyMessage -Message 'verify: flutter test (full suite against the shipped CLI)'
+        Write-VerifyMessage -Message 'verify: flutter test (full suite against isolated fixture binaries)'
         $fullResult = Invoke-FlutterCommand -Launcher $launcher `
             -Arguments (@('test', '--reporter', 'expanded', '--file-reporter', "json:$fullJsonReport", "--dart-define=$fixtureDefine", "--dart-define=$cliDefine", "--dart-define=$goldenDefine") + $integrationDefines) `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
@@ -1316,7 +1316,7 @@ function Invoke-VerifyWindows {
             -Command 'SHA256 comparison before/after isolated integration builds' -Log $restoreLog -Detail "sha256 $restoredCliHash"
 
         Write-VerifyMessage -Message "verify: seeding the pristine end-to-end store in '$e2eFixtureResolved'"
-        $e2eFixture = Initialize-ViewerVerifyFixture -FixtureRoot $e2eFixtureResolved -CliExecutable $CliExecutable `
+        $e2eFixture = Initialize-ViewerVerifyFixture -FixtureRoot $e2eFixtureResolved -CliExecutable $hookCli `
             -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
             -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
         $e2eDefine = "TASKS_VIEWER_E2E_FIXTURE=$($e2eFixture.ManifestPath)"
@@ -1421,7 +1421,7 @@ function Invoke-VerifyWindows {
         else {
             Write-VerifyMessage -Message 'verify: external UI Automation on the packaged Windows release'
             $uiaFixture = Initialize-ViewerVerifyFixture -FixtureRoot $uiaFixtureResolved `
-                -CliExecutable (Join-Path -Path $packageResult.OutputRoot -ChildPath 'tasks.exe') `
+                -CliExecutable $hookCli `
                 -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
                 -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
             $fixtureManifest = Get-Content -LiteralPath $uiaFixture.ManifestPath -Raw | ConvertFrom-Json
@@ -1434,6 +1434,7 @@ function Invoke-VerifyWindows {
             $uiaCommand = (Get-Command -Name 'pwsh' -ErrorAction Stop).Source
             $uiaArguments = @('-NoProfile', '-File', $UiaProbeToolPath,
                 '-BundleRoot', $packageResult.OutputRoot,
+                '-FixtureCli', $hookCli,
                 '-DataRoot', $uiaFixtureResolved,
                 '-SettingsRoot', $uiaFixture.SettingsRoot,
                 '-ExpectedProjectName', $uiaExpectedProjectName,
@@ -1459,6 +1460,7 @@ function Invoke-VerifyWindows {
             if (-not $uiaProof.Ok -or -not $uiaProof.SettingsChecks.Ok -or
                 $uiaProof.ViewerSha256 -ne $packageResult.ViewerExeSha256 -or
                 $uiaProof.CliSha256 -ne $packageResult.CliExeSha256 -or
+                $uiaProof.FixtureCliSha256 -ne (Get-FileSha256 -Path $hookCli) -or
                 $uiaProof.AppSha256 -ne (Get-FileSha256 -Path $builtAppImage)) {
                 $uiaStatus = 'failed'
                 Add-VerifyGate -Gates $gates -Id 'G11' -Name 'packaged release UI Automation' -Status 'failed' `
