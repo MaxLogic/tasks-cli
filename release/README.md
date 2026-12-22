@@ -16,9 +16,16 @@ For each release:
    all archives and checksum files.
 4. Download the draft assets with `gh release download v<version>`, check
    `SHA256SUMS.txt`, and try the extracted archives with temporary storage.
-   On Windows 11 run `pwsh -NoProfile -File release/verify-viewer.ps1 -BundleRoot
-   <extracted-viewer-directory>`. It checks file hashes, opens the exact candidate
-   against isolated data and verifies native project and Settings controls.
+   On Windows 11 build an isolated fixture CLI from the same commit, then check
+   the extracted viewer and its native project and Settings controls.
+
+   ```powershell
+   cargo build --locked --release --features test-hooks --bin tasks --target-dir target/release-fixture
+   pwsh -NoProfile -File release/verify-viewer.ps1 -BundleRoot <extracted-viewer-directory> -FixtureCli target/release-fixture/release/tasks.exe
+   ```
+
+   The probe verifies the shipped files and records the separate fixture CLI
+   hash. The viewer uses that CLI for synthetic data. Never ship this helper.
    Keep its JSON and log with the release evidence.
 5. After the candidate checks pass, publish with `gh release edit v<version>
    --draft=false --latest`. Download the public assets and recheck their hashes.

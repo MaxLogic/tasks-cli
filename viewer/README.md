@@ -272,10 +272,11 @@ keyboard or pointer input and fails if the native project region or row is
 missing. `-IncludeWindowedIntegration` separately opts into the Flutter
 windowed test build. Hosted Server 2022 builds use `-SkipReleaseUia` and record
 G11 as unavailable because that runtime exposes only a bare `FLUTTERVIEW`.
-Before publication, run `release/verify-viewer.ps1 -BundleRoot <directory>` on
+Before publication, run `release/verify-viewer.ps1 -BundleRoot <directory> -FixtureCli <test-hooks-exe>` on
 Windows 11 against the downloaded candidate. See [release maintenance](../release/README.md).
 `measure.ps1` seeds deterministic
-release fixtures with a recorded seed and times the release CLI round trips.
+fixtures with a recorded seed and times the optimized test-hooks CLI locally.
+These measurements exclude hosted network and PostgreSQL latency.
 Each script retains logs under `viewer/target/evidence/viewer/<run-id>/` and
 receives explicit temporary data and settings roots; none of them touch a real
 backlog.

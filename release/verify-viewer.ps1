@@ -10,11 +10,13 @@ Opens the candidate and Settings without keyboard, pointer or NVDA input.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BundleRoot,
+    [Parameter(Mandatory)][string]$FixtureCli,
     [string]$EvidenceRoot
 )
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path -Parent $PSScriptRoot
 $requestedEvidenceRoot = $EvidenceRoot
+$fixtureExe = (Resolve-Path -LiteralPath $FixtureCli).Path
 . (Join-Path $repository 'viewer/tool/verify-windows.ps1')
 $bundle = [IO.Path]::GetFullPath($BundleRoot)
 $EvidenceRoot = $requestedEvidenceRoot
@@ -26,15 +28,18 @@ if (Test-Path -LiteralPath $evidence) { throw 'Use a new evidence directory for 
 $null = New-Item -ItemType Directory -Path $evidence
 $hashes = Assert-BundleHash -BundleRoot $bundle
 if ($hashes.Findings.Count -gt 0) { throw ($hashes.Findings -join ' ') }
+$shippedHash = Get-FileSha256 -Path (Join-Path $bundle 'tasks.exe')
+$fixtureHash = Get-FileSha256 -Path $fixtureExe
+if ($fixtureHash -eq $shippedHash) { throw 'Use the separate test-hooks CLI for synthetic data.' }
 $working = [IO.Path]::GetTempPath()
 $fixtureRoot = Resolve-VerifyFixtureRoot -WorkingRoot $working -RepositoryRoot $repository
 try {
-    $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureRoot -CliExecutable (Join-Path $bundle 'tasks.exe') `
+    $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureRoot -CliExecutable $fixtureExe `
         -Seed 20260922 -AlphaTaskCount 28 -BetaTaskCount 4 -CommandTimeoutSeconds 120
     $manifest = Get-Content -LiteralPath $fixture.ManifestPath -Raw | ConvertFrom-Json
     $alpha = $manifest.projects[0]
     $arguments = @('-NoProfile', '-File', (Join-Path $repository 'viewer/tool/verify-release-uia.ps1'),
-        '-BundleRoot', $bundle, '-DataRoot', $fixtureRoot, '-SettingsRoot', $fixture.SettingsRoot,
+        '-BundleRoot', $bundle, '-FixtureCli', $fixtureExe, '-DataRoot', $fixtureRoot, '-SettingsRoot', $fixture.SettingsRoot,
         '-ExpectedProjectName', "$($alpha.name) ($($alpha.project_key))",
         '-ExpectedOpenCount', [string]$fixture.AlphaOpen, '-ExpectedTotalCount', [string]$fixture.AlphaTotal,
         '-TimeoutSeconds', '45')
@@ -45,6 +50,11 @@ try {
     if ($result.TimedOut -or $result.ExitCode -ne 0) { throw "Viewer accessibility failed; see $evidence/release-uia.txt" }
     $proof = $result.StdOut | ConvertFrom-Json
     if (-not $proof.Ok -or -not $proof.SettingsChecks.Ok) { throw 'The viewer or Settings accessibility check failed.' }
+    if ($proof.CliSha256 -ne $shippedHash -or $proof.FixtureCliSha256 -ne $fixtureHash -or
+        $proof.ViewerSha256 -ne (Get-FileSha256 -Path (Join-Path $bundle 'tasks_viewer.exe')) -or
+        $proof.AppSha256 -ne (Get-FileSha256 -Path (Join-Path $bundle 'data/app.so'))) {
+        throw 'Accessibility probe hashes differ from the validated viewer or fixture CLI.'
+    }
     $metadata = Get-Content -LiteralPath (Join-Path $bundle 'bundle-metadata.json') -Raw | ConvertFrom-Json
     $proof | Add-Member -NotePropertyName SourceCommit -NotePropertyValue $metadata.source_commit
     $proof | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'release-uia.json') -Encoding utf8NoBOM

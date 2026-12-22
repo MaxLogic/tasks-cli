@@ -105,7 +105,7 @@ Describe 'measurement build routing' {
                 -CliTargetDirectory $cliTarget -EvidenceParentRoot (Join-Path $lane 'evidence') -EvidenceRoot $evidence `
                 -WorkingRoot $working -FixtureRoot $fixture -Iterations 1 -Warmup 0 -TimeoutSeconds 10 -Seed 1 } | Should -Throw '*failed with exit 9*'
         Should -Invoke Invoke-CapturedProcess -Times 1 -Exactly -ParameterFilter {
-            $Arguments[3] -eq '--target-dir' -and $Arguments[4] -eq $cliTarget
+            $Arguments[3] -eq '--target-dir' -and $Arguments[4] -eq "$cliTarget-test-hooks" -and $Arguments -contains 'test-hooks'
         }
         Test-Path -LiteralPath (Join-Path $evidence 'measure-failure.txt') | Should -BeTrue
         Test-Path -LiteralPath $fixture | Should -BeFalse

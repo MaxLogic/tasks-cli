@@ -349,6 +349,7 @@ Describe 'release UIA probe script entry point' {
         $missingBundleRoot = Join-Path $script:DummyRoot 'no-such-bundle'
         $arguments = @('-NoProfile', '-File', $scriptPath,
             '-BundleRoot', $missingBundleRoot,
+            '-FixtureCli', (Join-Path $script:DummyRoot 'fixture cli.exe'),
             '-DataRoot', $script:DataRoot,
             '-SettingsRoot', $script:SettingsRoot,
             '-ExpectedProjectName', 'alpha (ALPHA)',

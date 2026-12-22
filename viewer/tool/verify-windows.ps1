@@ -1223,6 +1223,7 @@ function Invoke-VerifyWindows {
                 "alpha_open: $($fixture.AlphaOpen)"
                 "beta_total: $($fixture.BetaTotal)"
                 "fixture CLI: $hookCli"
+                "fixture_cli_sha256: $(Get-FileSha256 -Path $hookCli)"
                 "cli_sha256: $plainCliHash"
                 "manifest_sha256: $(Get-FileSha256 -Path $fixture.ManifestPath)"
             ) -join "`n")

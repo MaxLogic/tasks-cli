@@ -6,7 +6,7 @@ Measures the viewer specification section 10 performance targets.
 .DESCRIPTION
 viewer/spec.md section 10 asks for `viewer/tool/measure.ps1`: deterministic
 seeded fixtures, percentile timings over 30 runs after one warm-up, and
-recorded raw samples. This script measures the release CLI round trips that
+recorded raw samples. This script measures optimized test-hooks CLI round trips over local fixtures that
 back the viewer's data layer, including CLI process startup, because the
 viewer routes every list, detail and save through one `tasks.exe` process.
 
@@ -758,7 +758,7 @@ function Write-MeasureEvidence {
     $markdown.Add(("generated_utc: {0}" -f $summary.generated_utc))
     $markdown.Add(("fixture_root: {0}" -f $FixtureRoot))
     $markdown.Add(("iterations: {0} timed runs after {1} discarded warm-up run(s)" -f $Iterations, $Warmup))
-    $markdown.Add(("cli: {0} sha256 {1}" -f $CliIdentity.shipped_path, $CliIdentity.shipped_sha256))
+    $markdown.Add(("cli: {0} sha256 {1}" -f $CliIdentity.fixture_path, $CliIdentity.fixture_sha256))
     $markdown.Add(("fixture binary sha256: {0}" -f $FixtureReport.FixtureBinarySha))
     $markdown.Add(("determinism probe: probe-a digest {0}" -f (($FixtureReport.Runs | Where-Object { $_.DataLeaf -eq 'probe-a' }).Digest)))
     $markdown.Add('')
@@ -870,6 +870,7 @@ function Invoke-Measure {
     $cliTargetDir = Resolve-ToolCliTarget -RepositoryRoot $repositoryFull -CliTargetDirectory $CliTargetDirectory
     $evidence = Resolve-MeasureEvidenceRoot -ViewerRoot $ViewerRoot -EvidenceRoot $EvidenceRoot -EvidenceParentRoot $EvidenceParentRoot
     New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+    $cliTargetDir = Assert-ToolOutputPath -Path "$cliTargetDir-test-hooks"
     $fixtureResolved = Resolve-MeasureFixtureRoot -WorkingRoot $WorkingRoot -FixtureRoot $FixtureRoot -RepositoryRoot $repositoryFull
     $fixtureOwned = Initialize-MeasureFixtureRoot -FixtureRoot $fixtureResolved
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -886,8 +887,7 @@ function Invoke-Measure {
             $cargoPath = (Get-Command -Name cargo -ErrorAction Stop).Source
             $buildLog = [System.Collections.Generic.List[string]]::new()
             $buildPlan = @(
-                [pscustomobject]@{ Args = @('build', '--release', '--locked', '--target-dir', $cliTargetDir, '--features', 'test-hooks'); Purpose = 'build the test-hooks fixture binary' },
-                [pscustomobject]@{ Args = @('build', '--release', '--locked', '--target-dir', $cliTargetDir); Purpose = 'rebuild the plain CLI without test hooks' }
+                [pscustomobject]@{ Args = @('build', '--release', '--locked', '--target-dir', $cliTargetDir, '--features', 'test-hooks'); Purpose = 'build the optimized fixture CLI and data generator' }
             )
             foreach ($target in $buildPlan) {
                 Write-MeasureMessage -Message ("cargo {0} ({1})" -f ($target.Args -join ' '), $target.Purpose)
@@ -912,7 +912,7 @@ function Invoke-Measure {
                 -Value ($buildLog -join "`n") -Encoding utf8NoBOM
         }
 
-        $shippedCli = if ([string]::IsNullOrWhiteSpace($CliExecutable)) {
+        $fixtureCli = if ([string]::IsNullOrWhiteSpace($CliExecutable)) {
             Join-Path -Path $cliTargetDir -ChildPath 'release/tasks.exe'
         }
         else {
@@ -924,14 +924,14 @@ function Invoke-Measure {
         else {
             [System.IO.Path]::GetFullPath($FixtureBinary)
         }
-        foreach ($tool in @($shippedCli, $fixtureTool)) {
+        foreach ($tool in @($fixtureCli, $fixtureTool)) {
             if (-not (Test-Path -LiteralPath $tool)) {
                 throw "Required tool '$tool' is missing; run without -SkipBuild or build it first."
             }
         }
         $cliIdentity = [pscustomobject]@{
-            shipped_path   = $shippedCli
-            shipped_sha256 = (Get-FileSha256 -Path $shippedCli)
+            fixture_path   = $fixtureCli
+            fixture_sha256 = (Get-FileSha256 -Path $fixtureCli)
         }
 
         $hostReport = Get-HostReport -FixtureRoot $fixtureResolved -RepositoryRoot $repositoryFull
@@ -963,7 +963,7 @@ function Invoke-Measure {
         Write-JsonFile -Path $emptyProjectsRequest -Value ([ordered]@{ offset = 0; limit = 20 })
 
         Write-MeasureMessage -Message 'measuring M08 cold start (the first call against the 100-project fixture)'
-        $cold = Measure-CliJson -CliExecutable $shippedCli `
+        $cold = Measure-CliJson -CliExecutable $fixtureCli `
             -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
             -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
         if ($cold.Problem) {
@@ -982,7 +982,7 @@ function Invoke-Measure {
                 Details  = @(("the first invocation after fixture creation reported total {0}" -f $cold.Payload.data.total_count))
             })
 
-        $allProjects = Measure-CliJson -CliExecutable $shippedCli `
+        $allProjects = Measure-CliJson -CliExecutable $fixtureCli `
             -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsAllRequest) `
             -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
         if ($allProjects.Problem) {
@@ -996,7 +996,7 @@ function Invoke-Measure {
         if ($null -eq $project099) {
             throw 'The 100-project fixture is missing perf-project-099.'
         }
-        $huge = Measure-CliJson -CliExecutable $shippedCli `
+        $huge = Measure-CliJson -CliExecutable $fixtureCli `
             -Arguments @('--data-root', $data100k, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
             -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
         if ($huge.Problem) {
@@ -1022,7 +1022,7 @@ function Invoke-Measure {
         $saveSample = {
             $saveCounter[0] += 1
             $requestFile = $saveRequests[$saveCounter[0] - 1]
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100, '--project', $project099.project_id, '--format', 'json', 'viewer', 'update', '--request-file', $requestFile) `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1039,7 +1039,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $tasksPageSample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $tasksPageRequest) `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1056,7 +1056,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $detailSample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-2') `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1074,7 +1074,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $bigDetailSample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-1') `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1092,7 +1092,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $projects100Sample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1109,7 +1109,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $projectsEmptySample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $dataEmpty, '--format', 'json', 'viewer', 'projects', '--request-file', $emptyProjectsRequest) `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
@@ -1126,7 +1126,7 @@ function Invoke-Measure {
             [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
         }
         $searchSample = {
-            $run = Measure-CliJson -CliExecutable $shippedCli `
+            $run = Measure-CliJson -CliExecutable $fixtureCli `
                 -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $searchRequest) `
                 -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
             $ok = $false
