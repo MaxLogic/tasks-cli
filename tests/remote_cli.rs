@@ -228,6 +228,45 @@ fn two_clients_share_state_versions_errors_and_registered_attribution() {
         history["data"]["items"][0]["attribution"]["actor_authority"],
         "credential"
     );
+    let diff = ok(run(
+        &f.clients[0],
+        &[
+            "--project",
+            &id,
+            "compare",
+            "FIX-001",
+            "--from-event",
+            "1",
+            "--to-event",
+            "2",
+        ],
+    ));
+    assert_eq!(
+        diff["data"]["changes"],
+        json!([{"field":"title","before":"first","after":"changed"}])
+    );
+    let restore = [
+        "--project",
+        &id,
+        "restore",
+        "FIX-001",
+        "--event",
+        "1",
+        "--expect-version",
+        "2",
+    ];
+    let result = ok(run(&f.clients[0], &restore));
+    assert_eq!(result["data"]["version"], 3);
+    assert_eq!(run(&f.clients[1], &restore).status.code(), Some(4));
+    let restored = ok(run(
+        &f.clients[1],
+        &["--project", &id, "history", "FIX-001", "--event", "3"],
+    ));
+    assert_eq!(restored["data"]["items"][0]["snapshot"]["title"], "first");
+    assert_eq!(
+        restored["data"]["items"][0]["attribution"]["actor_authority"],
+        "credential"
+    );
     assert!(PendingStore::new(&f.clients[0])
         .unwrap()
         .list()

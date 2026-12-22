@@ -33,6 +33,7 @@ import 'viewer_motion.dart';
 import 'commands.dart';
 import 'editor_dialogs.dart';
 import 'editor_form.dart';
+import 'history_comparison.dart';
 import 'viewer_controls.dart';
 import 'viewer_format.dart';
 import 'workspace_model.dart';
@@ -356,6 +357,9 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
         return KeyEventResult.handled;
       case 'details.historyList':
         _revealInPanel(TaskDetailTab.history, _handles.list.focusRegion);
+        return KeyEventResult.handled;
+      case 'details.compareHistory':
+        unawaited(_compareHistory());
         return KeyEventResult.handled;
       case 'details.eventSnapshot':
         final detail = widget.model.detail;
@@ -1991,6 +1995,10 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
               state.historyHasMore ? 'Load more events' : 'No more events',
             ),
           ),
+          TextButton(
+            onPressed: state.eventSnapshot == null ? null : _compareHistory,
+            child: const Text('Compare and restore (Alt+B)'),
+          ),
           Tooltip(
             message: 'Alt+E',
             child: TextButton.icon(
@@ -2002,6 +2010,86 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
         ],
       ),
     );
+  }
+
+  Future<void> _compareHistory() async {
+    final state = widget.model.detail;
+    final editor = _editor;
+    final base = editor.base;
+    final fields = editor.baseFields;
+    final event = state?.historyEvents
+        .where((e) => e.eventId == state.openedEventId)
+        .firstOrNull;
+    final snapshot = state?.eventSnapshot;
+    if (state == null ||
+        state.tab != TaskDetailTab.history ||
+        _attachmentsActive ||
+        event == null ||
+        snapshot == null ||
+        base == null ||
+        fields == null ||
+        editor.isEditing ||
+        editor.isSaving ||
+        editor.projectId != state.projectId ||
+        state.taskId != base.id ||
+        state.detail?.version != base.version) {
+      widget.api.announce(
+        'Open a History event with Enter before comparing.',
+        dynamic: true,
+      );
+      return;
+    }
+    final key = editor.projectKey;
+    final HistoryVersion source;
+    try {
+      source = HistoryVersion.parse(snapshot, base.id, event, key);
+    } on FormatException {
+      widget.api.announce(
+        'This event has no comparable task snapshot.',
+        dynamic: true,
+      );
+      return;
+    }
+    final changes = await widget.api.showModal<Map<EditorField, String>>(
+      CommandScope.historyComparison,
+      (context) => HistoryComparisonDialog(
+        task: state.canonicalTaskId ?? base.canonicalId,
+        source: source,
+        current: HistoryVersion.current(base, fields),
+        events: state.historyEvents
+            .where((e) => e.eventId != event.eventId)
+            .toList(),
+        load: (other) async => HistoryVersion.parse(
+          await state.comparisonSnapshot(base.id, other),
+          base.id,
+          other,
+          key,
+        ),
+      ),
+    );
+    if (!mounted || changes == null || changes.isEmpty) return;
+    if (!identical(widget.model.detail, state) ||
+        !identical(editor, _editor) ||
+        editor.isEditing ||
+        editor.isSaving ||
+        !identical(editor.base, base) ||
+        editor.projectKey != key ||
+        state.taskId != base.id ||
+        state.detail?.version != base.version ||
+        editor.projectId != state.projectId) {
+      widget.api.announce(
+        'Task changed. Reopen History to compare again.',
+        dynamic: true,
+      );
+      return;
+    }
+    editor.beginEdit();
+    changes.forEach(editor.setField);
+    widget.api.announce(
+      'Reviewing ${changes.length} fields from version ${event.resultingVersion}. Ctrl+S to save.',
+      dynamic: true,
+    );
+    _focusEditorField(changes.keys.first);
   }
 
   Future<void> _loadMoreHistory() async {
@@ -2132,7 +2220,9 @@ class _HistoryRowTile extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  event.operation,
+                  event.changedFields?.isNotEmpty == true
+                      ? '${event.operation} · ${event.changedFields!.join(', ')}'
+                      : event.operation,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodyMedium,

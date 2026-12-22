@@ -1142,6 +1142,21 @@ void main() {
       expect(launcher.launches.last.handle.stdinBytes, isEmpty);
     });
 
+    test('rejects history for a different task or requested event', () async {
+      final launcher = ScriptedLauncher();
+      final client = await probedClient(launcher);
+      launcher.replyWith(historyDocument(id: 43));
+      await expectLater(
+        client.fetchTaskHistory(projectUuid, 42, event: 11),
+        throwsA(isA<ViewerMalformedResponseFailure>()),
+      );
+      launcher.replyWith(historyDocument());
+      await expectLater(
+        client.fetchTaskHistory(projectUuid, 42, event: 12),
+        throwsA(isA<ViewerMalformedResponseFailure>()),
+      );
+    });
+
     test('history pages carry --limit and --after', () async {
       final launcher = ScriptedLauncher();
       final client = await probedClient(launcher);

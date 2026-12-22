@@ -161,6 +161,20 @@ provenance manifest travels with them in
 `data/flutter_assets/assets/announcements/manifest.json`; `catalog.json` and
 the manifest are verified against the packaged clips at build time.
 
+## Compare and restore task history
+
+In Task details, press Alt+V to focus History. Rows include the fields that
+changed. Press Enter to open an event, then Alt+E to read its snapshot or
+Alt+B to compare it. The comparison starts with the current task. Choose
+another loaded event in **Compare with** to inspect two historical versions.
+Load more events from History first if needed.
+
+To recover an earlier description, compare that event with the current task,
+check **Restore Body** and choose **Review in editor**. Ctrl+S saves all
+selected changes together against the version you reviewed. Cancel leaves
+the backlog unchanged. Attachments are for comparison only. Legacy text
+snapshots remain readable.
+
 ## Drafts, conflicts and recovery
 
 An editor draft is written under the settings root and keyed by store

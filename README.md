@@ -127,7 +127,29 @@ beginnings. Matching is lexical: no typo correction, synonyms or embeddings.
 
 `history --format json` lists events with their `resulting_version` and
 `changed_fields`. `--event ID` returns that event's complete task snapshot.
-Reading an old snapshot does not restore it.
+Reading an old snapshot leaves the task unchanged. Use event IDs from the
+history list to compare two versions. The current task version for a write
+comes from `show` or `list`.
+
+```text
+tasks compare APP-12 --from-event 42 --to-event 57 --format json
+tasks restore APP-12 --event 42 --expect-version 9 --fields title,body
+```
+
+`compare` reports differing fields with complete before and after values,
+including attachment references. A missing historical value appears as null.
+`restore` copies the selected fields from the source event. Omit `--fields`
+to copy all six editable fields (title, body, status, priority, labels and
+deps). This can reopen or complete a task. Attachments, identity, project
+rules and previous events stay intact. Legacy text is read-only. For older
+snapshots missing a field, explicitly select only recorded fields.
+
+The CLI reads the immutable source and submits one ordinary `update`, locally
+or through the configured server. The receipt and history use the existing
+`update` operation. A change appends a version attributed to the current
+writer. Identical values create no event. Current validation rules apply,
+including dependency checks. On exit 4, inspect the concurrent edit before
+deciding whether to restore anything.
 
 ### Attachments
 
@@ -286,7 +308,7 @@ Backup uses SQLite's online backup API, validates the result (integrity,
 foreign keys, schema version and project UUID) and never overwrites an
 existing file.
 
-There is no in-place restore command. To recover, stop task clients and restore
+There is no in-place database restore command. To recover, stop task clients and restore
 into an isolated data root:
 
 ```text

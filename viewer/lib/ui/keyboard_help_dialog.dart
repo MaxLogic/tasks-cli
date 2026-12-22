@@ -89,6 +89,7 @@ HelpGroup? _helpGroupForScope(CommandScope scope) {
     case CommandScope.unsavedChanges:
     case CommandScope.markDoneDirty:
     case CommandScope.conflict:
+    case CommandScope.historyComparison:
     case CommandScope.conflictReview:
     case CommandScope.restoreDraft:
     case CommandScope.attachmentAttach:

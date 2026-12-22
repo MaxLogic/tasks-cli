@@ -82,6 +82,7 @@ differs from this contract. Do not invent a fallback that broadens writes.
 | Completion impact | `unlocks --limit 20` |
 | Bounded history metadata | `history T-012 --limit 20` |
 | Exact event body | `history T-012 --event 42` |
+| Compare snapshots | `compare T-012 --from-event 42 --to-event 57` |
 | Current project guidance, once per session | `rules show` or `show T-012 --rules` |
 
 Follow returned cursors until the requested selection is complete. List uses
@@ -127,6 +128,13 @@ files and 50 MiB total stored bytes per task. A stale write exits 4; follow
 the ownership and conflict rules below.
 
 ## Mutations and ownership
+
+For authorized recovery, inspect the source event and current task first.
+With a CLI that supports `restore`, use
+`restore T-012 --event 42 --expect-version 9 --fields body` to replace only
+the body. Use the current version for the guard. Omitting `--fields` replaces
+all six editable fields, including status and dependencies. Attachments stay
+unchanged. The result is a normal update receipt. Handle conflicts as below.
 
 The coordinator alone writes task transitions. Pass the version you last
 observed (list row or `show`) as `--expect-version`; a status or label change

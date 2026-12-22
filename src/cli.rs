@@ -181,42 +181,31 @@ pub enum Command {
         clear_deps: bool,
     },
     /// Change a task if its version still matches; exit 4 on a stale version.
-    Update {
-        /// P0 (highest) to P3.
-        #[arg(long, value_enum)]
-        priority: Option<Priority>,
-        /// Replace all labels with this comma-separated set.
-        #[arg(long, conflicts_with_all = ["clear_labels", "add_label", "remove_label"])]
-        labels: Option<String>,
-        /// Remove every label.
-        #[arg(long, conflicts_with_all = ["add_label", "remove_label"])]
-        clear_labels: bool,
-        /// Add these comma-separated labels, keeping the others.
-        #[arg(long)]
-        add_label: Option<String>,
-        /// Remove these comma-separated labels, keeping the others.
-        #[arg(long)]
-        remove_label: Option<String>,
+    Update(UpdateArgs),
+    /// Compare two history events of the same task.
+    Compare {
         /// Task ID (KEY-N, T-N or N).
         id: String,
-        /// Version from list/show; the update fails if it changed.
-        #[arg(long = "expect-version")]
+        /// First event ID from history.
+        #[arg(long)]
+        from_event: u64,
+        /// Second event ID from history.
+        #[arg(long)]
+        to_event: u64,
+    },
+    /// Apply a snapshot as a version-checked update. Attachments stay unchanged.
+    Restore {
+        /// Task ID (KEY-N, T-N or N).
+        id: String,
+        /// Source event ID from history.
+        #[arg(long)]
+        event: u64,
+        /// Current task version, not the historical version.
+        #[arg(long)]
         expect_version: u64,
-        /// New title.
-        #[arg(long)]
-        title: Option<String>,
-        /// Replacement body file, or - for stdin.
-        #[arg(long = "body-file")]
-        body_file: Option<PathBuf>,
-        /// New status.
-        #[arg(long)]
-        status: Option<TaskStatus>,
-        /// Replace dependencies with these comma-separated IDs.
-        #[arg(long, conflicts_with = "clear_deps")]
-        deps: Option<String>,
-        /// Remove every dependency.
-        #[arg(long = "clear-deps", default_value_t = false)]
-        clear_deps: bool,
+        /// Comma-separated fields (default: all six editable fields).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        fields: Vec<crate::history::Field>,
     },
     /// Page through a task's change events, with changed fields per event.
     History {
@@ -316,6 +305,46 @@ pub enum Command {
     Viewer(ViewerCommand),
 }
 
+// Keep the large option group out of the parent clap builder's debug
+// stack frame on Windows.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UpdateArgs {
+    /// P0 (highest) to P3.
+    #[arg(long, value_enum)]
+    pub priority: Option<Priority>,
+    /// Replace all labels with this comma-separated set.
+    #[arg(long, conflicts_with_all = ["clear_labels", "add_label", "remove_label"])]
+    pub labels: Option<String>,
+    /// Remove every label.
+    #[arg(long, conflicts_with_all = ["add_label", "remove_label"])]
+    pub clear_labels: bool,
+    /// Add these comma-separated labels, keeping the others.
+    #[arg(long)]
+    pub add_label: Option<String>,
+    /// Remove these comma-separated labels, keeping the others.
+    #[arg(long)]
+    pub remove_label: Option<String>,
+    /// Task ID (KEY-N, T-N or N).
+    pub id: String,
+    /// Version from list/show; the update fails if it changed.
+    #[arg(long = "expect-version")]
+    pub expect_version: u64,
+    /// New title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Replacement body file, or - for stdin.
+    #[arg(long = "body-file")]
+    pub body_file: Option<PathBuf>,
+    /// New status.
+    #[arg(long)]
+    pub status: Option<TaskStatus>,
+    /// Replace dependencies with these comma-separated IDs.
+    #[arg(long, conflicts_with = "clear_deps")]
+    pub deps: Option<String>,
+    /// Remove every dependency.
+    #[arg(long = "clear-deps", default_value_t = false)]
+    pub clear_deps: bool,
+}
 impl Command {
     /// Static subcommand label for diagnostics; never includes arguments or task text.
     pub fn telemetry_name(&self) -> &'static str {
@@ -335,7 +364,9 @@ impl Command {
             Self::EnrichClipboard => "enrich-clipboard",
             Self::Show { .. } => "show",
             Self::Create { .. } => "create",
-            Self::Update { .. } => "update",
+            Self::Update(_) => "update",
+            Self::Restore { .. } => "restore",
+            Self::Compare { .. } => "compare",
             Self::History { .. } => "history",
             Self::ProjectHistory { .. } => "project-history",
             Self::Rules(_) => "rules",

@@ -583,7 +583,17 @@ class ViewerCliClient
       expectedCommands: const <String>{'history'},
     );
     _requireProjectEcho(envelope, projectId);
-    return TaskHistoryPage.fromJson(envelope.data);
+    final page = TaskHistoryPage.fromJson(envelope.data);
+    if ((envelope.data['id'] != null && envelope.data['id'] != taskId) ||
+        page.items.any(
+          (item) => item.taskId != null && item.taskId != taskId,
+        ) ||
+        (event != null && page.items.singleOrNull?.eventId != event)) {
+      throw const ViewerMalformedResponseFailure(
+        'History belongs to another task or event.',
+      );
+    }
+    return page;
   }
 
   /// Applies one version-checked edit (viewer/spec.md section 7).

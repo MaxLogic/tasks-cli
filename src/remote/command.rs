@@ -320,6 +320,43 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
     ) {
         return enrich(cli, client, &id);
     }
+    let snapshot = |task: &str, event: u64| {
+        let numeric = crate::model::parse_task_ref(task)
+            .map_err(AppError::Validation)?
+            .id;
+        let reply = query(
+            client,
+            &id,
+            ReadRequest::History {
+                id: task.to_owned(),
+                event: Some(event),
+                after: None,
+                limit: 1,
+            },
+        )?;
+        let data = &reply.output["data"];
+        if reply.output["project_id"] != id || data["command"] != "history" || data["id"] != numeric
+        {
+            return Err(AppError::validation(
+                "history response does not match the requested project and task",
+            ));
+        }
+        crate::history::Snapshot::read(numeric, event, &data["items"][0])
+    };
+    if let Command::Compare {
+        id: task,
+        from_event,
+        to_event,
+    } = &cli.command
+    {
+        let before = snapshot(task, *from_event)?;
+        let after = snapshot(task, *to_event)?;
+        return envelope(
+            Some(id),
+            CommandPayload::Compare(before.compare(&after)),
+            cli.format,
+        );
+    }
     let request = match &cli.command {
         Command::List {
             open,
@@ -409,7 +446,30 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
                 attribution,
             })?,
         )?,
-        Command::Update {
+        Command::Restore {
+            id: task,
+            event,
+            expect_version,
+            fields,
+        } => {
+            let changes = snapshot(task, *event)?.changes(fields)?;
+            let numeric = crate::model::parse_task_ref(task)
+                .map_err(AppError::Validation)?
+                .id;
+            client.write(
+                root,
+                Method::PATCH,
+                &format!("{base}/tasks/{numeric}"),
+                serde_json::to_value(UpdateTask {
+                    task_ref: task.clone(),
+                    expect_version: *expect_version,
+                    changes,
+                    dependency_refs: None,
+                    attribution,
+                })?,
+            )?
+        }
+        Command::Update(crate::cli::UpdateArgs {
             priority,
             labels,
             clear_labels,
@@ -422,7 +482,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
             status,
             deps,
             clear_deps,
-        } => {
+        }) => {
             let numeric = crate::model::parse_task_ref(task)
                 .map_err(AppError::Validation)?
                 .id;

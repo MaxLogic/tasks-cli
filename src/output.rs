@@ -153,6 +153,7 @@ pub enum CommandPayload {
         #[serde(skip_serializing_if = "Option::is_none")]
         task_state: Option<crate::viewer::TaskWriteState>,
     },
+    Compare(crate::history::Comparison),
     History {
         id: u64,
         display_id: String,
@@ -563,6 +564,7 @@ impl Envelope {
                 out.push_str(&Self::rules_lines(*rule_version, rules.as_deref()));
                 out
             }
+            CommandPayload::Compare(diff) => diff.text(),
             CommandPayload::History {
                 items,
                 has_more,

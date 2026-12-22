@@ -25,6 +25,7 @@ enum CommandScope {
   markDoneDirty,
   conflict,
   conflictReview,
+  historyComparison,
   restoreDraft,
   enrichmentPreview,
   attachmentAttach,
@@ -43,6 +44,7 @@ bool isDialogScope(CommandScope scope) {
     case CommandScope.unsavedChanges:
     case CommandScope.markDoneDirty:
     case CommandScope.conflict:
+    case CommandScope.historyComparison:
     case CommandScope.conflictReview:
     case CommandScope.restoreDraft:
     case CommandScope.attachmentAttach:
@@ -855,6 +857,14 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     label: 'History list',
     description: 'Focus the history event list.',
     activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyV)],
+  ),
+  CommandSpec(
+    id: 'details.compareHistory',
+    scope: CommandScope.details,
+    group: HelpGroup.details,
+    label: 'Compare and restore',
+    description: 'Open an event with Enter. Compare it with the current task or another loaded version. Restore selected fields into the editor and save with Ctrl+S.',
+    activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyB)],
   ),
   CommandSpec(
     id: 'details.eventSnapshot',

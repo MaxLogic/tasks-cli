@@ -412,6 +412,28 @@ class TaskDetailController extends ChangeNotifier {
     }
   }
 
+  /// Fetch a second event without changing the open snapshot.
+  Future<String> comparisonSnapshot(int id, HistoryEvent expected) async {
+    if (_disposed || _taskId != id) throw const ViewerCancelledFailure();
+    final page = await _reader.fetchTaskHistory(
+      projectId,
+      id,
+      event: expected.eventId,
+      limit: 1,
+    );
+    if (_disposed || _taskId != id) throw const ViewerCancelledFailure();
+    final item = page.items.singleOrNull;
+    if (item == null ||
+        item.eventId != expected.eventId ||
+        item.resultingVersion != expected.resultingVersion ||
+        item.snapshotJson == null) {
+      throw const ViewerMalformedResponseFailure(
+        'The requested history event was not returned.',
+      );
+    }
+    return item.snapshotJson!;
+  }
+
   /// Loads the complete snapshot text of one event through `--event`.
   Future<void> selectEvent(int eventId) async {
     final taskId = _taskId;

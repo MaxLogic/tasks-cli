@@ -424,6 +424,104 @@ void main() {
   });
 
   group('history', () {
+    testWidgets(
+      'compare loaded versions and stage only selected fields before Ctrl+S',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        try {
+          final writer = FakeTaskWriter()..nextVersion = 4;
+          final reads = fakeWorkspaceReads(
+            details: {
+              1: testTaskDetail(
+                1,
+                version: 3,
+                title: 'Current title',
+                body: 'Current body',
+              ),
+            },
+            history: {
+              1: [
+                testHistoryEvent(
+                  7,
+                  taskId: 1,
+                  snapshot: '{"id":1,"version":1,"title":"Original","body":"First body","labels":[],"deps":[],"status":"todo","priority":"P2","attachments":[]}',
+                ),
+                testHistoryEvent(
+                  9,
+                  taskId: 1,
+                  resultingVersion: 2,
+                  snapshot: '{"id":1,"version":2,"title":"Second","body":"Interim body"}',
+                ),
+              ],
+            },
+          );
+          final harness = await pumpRealViewer(
+            tester,
+            reads: reads,
+            update: writer,
+          );
+          harness.model.selectProjectIndex(0);
+          await tester.pumpAndSettle();
+          await harness.model.openTaskIndex(0);
+          await tester.pumpAndSettle();
+          await pressKey(tester, LogicalKeyboardKey.f3);
+          await pressAlt(tester, LogicalKeyboardKey.keyV);
+          await pressKey(tester, LogicalKeyboardKey.enter);
+          await pressAlt(tester, LogicalKeyboardKey.keyB);
+          expect(find.text('Review in editor'), findsOneWidget);
+          expect(find.textContaining('Current body'), findsOneWidget);
+          await tester.tap(find.text('Current version 3').first);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Version 2, event 9').last);
+          await tester.pumpAndSettle();
+          expect(reads.eventRequests, [7, 9]);
+          expect(find.textContaining('Interim body'), findsOneWidget);
+          expect(find.text('Restore Body'), findsNothing);
+          await pressKey(tester, LogicalKeyboardKey.escape);
+          expect(writer.requests, isEmpty);
+          expect(harness.model.editor.isEditing, isFalse);
+          await pressAlt(tester, LogicalKeyboardKey.keyB);
+          await tester.ensureVisible(find.text('Restore Body'));
+          await tester.pumpAndSettle();
+          expect(find.bySemanticsLabel('Restore Body'), findsOneWidget);
+          await tester.tap(find.text('Restore Body'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Review in editor'));
+          await tester.pumpAndSettle();
+          expect(harness.model.editor.draft!.title, 'Current title');
+          expect(harness.model.editor.draft!.body, 'First body');
+          expect(writer.requests, isEmpty);
+          await pressControl(tester, LogicalKeyboardKey.keyS);
+          expect(writer.requests, hasLength(1));
+          expect(writer.lastRequest.expectVersion, 3);
+          expect(writer.lastRequest.changes.toJson(), {'body': 'First body'});
+        } finally {
+          semantics.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'unstructured history remains readable without opening the editor',
+      (tester) async {
+        final harness = await pumpTaskDetails(
+          tester,
+          reads: fakeWorkspaceReads(
+            history: {
+              1: [testHistoryEvent(7, taskId: 1, snapshot: 'Legacy text')],
+            },
+          ),
+        );
+        await pressKey(tester, LogicalKeyboardKey.f3);
+        await pressAlt(tester, LogicalKeyboardKey.keyV);
+        await pressKey(tester, LogicalKeyboardKey.enter);
+        await pressAlt(tester, LogicalKeyboardKey.keyB);
+        expect(find.text('Legacy text'), findsOneWidget);
+        expect(find.text('Review in editor'), findsNothing);
+        expect(harness.model.editor.isEditing, isFalse);
+      },
+    );
+
     testWidgets('history pages, opens a snapshot and loads more', (
       WidgetTester tester,
     ) async {

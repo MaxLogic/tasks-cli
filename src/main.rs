@@ -89,6 +89,31 @@ fn keyed_envelope(
     })
 }
 
+fn apply_update(
+    store: &mut Store,
+    project_id: String,
+    format: OutputFormat,
+    id: u64,
+    expect_version: u64,
+    changes: TaskUpdate,
+) -> Result<(), AppError> {
+    let ((id, resulting_status, version, event_id), task_state) =
+        store.update_task_with_state(id, expect_version, changes)?;
+    keyed_envelope(
+        Some(project_id),
+        store.project_key.as_deref(),
+        CommandPayload::Update {
+            id,
+            display_id: store.display_id(id),
+            status: resulting_status.to_string(),
+            version,
+            event_id,
+            task_state,
+        },
+        format,
+    )
+}
+
 fn import_payload(
     files: &[PathBuf],
     reports: Vec<ImportReport>,
@@ -240,7 +265,8 @@ fn execute(cli: Cli) -> Result<(), AppError> {
         &cli.command,
         Command::Init { .. }
             | Command::Create { .. }
-            | Command::Update { .. }
+            | Command::Update(_)
+            | Command::Restore { .. }
             | Command::ProjectKey { set: Some(_) }
             | Command::Rules(RulesCommand::Set { .. })
             | Command::Import { apply: true, .. }
@@ -555,6 +581,23 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                 cli.format,
             )?;
         }
+        Command::Compare {
+            id,
+            from_event,
+            to_event,
+        } => {
+            let project_id = resolved_project(&cli, &data_root)?;
+            let mut store = Store::open_readonly(&data_root, &project_id)?;
+            let id = store.resolve_ref(id)?;
+            let before = store.task_snapshot(id, *from_event)?;
+            let after = store.task_snapshot(id, *to_event)?;
+            keyed_envelope(
+                Some(project_id),
+                store.project_key.as_deref(),
+                CommandPayload::Compare(before.compare(&after)),
+                cli.format,
+            )?;
+        }
         Command::History {
             id,
             after,
@@ -728,7 +771,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                         cli.format,
                     )?;
                 }
-                Command::Update {
+                Command::Update(tasks_cli::cli::UpdateArgs {
                     priority,
                     labels,
                     clear_labels,
@@ -741,45 +784,51 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                     status,
                     deps,
                     clear_deps,
-                } => {
+                }) => {
                     let id = store.resolve_ref(&id)?;
                     let body = body_file.as_deref().map(read_text).transpose()?;
                     let deps = deps.map(|v| store.resolve_ref_list(&v)).transpose()?;
-                    let ((id, resulting_status, version, event_id), task_state) = store
-                        .update_task_with_state(
-                            id,
-                            expect_version,
-                            TaskUpdate {
-                                priority,
-                                labels: if clear_labels {
-                                    Some(Vec::new())
-                                } else {
-                                    labels
-                                        .as_deref()
-                                        .map(tasks_cli::labels::parse)
-                                        .transpose()?
-                                },
-                                title,
-                                body,
-                                status,
-                                deps,
-                                clear_deps,
-                                add_labels: split_labels(add_label.as_deref()),
-                                remove_labels: split_labels(remove_label.as_deref()),
-                            },
-                        )?;
-                    keyed_envelope(
-                        Some(project_id),
-                        store.project_key.as_deref(),
-                        CommandPayload::Update {
-                            id,
-                            display_id: store.display_id(id),
-                            status: resulting_status.to_string(),
-                            version,
-                            event_id,
-                            task_state,
-                        },
+                    apply_update(
+                        &mut store,
+                        project_id,
                         cli.format,
+                        id,
+                        expect_version,
+                        TaskUpdate {
+                            priority,
+                            labels: if clear_labels {
+                                Some(Vec::new())
+                            } else {
+                                labels
+                                    .as_deref()
+                                    .map(tasks_cli::labels::parse)
+                                    .transpose()?
+                            },
+                            title,
+                            body,
+                            status,
+                            deps,
+                            clear_deps,
+                            add_labels: split_labels(add_label.as_deref()),
+                            remove_labels: split_labels(remove_label.as_deref()),
+                        },
+                    )?;
+                }
+                Command::Restore {
+                    id,
+                    event,
+                    expect_version,
+                    fields,
+                } => {
+                    let id = store.resolve_ref(&id)?;
+                    let changes = store.task_snapshot(id, event)?.changes(&fields)?;
+                    apply_update(
+                        &mut store,
+                        project_id,
+                        cli.format,
+                        id,
+                        expect_version,
+                        changes,
                     )?;
                 }
                 Command::Rules(RulesCommand::Show) => envelope(
@@ -997,6 +1046,7 @@ fn execute(cli: Cli) -> Result<(), AppError> {
                 | Command::Unlocks { .. }
                 | Command::Search { .. }
                 | Command::Show { .. }
+                | Command::Compare { .. }
                 | Command::History { .. }
                 | Command::ProjectHistory { .. }
                 | Command::ContextSetup { .. }

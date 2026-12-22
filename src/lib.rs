@@ -8,6 +8,7 @@ pub mod bulk;
 pub mod cli;
 pub mod error;
 pub mod fingerprint;
+pub mod history;
 pub mod interop;
 pub mod keys;
 pub mod markdown;

@@ -2780,6 +2780,15 @@ impl Store {
         }))
     }
 
+    pub fn task_snapshot(
+        &mut self,
+        id: u64,
+        event: u64,
+    ) -> Result<crate::history::Snapshot, AppError> {
+        let (_, selected) = self.history(id, None, 1, Some(event))?;
+        crate::history::Snapshot::read(id, event, &serde_json::to_value(selected)?)
+    }
+
     pub fn history(
         &mut self,
         task_id: u64,
