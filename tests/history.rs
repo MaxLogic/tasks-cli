@@ -151,14 +151,26 @@ fn compare_and_restore_selectively_preserve_history_and_reject_stale_writes() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
     };
     let original = ok(&["history", "2", "--event", &event]);
-    let diff = ok(&[
+    let compare = [
         "compare",
         "2",
         "--from-event",
         &event,
         "--to-event",
         &changed,
-    ]);
+    ];
+    let text = cli(env!("CARGO_BIN_EXE_tasks"))
+        .arg("--data-root")
+        .arg(root.path())
+        .args(["--project", &project.to_string(), "--format", "text"])
+        .args(compare)
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).starts_with("Task T-002:"));
+    let diff = ok(&compare);
+    assert_eq!(diff["id"], 2);
+    assert_eq!(diff["display_id"], "T-002");
     assert_eq!(diff["changes"].as_array().unwrap().len(), 6);
     assert_eq!(
         diff["changes"][1],
@@ -244,12 +256,33 @@ fn legacy_snapshots_never_silently_clear_missing_fields() {
     use tasks_cli::history::{Field, Snapshot};
     let mut item = serde_json::json!({"event_id":7,"resulting_version":2,
         "snapshot":{"id":4,"version":2,"title":"old","status":"ready"}});
-    let snapshot = Snapshot::read(4, 7, &item).unwrap();
+    let snapshot = Snapshot::read(4, 7, "T-004".into(), &item).unwrap();
     assert!(snapshot.changes(&[]).is_err());
     let patch = snapshot.changes(&[Field::Status]).unwrap();
     assert_eq!(patch.status, Some(TaskStatus::Ready));
     assert!(patch.labels.is_none());
-    assert!(Snapshot::read(5, 7, &item).is_err());
+    assert!(Snapshot::read(5, 7, "T-005".into(), &item).is_err());
     item["snapshot"] = "legacy text".into();
-    assert!(Snapshot::read(4, 7, &item).is_err());
+    assert!(Snapshot::read(4, 7, "T-004".into(), &item).is_err());
+}
+
+#[test]
+fn selected_history_reply_requires_exactly_one_item() {
+    use tasks_cli::history::Snapshot;
+    let item = serde_json::json!({"event_id":7,"resulting_version":2,
+        "snapshot":{"id":4,"version":2,"title":"old"}});
+    let mut reply = serde_json::json!({"display_id":"FIX-004","items":[item]});
+    let snapshot = Snapshot::from_history_reply(4, 7, &reply).unwrap();
+    assert!(snapshot
+        .compare(&snapshot)
+        .text()
+        .starts_with("Task FIX-004:"));
+    for items in [
+        serde_json::json!([item, item]),
+        serde_json::json!([]),
+        Value::Null,
+    ] {
+        reply["items"] = items;
+        assert!(Snapshot::from_history_reply(4, 7, &reply).is_err());
+    }
 }

@@ -17,13 +17,26 @@ pub enum Field {
 
 pub struct Snapshot {
     id: u64,
+    display_id: String,
     event: u64,
     version: u64,
     value: Value,
 }
 
 impl Snapshot {
-    pub fn read(id: u64, event: u64, item: &Value) -> Result<Self, AppError> {
+    pub fn from_history_reply(id: u64, event: u64, data: &Value) -> Result<Self, AppError> {
+        let Some([item]) = data["items"].as_array().map(Vec::as_slice) else {
+            return Err(AppError::validation(format!(
+                "expected exactly one history item for event {event}"
+            )));
+        };
+        let display_id = data["display_id"]
+            .as_str()
+            .ok_or_else(|| AppError::validation("history response lacks a task display ID"))?;
+        Self::read(id, event, display_id.to_owned(), item)
+    }
+
+    pub fn read(id: u64, event: u64, display_id: String, item: &Value) -> Result<Self, AppError> {
         let version = item["resulting_version"].as_u64().unwrap_or_default();
         let value = &item["snapshot"];
         if version == 0
@@ -37,6 +50,7 @@ impl Snapshot {
         }
         Ok(Self {
             id,
+            display_id,
             event,
             version,
             value: value.clone(),
@@ -92,6 +106,7 @@ impl Snapshot {
         }
         Comparison {
             id: self.id,
+            display_id: self.display_id.clone(),
             from_event: self.event,
             from_version: self.version,
             to_event: other.event,
@@ -104,6 +119,7 @@ impl Snapshot {
 #[derive(Serialize)]
 pub struct Comparison {
     id: u64,
+    display_id: String,
     from_event: u64,
     from_version: u64,
     to_event: u64,
@@ -122,7 +138,7 @@ impl Comparison {
     pub fn text(&self) -> String {
         let mut text = format!(
             "Task {}: event {} (v{}) to event {} (v{})\n",
-            self.id, self.from_event, self.from_version, self.to_event, self.to_version
+            self.display_id, self.from_event, self.from_version, self.to_event, self.to_version
         );
         if self.changes.is_empty() {
             text.push_str("No field differences.\n");

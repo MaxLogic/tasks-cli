@@ -341,7 +341,7 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
                 "history response does not match the requested project and task",
             ));
         }
-        crate::history::Snapshot::read(numeric, event, &data["items"][0])
+        crate::history::Snapshot::from_history_reply(numeric, event, data)
     };
     if let Command::Compare {
         id: task,

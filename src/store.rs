@@ -2786,7 +2786,12 @@ impl Store {
         event: u64,
     ) -> Result<crate::history::Snapshot, AppError> {
         let (_, selected) = self.history(id, None, 1, Some(event))?;
-        crate::history::Snapshot::read(id, event, &serde_json::to_value(selected)?)
+        crate::history::Snapshot::read(
+            id,
+            event,
+            self.display_id(id),
+            &serde_json::to_value(selected)?,
+        )
     }
 
     pub fn history(

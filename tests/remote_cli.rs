@@ -241,6 +241,8 @@ fn two_clients_share_state_versions_errors_and_registered_attribution() {
             "2",
         ],
     ));
+    assert_eq!(diff["data"]["id"], 1);
+    assert_eq!(diff["data"]["display_id"], "FIX-001");
     assert_eq!(
         diff["data"]["changes"],
         json!([{"field":"title","before":"first","after":"changed"}])
