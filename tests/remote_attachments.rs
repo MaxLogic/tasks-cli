@@ -1386,7 +1386,11 @@ fn header_preflight_refusals_and_replays_decode_nothing() {
         compressor.write_all(&zeros).unwrap();
         digest.update(&zeros);
     }
-    let original_hash = format!("{:x}", digest.finalize());
+    let original_hash: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let xz = envelope(
         &compressor.finish().unwrap(),
         180 * 1024 * 1024,

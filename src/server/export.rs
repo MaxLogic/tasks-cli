@@ -78,7 +78,7 @@ impl ExportWriter {
                 project_id: store.project_id,
             })?;
             let task_count = store.write_markdown(&mut self)?;
-            let sha256 = format!("{:x}", self.digest.clone().finalize());
+            let sha256 = crate::format_hash(&self.digest.clone().finalize());
             self.send(ExportFrame::End {
                 task_count: task_count as u64,
                 byte_count: self.count,
@@ -132,7 +132,7 @@ mod tests {
                 .send(ExportFrame::End {
                     task_count: 0,
                     byte_count: 0,
-                    sha256: format!("{:x}", Sha256::digest([])),
+                    sha256: crate::markdown::sha256(&[]),
                 })
                 .unwrap();
         })

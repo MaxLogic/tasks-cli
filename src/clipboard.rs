@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use sha2::{Digest, Sha256};
+use crate::markdown::sha256;
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -185,12 +185,9 @@ pub fn capture_token(capture: &ClipboardCapture) -> String {
     let image = capture
         .image
         .as_ref()
-        .map(|png| format!("{{\"png_sha256\":\"{:x}\"}}", Sha256::digest(png)))
+        .map(|png| format!("{{\"png_sha256\":\"{}\"}}", sha256(png)))
         .unwrap_or_else(|| "null".into());
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{{\"files\":[{files}],\"image\":{image}}}").as_bytes())
-    )
+    sha256(format!("{{\"files\":[{files}],\"image\":{image}}}").as_bytes())
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1094,7 +1091,6 @@ pub fn replace_text(expected: &str, replacement: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
 
     // Synthetic console processes only: no Forms assembly or clipboard API.
     fn r1_text_helper_fixture(mode: &str) -> Command {
@@ -1197,15 +1193,9 @@ mod tests {
             ..Default::default()
         };
         let canonical = br#"{"files":[],"image":{"png_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}"#;
-        assert_eq!(
-            capture_token(&capture),
-            format!("{:x}", Sha256::digest(canonical))
-        );
+        assert_eq!(capture_token(&capture), sha256(canonical));
         capture.image = Some(b"abcd".to_vec());
-        assert_ne!(
-            capture_token(&capture),
-            format!("{:x}", Sha256::digest(canonical))
-        );
+        assert_ne!(capture_token(&capture), sha256(canonical));
     }
 
     #[test]

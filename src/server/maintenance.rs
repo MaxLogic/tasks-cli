@@ -200,7 +200,7 @@ fn sha256(path: &Path) -> Result<(String, u64), ServiceError> {
         bytes += read as u64;
         digest.update(&block[..read]);
     }
-    Ok((format!("{:x}", digest.finalize()), bytes))
+    Ok((crate::format_hash(&digest.finalize()), bytes))
 }
 
 pub(super) fn check_db(conn: &Connection) -> Result<(), ServiceError> {
