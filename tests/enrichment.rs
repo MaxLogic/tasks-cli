@@ -562,12 +562,15 @@ fn every_list_is_read_in_one_snapshot_with_one_lookup() {
         .conn
         .execute("UPDATE tasks SET title = 'old-' || id", [])
         .unwrap();
-    let reader = Store::open_readonly(root.path(), &store.project_id.to_string()).unwrap();
+    let mut reader = Store::open_readonly(root.path(), &store.project_id.to_string()).unwrap();
     WRITER.with(|writer| *writer.borrow_mut() = Some(Connection::open(&store.db_path).unwrap()));
-    reader.conn.trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(trace),
-    );
+    reader
+        .conn
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace),
+        )
+        .expect("install SQLite statement trace");
     let input = std::iter::once("T-1".to_string())
         .chain((2..=600).map(|n| n.to_string()))
         .collect::<Vec<_>>()

@@ -33,10 +33,13 @@ fn trace(event: rusqlite::trace::TraceEvent<'_>) {
 
 fn interleave(store: &mut Store, needle: &'static str, action: impl FnOnce() + 'static) {
     INTERLEAVE.with(|slot| *slot.borrow_mut() = Some((needle, Box::new(action))));
-    store.conn.trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(trace),
-    );
+    store
+        .conn
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace),
+        )
+        .expect("install SQLite statement trace");
 }
 
 fn fixture() -> (tempfile::TempDir, Store, rusqlite::Connection) {
