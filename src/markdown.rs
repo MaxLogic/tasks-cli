@@ -1202,9 +1202,7 @@ fn source_ranges(lines: &[Line<'_>], assignments: &[Assignment]) -> Vec<SourceRa
 }
 
 pub fn sha256(source: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(source);
-    format!("{:x}", hasher.finalize())
+    crate::format_hash(&Sha256::digest(source))
 }
 
 pub fn parse(

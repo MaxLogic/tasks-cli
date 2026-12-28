@@ -351,7 +351,7 @@ fn matches_content(destination: &Destination) -> Result<bool, AppError> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(size == a.original_size && format!("{:x}", hash.finalize()) == a.sha256)
+    Ok(size == a.original_size && crate::format_hash(&hash.finalize()) == a.sha256)
 }
 
 fn verify_published(destination: &Destination) -> Result<(), AppError> {

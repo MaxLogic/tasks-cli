@@ -102,9 +102,16 @@ fn previous_8mib_block_envelope_still_decodes() {
         envelope::decode_to(&bytes, "legacy.log", &mut decoded, &Limits::PRODUCTION).unwrap();
     assert_eq!(metadata.codec, Codec::Xz);
     assert_eq!(metadata.original_size, source.len() as u64);
-    assert_eq!(metadata.sha256, format!("{:x}", Sha256::digest(&source)));
+    assert_eq!(metadata.sha256, expected_sha256(&source));
     assert_eq!(decoded, source);
     envelope::validate(bytes, "legacy.log", &Limits::PRODUCTION).unwrap();
+}
+
+fn expected_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn round_trip(bytes: &[u8], name: &str) -> envelope::ValidatedEnvelope {
@@ -114,7 +121,7 @@ fn round_trip(bytes: &[u8], name: &str) -> envelope::ValidatedEnvelope {
         envelope::decode_to(encoded.bytes(), name, &mut decoded, &Limits::PRODUCTION).unwrap();
     assert_eq!(decoded, bytes, "{name}");
     assert_eq!(metadata.original_size, bytes.len() as u64);
-    assert_eq!(metadata.sha256, format!("{:x}", Sha256::digest(bytes)));
+    assert_eq!(metadata.sha256, expected_sha256(bytes));
     assert_eq!(
         &encoded.bytes()[..12],
         &[

@@ -136,7 +136,7 @@ pub fn preflight_upload(bytes: &[u8], limits: &Limits) -> Result<UploadFrame, Ap
             .ok_or_else(invalid)?;
         let header = envelope::parse_header(&bytes[offset..end])?;
         if header.original_size != item.original_size
-            || format_hash(&header.original_sha256) != item.original_sha256
+            || crate::format_hash(&header.original_sha256) != item.original_sha256
         {
             return Err(invalid());
         }
@@ -144,9 +144,6 @@ pub fn preflight_upload(bytes: &[u8], limits: &Limits) -> Result<UploadFrame, Ap
         offset = end;
     }
     Ok(UploadFrame { metadata, ranges })
-}
-fn format_hash(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub fn upload(metadata: &UploadMetadata, envelopes: &[&[u8]]) -> Result<Vec<u8>, AppError> {
     let mut bytes = prefix(b"TASKUP01", metadata, MAX_UPLOAD_METADATA)?;
@@ -209,7 +206,7 @@ pub fn parse_download(
     let header = envelope::parse_header(raw).map_err(|_| integrity())?;
     if raw.len() as u64 != metadata.attachment.stored_size
         || header.original_size != metadata.attachment.original_size
-        || format_hash(&header.original_sha256) != metadata.attachment.sha256
+        || crate::format_hash(&header.original_sha256) != metadata.attachment.sha256
     {
         return Err(integrity());
     }

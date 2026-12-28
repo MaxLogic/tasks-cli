@@ -1208,7 +1208,7 @@ pub fn projects_in_store(
         hasher.update(id.as_bytes());
         hasher.update(b"\n");
     }
-    catalog_digest = format!("{:x}", hasher.finalize());
+    catalog_digest = crate::format_hash(&hasher.finalize());
     if let Some(token) = query.snapshot.as_deref() {
         validate_projects_token(token, &query, &catalog_digest)?;
     }
@@ -1689,11 +1689,7 @@ fn catalog_hash(records: &[ProjectRecord]) -> String {
         hasher.update(entry.to_string().as_bytes());
         hasher.update(b"\n");
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::format_hash(&hasher.finalize())
 }
 
 // ---------------------------------------------------------------------------

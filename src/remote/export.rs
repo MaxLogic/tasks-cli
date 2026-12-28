@@ -42,7 +42,7 @@ mod tests {
             ExportFrame::End {
                 task_count: 3,
                 byte_count: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
+                sha256: crate::markdown::sha256(bytes),
             },
         ];
         frames
@@ -163,7 +163,7 @@ pub fn consume(
                 byte_count,
                 sha256,
             }) => {
-                let actual = format!("{:x}", digest.finalize());
+                let actual = crate::format_hash(&digest.finalize());
                 if byte_count != count || sha256 != actual || frame(reader)?.is_some() {
                     return Err(ExportError::Invalid);
                 }

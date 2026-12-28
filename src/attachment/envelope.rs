@@ -455,7 +455,7 @@ fn decode_with_header(
     Ok(Metadata {
         codec,
         original_size,
-        sha256: format!("{digest:x}"),
+        sha256: crate::format_hash(&digest),
         kind: classification.kind,
         media_type: classification.media_type,
     })
