@@ -219,7 +219,7 @@ impl OwnedServer {
         }
         Self::validate_schema_version(&conn, 1)?;
         let backup = root.join(format!("server.v1-pre-migrate-{}.sqlite", Uuid::new_v4()));
-        conn.backup("main", &backup, None)?;
+        conn.backup("main", &backup, None::<fn(rusqlite::backup::Progress)>)?;
         let verified =
             Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Self::validate_schema_version(&verified, 1)?;
