@@ -12,7 +12,7 @@ pub fn initialize(file: &Path) -> Result<Uuid> {
     let mut tx = db.transaction()?;
     if tx
         .query_one(
-            "SELECT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace
+            "SELECT EXISTS(SELECT FROM pg_class WHERE relnamespace=quote_ident(current_schema())::regnamespace
           AND relkind IN ('r','p','v','m','f','S'))",
             &[],
         )?
@@ -74,7 +74,25 @@ pub(super) fn check(db: &mut Client) -> Result<()> {
             "unsupported authority schema; back up and run admin migrate with a compatible server",
         ));
     }
-    validate_layout(db)
+    validate_layout(db)?;
+    validate_history_index(db)
+}
+
+fn validate_history_index(db: &mut impl GenericClient) -> Result<()> {
+    // IF NOT EXISTS alone accepts a failed concurrent build or a name collision.
+    let usable: bool = db.query_one(
+        "SELECT EXISTS(SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+          JOIN pg_am a ON a.oid=c.relam
+          WHERE i.indexrelid=to_regclass('task_events') AND i.indrelid='events'::regclass
+            AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND a.amname='btree'
+            AND i.indnkeyatts=3 AND pg_get_indexdef(c.oid,1,true)='project_id'
+            AND pg_get_indexdef(c.oid,2,true)='task_id' AND pg_get_indexdef(c.oid,3,true)='event_id')",
+        &[],
+    )?.get(0);
+    if !usable {
+        return Err(bad("missing or invalid task_events index; rebuild it on events(project_id,task_id,event_id) and run admin migrate"));
+    }
+    Ok(())
 }
 
 fn validate_layout(db: &mut impl GenericClient) -> Result<()> {
@@ -117,5 +135,6 @@ pub(super) fn upgrade(tx: &mut Transaction<'_>) -> Result<Uuid> {
              INSERT INTO tasks_schema VALUES(true,1);"
         )?;
     }
+    validate_history_index(tx)?;
     Ok(id)
 }

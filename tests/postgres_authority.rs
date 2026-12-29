@@ -83,31 +83,10 @@ fn pg19_admin() {
         .unwrap();
     assert!(!admin("info").status.success());
     assert!(!admin("migrate").status.success());
-    schema.0.batch_execute("ALTER TABLE events ENABLE TRIGGER immutable;
-        DROP TABLE tasks_schema; DROP INDEX task_events;
-        INSERT INTO credentials VALUES ('10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'actor','A','20000000-0000-4000-8000-000000000001','I',1)").unwrap();
-    for _ in 0..2 {
-        let out = admin("migrate");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["server_id"],
-            id
-        );
-    }
-    let row = schema.0.query_one("SELECT server_id, (SELECT count(*) FROM admin_events WHERE operation='initialize'), (SELECT count(*) FROM credentials WHERE revoked=1), to_regclass('task_events') IS NOT NULL FROM server_identity", &[]).unwrap();
-    assert_eq!(row.get::<_, String>(0), id);
-    assert_eq!(
-        (
-            row.get::<_, i64>(1),
-            row.get::<_, i64>(2),
-            row.get::<_, bool>(3)
-        ),
-        (1, 1, true)
-    );
+    schema
+        .0
+        .batch_execute("ALTER TABLE events ENABLE TRIGGER immutable")
+        .unwrap();
     assert!(schema.0.execute("DELETE FROM admin_events", &[]).is_err());
     schema
         .0
@@ -124,6 +103,119 @@ fn pg19_admin() {
         999999
     );
     assert!(!unused.exists());
+}
+
+fn authority_rows(db: &mut Client) -> Vec<Vec<String>> {
+    ["server_identity","credentials","admin_events","replay_nonces","project","projects",
+     "tasks","dependencies","task_labels","events","metadata_events","imports","mutation_receipts",
+     "attachment_blobs","task_attachments","links","link_receipts"].iter().map(|name| {
+        let rows: Vec<_> = db.query(&format!("SELECT row_to_json(t)::text FROM {name} t ORDER BY row_to_json(t)::text COLLATE \"C\""),&[]).unwrap()
+           .into_iter().map(|row|row.get::<_,String>(0)).collect();
+        assert!(!rows.is_empty(), "missing fixture for {name}");
+        rows
+    }).collect()
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_admin_upgrade_populated() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = support::temp::TempDir::new();
+    let (mut schema, cfg) = test_schema(temp.path());
+    let id = Uuid::new_v4();
+    schema
+        .0
+        .batch_execute(include_str!("../src/server/postgres.sql"))
+        .unwrap();
+    schema
+        .0
+        .execute(
+            "INSERT INTO server_identity VALUES (1,$1)",
+            &[&id.to_string()],
+        )
+        .unwrap();
+    schema.0.batch_execute("DROP INDEX task_events;
+        INSERT INTO credentials VALUES ('10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'actor','A','20000000-0000-4000-8000-000000000001','I',1);
+        INSERT INTO replay_nonces SELECT credential_id,'abc',123 FROM credentials;
+        INSERT INTO admin_events VALUES (1,'initialize',NULL,'os',NULL,'2026-01-01');
+        INSERT INTO project VALUES ('40000000-0000-4000-8000-000000000001','rules',1,3,'OLD');
+        INSERT INTO projects SELECT project_id,'legacy' FROM project;
+        INSERT INTO tasks SELECT project_id,i,'task',decode('610062','hex'),'todo',1,1,1,'P2' FROM project,generate_series(1,2) i;
+        INSERT INTO dependencies SELECT project_id,2,1 FROM project;
+        INSERT INTO task_labels SELECT project_id,1,'label' FROM project;
+        INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;
+        INSERT INTO metadata_events SELECT project_id,1,'create',1,'{}','{}' FROM project;
+        INSERT INTO imports SELECT project_id,'digest','name','bytes','{}',1 FROM project;
+        INSERT INTO mutation_receipts SELECT project_id,'req','actor','client','route','hash',409,'{}' FROM project;
+        INSERT INTO attachment_blobs SELECT project_id,1,'sha',3,'raw',3,1,'abc' FROM project;
+        INSERT INTO task_attachments SELECT project_id,1,1,1,'file','file','text/plain',1,1,NULL,NULL FROM project;
+        INSERT INTO links(project_id,task_id,kind,url) SELECT project_id,1,'issue','https://example.org' FROM project;
+        INSERT INTO link_receipts(request_id,actor_id,installation_id,route,payload_sha256,status,response_json)
+           VALUES('req','actor','client','route','hash',200,'{}')").unwrap();
+    let before = authority_rows(&mut schema.0);
+    let root = temp.path().join("server");
+    assert!(
+        authority::open(&root, &cfg).is_err(),
+        "missing version must refuse startup"
+    );
+    assert!(!root.exists());
+    schema
+        .0
+        .batch_execute("CREATE INDEX task_events ON events(task_id)")
+        .unwrap();
+    assert!(
+        authority::migrate(&cfg).is_err(),
+        "wrong index cannot be marked usable"
+    );
+    assert!(schema
+        .0
+        .query_one("SELECT to_regclass('tasks_schema') IS NULL", &[])
+        .unwrap()
+        .get::<_, bool>(0));
+    schema.0.batch_execute("DROP INDEX task_events").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            authority::migrate(&cfg).unwrap()["server_id"],
+            id.to_string()
+        );
+        assert_eq!(before, authority_rows(&mut schema.0));
+    }
+    assert_eq!(authority::open(&root, &cfg).unwrap().server_id(), id);
+    assert_eq!(
+        schema
+            .0
+            .query_one("SELECT body FROM tasks WHERE id=2", &[])
+            .unwrap()
+            .get::<_, Vec<u8>>(0),
+        b"a\0b"
+    );
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_admin_quoted_schema() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = support::temp::TempDir::new();
+    let (mut schema, cfg) = test_schema(temp.path());
+    let quoted = format!("\"Mixed{}\"", Uuid::new_v4().simple());
+    schema
+        .0
+        .batch_execute(&format!("ALTER SCHEMA {} RENAME TO {quoted}", schema.1))
+        .unwrap();
+    let config = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace(&schema.1, &quoted);
+    schema.1 = quoted;
+    std::fs::write(&cfg, config).unwrap();
+    let id = authority::initialize(&cfg).unwrap();
+    assert_eq!(
+        authority::migrate(&cfg).unwrap()["server_id"],
+        id.to_string()
+    );
 }
 
 #[test]
