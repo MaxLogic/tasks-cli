@@ -18,6 +18,9 @@ RUN groupadd --gid 10001 tasks && useradd --uid 10001 --gid 10001 --no-create-ho
 COPY --from=build /build/target/release/tasks-server /usr/local/bin/tasks-server
 USER 10001:10001
 WORKDIR /data
+# Cap Linux glibc per-thread malloc arenas so blocking workers do not retain
+# fragmented heap arenas after large uploads or responses.
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 8080
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["tasks-server", "--data-root", "/data"]

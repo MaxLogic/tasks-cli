@@ -100,55 +100,73 @@ pub fn execute(
 }
 pub(super) fn execute_hosted(
     pg: Option<&super::postgres::Authority>,
-    mut store: Store,
+    store: Store,
     identity: &ReceiptIdentity,
     canonical_request: &[u8],
     mutation: impl FnOnce(&mut Store) -> Result<Value, AppError>,
 ) -> Result<ReceiptResponse, AppError> {
+    execute_hosted_with_envelopes(pg, store, identity, canonical_request, None, mutation)
+}
+
+pub(super) fn execute_hosted_with_envelopes(
+    pg: Option<&super::postgres::Authority>,
+    mut store: Store,
+    identity: &ReceiptIdentity,
+    canonical_request: &[u8],
+    envelopes: Option<&std::collections::HashMap<String, &[u8]>>,
+    mutation: impl FnOnce(&mut Store) -> Result<Value, AppError>,
+) -> Result<ReceiptResponse, AppError> {
     let digest = crate::markdown::sha256(canonical_request);
+    if let Some(pg) = pg {
+        if let Some(prior) = pg.lookup_receipt(store.project_id, identity, &digest)? {
+            return Ok(prior);
+        }
+    }
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
-    let prior = store
-        .conn
-        .query_row(
-            "SELECT actor_id,installation_id,route,payload_sha256,status,response_json
+    if pg.is_none() {
+        let prior = store
+            .conn
+            .query_row(
+                "SELECT actor_id,installation_id,route,payload_sha256,status,response_json
          FROM mutation_receipts WHERE request_id=?1",
-            [identity.request_id.to_string()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, u16>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((actor, installation, route, prior_digest, status, body)) = prior {
-        if actor != identity.actor_id
-            || installation != identity.installation_id.to_string()
-            || route != identity.route
-            || prior_digest != digest
-        {
+                [identity.request_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, u16>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((actor, installation, route, prior_digest, status, body)) = prior {
+            if actor != identity.actor_id
+                || installation != identity.installation_id.to_string()
+                || route != identity.route
+                || prior_digest != digest
+            {
+                return Ok(ReceiptResponse {
+                    receipt: None,
+                    status: 409,
+                    body: json!({"schema_version":1,"error":{
+                        "code":"idempotency_conflict", "message":"this request ID belongs to a different request", "exit_code":4
+                    }}),
+                });
+            }
             return Ok(ReceiptResponse {
-                receipt: None,
-                status: 409,
-                body: json!({"schema_version":1,"error":{
-                    "code":"idempotency_conflict", "message":"this request ID belongs to a different request", "exit_code":4
-                }}),
+                receipt: Some(crate::remote::protocol::RequestReceipt {
+                    request_id: identity.request_id,
+                    route: identity.route.clone(),
+                    payload_sha256: digest,
+                    status,
+                }),
+                status,
+                body: serde_json::from_str(&body)?,
             });
         }
-        return Ok(ReceiptResponse {
-            receipt: Some(crate::remote::protocol::RequestReceipt {
-                request_id: identity.request_id,
-                route: identity.route.clone(),
-                payload_sha256: digest,
-                status,
-            }),
-            status,
-            body: serde_json::from_str(&body)?,
-        });
     }
     if pg.is_some() {
         super::postgres::track(&store.conn)?;
@@ -177,18 +195,25 @@ pub(super) fn execute_hosted(
         }
     };
     let body = serde_json::to_string(&response.body)?;
-    store.conn.execute(
-        "INSERT INTO mutation_receipts(request_id,actor_id,installation_id,route,payload_sha256,status,response_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![identity.request_id.to_string(),identity.actor_id,identity.installation_id.to_string(),identity.route,digest,response.status,body],
-    )?;
     if let Some(pg) = pg {
         super::postgres::commit(
             pg,
             &store,
             response.body.get("catalog_name").and_then(Value::as_str),
+            Some(super::postgres::PendingReceipt {
+                identity,
+                payload_sha256: &digest,
+                status: response.status,
+                response_json: &body,
+            }),
+            envelopes,
         )?;
     } else {
+        store.conn.execute(
+            "INSERT INTO mutation_receipts(request_id,actor_id,installation_id,route,payload_sha256,status,response_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![identity.request_id.to_string(),identity.actor_id,identity.installation_id.to_string(),identity.route,digest,response.status,body],
+        )?;
         store.conn.execute_batch("COMMIT")?;
     }
     Ok(ReceiptResponse {

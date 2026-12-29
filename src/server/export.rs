@@ -20,6 +20,7 @@ pub(crate) struct ExportWriter {
     digest: Sha256,
     count: u64,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    buffer: Vec<u8>,
 }
 struct FrameBytes {
     bytes: Vec<u8>,
@@ -42,7 +43,21 @@ impl ExportWriter {
             digest: Sha256::new(),
             count: 0,
             permit: Arc::new(permit),
+            buffer: Vec::with_capacity(CHUNK_BYTES),
         }
+    }
+    fn flush_buffer(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let encoded = STANDARD.encode(&self.buffer);
+        self.digest.update(&self.buffer);
+        self.count = self
+            .count
+            .checked_add(self.buffer.len() as u64)
+            .ok_or_else(|| std::io::Error::other("export byte count exceeds its range"))?;
+        self.buffer.clear();
+        self.send(ExportFrame::Chunk { data: encoded })
     }
     fn send(&mut self, frame: ExportFrame) -> std::io::Result<()> {
         let mut bytes = serde_json::to_vec(&frame).map_err(std::io::Error::other)?;
@@ -78,6 +93,7 @@ impl ExportWriter {
                 project_id: store.project_id,
             })?;
             let task_count = store.write_markdown(&mut self)?;
+            self.flush_buffer()?;
             let sha256 = crate::format_hash(&self.digest.clone().finalize());
             self.send(ExportFrame::End {
                 task_count: task_count as u64,
@@ -94,21 +110,38 @@ impl ExportWriter {
     }
 }
 impl Write for ExportWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for chunk in bytes.chunks(CHUNK_BYTES) {
-            self.send(ExportFrame::Chunk {
-                data: STANDARD.encode(chunk),
-            })?;
-            self.digest.update(chunk);
-            self.count = self
-                .count
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| std::io::Error::other("export byte count exceeds its range"))?;
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let total = bytes.len();
+        while !bytes.is_empty() {
+            let space = CHUNK_BYTES.saturating_sub(self.buffer.len());
+            if space == 0 {
+                self.flush_buffer()?;
+                continue;
+            }
+            if self.buffer.is_empty() && bytes.len() >= CHUNK_BYTES {
+                let (chunk, rest) = bytes.split_at(CHUNK_BYTES);
+                self.send(ExportFrame::Chunk {
+                    data: STANDARD.encode(chunk),
+                })?;
+                self.digest.update(chunk);
+                self.count = self
+                    .count
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| std::io::Error::other("export byte count exceeds its range"))?;
+                bytes = rest;
+            } else {
+                let take = bytes.len().min(space);
+                self.buffer.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.buffer.len() == CHUNK_BYTES {
+                    self.flush_buffer()?;
+                }
+            }
         }
-        Ok(bytes.len())
+        Ok(total)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.flush_buffer()
     }
 }
 
@@ -141,5 +174,64 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 0);
         drop(body);
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_coalesces_small_writes_and_preserves_exact_digest() {
+        use http_body_util::BodyExt;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (sender, mut body) = http_body_util::channel::Channel::<Bytes, std::io::Error>::new(8);
+        let expected: Vec<u8> = (0..5000u32)
+            .flat_map(|i| format!("line {i:04} markdown payload\n").into_bytes())
+            .collect();
+        let expected_clone = expected.clone();
+        let producer = tokio::task::spawn_blocking(move || {
+            let mut writer = ExportWriter::new(sender, permit);
+            for chunk in expected_clone.chunks(17) {
+                writer.write_all(chunk).unwrap();
+            }
+            writer.flush().unwrap();
+            let sha = crate::format_hash(&writer.digest.clone().finalize());
+            writer
+                .send(ExportFrame::End {
+                    task_count: 1,
+                    byte_count: writer.count,
+                    sha256: sha,
+                })
+                .unwrap();
+        });
+        let mut raw = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                raw.extend_from_slice(&data);
+            }
+        }
+        producer.await.unwrap();
+        let mut decoded = Vec::new();
+        let mut chunk_frames = 0usize;
+        let mut end_sha = String::new();
+        for line in raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            match serde_json::from_slice::<ExportFrame>(line).unwrap() {
+                ExportFrame::Chunk { data } => {
+                    chunk_frames += 1;
+                    decoded.extend_from_slice(&STANDARD.decode(data).unwrap());
+                }
+                ExportFrame::End {
+                    byte_count, sha256, ..
+                } => {
+                    assert_eq!(byte_count, expected.len() as u64);
+                    end_sha = sha256;
+                }
+                ExportFrame::Begin { .. } => {}
+            }
+        }
+        assert_eq!(decoded, expected);
+        assert_eq!(end_sha, crate::markdown::sha256(&expected));
+        // 130 KiB payload should emit ~8-9 buffered 16 KiB chunks, not ~7,600.
+        assert!(
+            chunk_frames <= 12,
+            "expected coalesced chunks, got {chunk_frames}"
+        );
     }
 }

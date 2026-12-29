@@ -197,6 +197,9 @@ impl ServiceState {
     pub fn begin_shutdown(&self) {
         self.draining.store(true, Ordering::SeqCst);
     }
+    pub fn evict_idle_projections(&self) {
+        self.server.evict_idle_projections();
+    }
     pub fn router(&self) -> Router {
         // One authenticated entry point prevents accidental unsigned fallback routes.
         Router::new().fallback(handler).with_state(self.clone())
@@ -647,8 +650,8 @@ async fn dispatch(
                 )
             }
         };
-        let store = match prepared {
-            Ok(super::api::ExportPreparation::Ready(store)) => store,
+        let (store, export_guard) = match prepared {
+            Ok(super::api::ExportPreparation::Ready(store, guard)) => (store, guard),
             Ok(super::api::ExportPreparation::Refused(reply)) => {
                 return json_response(reply, permit)
             }
@@ -659,6 +662,7 @@ async fn dispatch(
         let mut stream_log = log.handoff();
         tokio::task::spawn_blocking(move || {
             let _server = server;
+            let _export_guard = export_guard;
             let result = super::export::ExportWriter::new(sender, permit).run(*store);
             stream_log.export_finished(result.is_ok());
         });
@@ -671,8 +675,13 @@ async fn dispatch(
     let queued = Instant::now();
     match tokio::task::spawn_blocking(move || {
         super::timing::capture(queued, super::timing::Phase::Handler, || {
-            let reply =
-                super::api::handle(&server, &authenticated, &parts.method, &parts.uri, &bytes);
+            let reply = super::api::handle_encoded(
+                &server,
+                &authenticated,
+                &parts.method,
+                &parts.uri,
+                &bytes,
+            );
             (reply, permit)
         })
     })
@@ -681,7 +690,20 @@ async fn dispatch(
         log.timings(timings);
         result
     }) {
-        Ok((Ok(reply), permit)) => {
+        Ok((
+            Ok(super::api::EncodedReply::JsonBytes {
+                status,
+                bytes,
+                attachment_log,
+            }),
+            permit,
+        )) => {
+            if let Some((op, count, stored, original)) = attachment_log {
+                log.set_attachment_log(op, count, stored, original);
+            }
+            raw_json_response(status, bytes, Some(permit))
+        }
+        Ok((Ok(super::api::EncodedReply::Structured(reply)), permit)) => {
             log.attachment_output(&reply.body);
             let started = Instant::now();
             let response = json_response(reply, permit);
@@ -731,6 +753,28 @@ fn json_response(
 ) -> Response {
     render_json_response(reply, Some(permit))
 }
+fn raw_json_response(
+    status: u16,
+    bytes: Vec<u8>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
+    match StatusCode::from_u16(status) {
+        Ok(status) => (
+            status,
+            [("content-type", "application/json")],
+            axum::body::Body::from(axum::body::Bytes::from_owner(ResponseBytes {
+                bytes,
+                _permit: permit,
+            })),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "worker",
+            "invalid response status",
+        ),
+    }
+}
 fn render_json_response(
     mut reply: super::receipts::ReceiptResponse,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -764,22 +808,7 @@ fn render_json_response(
             }
         }
     };
-    match StatusCode::from_u16(reply.status) {
-        Ok(status) => (
-            status,
-            [("content-type", "application/json")],
-            axum::body::Body::from(axum::body::Bytes::from_owner(ResponseBytes {
-                bytes,
-                _permit: permit,
-            })),
-        )
-            .into_response(),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "worker",
-            "invalid response status",
-        ),
-    }
+    raw_json_response(reply.status, bytes, permit)
 }
 
 #[cfg(test)]

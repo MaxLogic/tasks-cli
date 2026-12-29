@@ -260,6 +260,13 @@ impl OwnedServer {
         &self.root
     }
 
+    /// Evicts idle disposable PostgreSQL project projections from `/data`.
+    pub fn evict_idle_projections(&self) {
+        if let Some(pg) = &self.pg {
+            pg.evict_idle_projections();
+        }
+    }
+
     fn validate_schema(connection: &Connection) -> Result<(), ServiceError> {
         Self::validate_schema_version(connection, 2)
     }

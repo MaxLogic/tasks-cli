@@ -70,18 +70,37 @@ pub(super) fn upload(
     let identity = api::identity(auth, &Method::POST, uri)?;
     if let Some(_guard) = api::missing_guard(server, project)? {
         let attribution = api::context(auth, Attribution::default())?;
+        if let Some(pg) = &server.pg {
+            let write_guard = pg.write_project(project, true)?;
+            let store = Store::open_pg_projection_rw(
+                server.data_root(),
+                &project.to_string(),
+                pg.snapshot_epoch(),
+                pg.project_keys(),
+            )?;
+            let reply = receipts::execute_hosted(Some(pg), store, &identity, bytes, |_| {
+                Err(AppError::NotFound("unknown server project".into()))
+            })?;
+            pg.refresh_project_size(project, &write_guard);
+            return Ok(reply);
+        }
         crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
         return Ok(receipts::execute_hosted(
-            server.pg.as_ref(),
+            None,
             Store::open_rw(server.data_root(), &project.to_string())?,
             &identity,
             bytes,
             |_| Err(AppError::NotFound("unknown server project".into())),
         )?);
     }
-    {
+    let body_sha = crate::markdown::sha256(bytes);
+    if let Some(pg) = &server.pg {
+        if let Some(reply) = pg.lookup_receipt(project, &identity, &body_sha)? {
+            return Ok(reply);
+        }
+    } else {
         let store = Store::open_readonly(server.data_root(), &project.to_string())?;
-        if let Some(reply) = receipts::lookup(&store, &identity, &crate::markdown::sha256(bytes))? {
+        if let Some(reply) = receipts::lookup(&store, &identity, &body_sha)? {
             return Ok(reply);
         }
     }
@@ -92,12 +111,27 @@ pub(super) fn upload(
             frame.metadata.items.iter().map(|i| i.stored_size).sum(),
             frame.metadata.items.iter().map(|i| i.original_size).sum(),
         );
-        let store = Store::open_readonly(server.data_root(), &project.to_string())?;
+        let _read_guard = match &server.pg {
+            Some(pg) => Some(pg.read_project(project)?),
+            None => None,
+        };
+        let store = if let Some(pg) = &server.pg {
+            Store::open_pg_projection_readonly(
+                server.data_root(),
+                &project.to_string(),
+                pg.snapshot_epoch(),
+                pg.project_keys(),
+            )?
+        } else {
+            Store::open_readonly(server.data_root(), &project.to_string())?
+        };
         if store.resolve_ref(&frame.metadata.task_ref)? != task {
             return Err(AppError::validation(
                 "task reference does not match the route ID",
             ));
         }
+        drop(store);
+        drop(_read_guard);
         let (mut metadata, items) = prepare(bytes, frame)?;
         metadata.attribution = api::context(auth, metadata.attribution)?;
         Ok((metadata, items))
@@ -133,16 +167,41 @@ fn execute(
     bytes: &[u8],
     prepared: Result<(frame::UploadMetadata, Vec<BorrowedPreparedItem<'_>>), AppError>,
 ) -> Result<ReceiptResponse, ServiceError> {
-    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
-    store.conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let write_guard = match &server.pg {
+        Some(pg) => Some(pg.write_project(project, false)?),
+        None => None,
+    };
+    let mut store = if let Some(pg) = &server.pg {
+        Store::open_pg_projection_rw(
+            server.data_root(),
+            &project.to_string(),
+            pg.snapshot_epoch(),
+            pg.project_keys(),
+        )?
+    } else {
+        let s = Store::open_rw(server.data_root(), &project.to_string())?;
+        s.conn.pragma_update(None, "temp_store", "MEMORY")?;
+        s
+    };
     if let Ok((metadata, _)) = &prepared {
         store.set_attribution(&metadata.attribution)?;
     }
-    Ok(receipts::execute_hosted(
+    let envelope_map: Option<std::collections::HashMap<String, &[u8]>> = if server.pg.is_some() {
+        prepared.as_ref().ok().map(|(_, items)| {
+            items
+                .iter()
+                .map(|item| (item.content_sha256().to_owned(), item.bytes()))
+                .collect()
+        })
+    } else {
+        None
+    };
+    let reply = receipts::execute_hosted_with_envelopes(
         server.pg.as_ref(),
         store,
         identity,
         bytes,
+        envelope_map.as_ref(),
         |store| {
             let (metadata, items) = prepared?;
             let result = store.attach_borrowed(
@@ -164,7 +223,11 @@ fn execute(
                 },
             )
         },
-    )?)
+    )?;
+    if let (Some(pg), Some(guard)) = (&server.pg, &write_guard) {
+        pg.refresh_project_size(project, guard);
+    }
+    Ok(reply)
 }
 pub(crate) struct Download {
     pub metadata: frame::DownloadMetadata,
@@ -204,6 +267,9 @@ pub(crate) fn download(server: &OwnedServer, uri: &Uri) -> Result<Download, AppE
         .map_err(|_| AppError::validation("invalid attachment ID"))?;
     if id == 0 || id > i64::MAX as u64 || id.to_string() != id_text {
         return Err(AppError::validation("invalid attachment ID"));
+    }
+    if let Some(pg) = &server.pg {
+        return pg.download_attachment(project, task, id, task_ref);
     }
     let mut store = Store::open_readonly(server.data_root(), &project.to_string())?;
     let snapshot = store.conn.unchecked_transaction()?;

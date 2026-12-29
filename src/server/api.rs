@@ -49,31 +49,91 @@ pub(crate) fn bounded_json(value: &impl Serialize) -> Result<Vec<u8>, AppError> 
     }
     Ok(out.bytes)
 }
-pub(crate) fn output(store: &Store, data: CommandPayload) -> Result<Value, AppError> {
-    output_with_project(Some(store), data)
+#[derive(Serialize)]
+struct ApiOutputRef<'a, T: Serialize> {
+    output: &'a T,
+    text: &'a str,
 }
 
-fn output_with_project(store: Option<&Store>, data: CommandPayload) -> Result<Value, AppError> {
+pub(crate) type AttachmentLogInfo = (&'static str, u64, u64, u64);
+
+pub(crate) enum EncodedReply {
+    JsonBytes {
+        status: u16,
+        bytes: Vec<u8>,
+        attachment_log: Option<AttachmentLogInfo>,
+    },
+    Structured(ReceiptResponse),
+}
+
+fn attachment_log_for_payload(data: &CommandPayload) -> Option<AttachmentLogInfo> {
+    match data {
+        CommandPayload::AttachmentList { items, .. } => {
+            let mut stored = 0u64;
+            let mut original = 0u64;
+            for item in items {
+                stored = stored.checked_add(item.attachment.stored_size)?;
+                original = original.checked_add(item.attachment.original_size)?;
+            }
+            Some(("attachment_list", items.len() as u64, stored, original))
+        }
+        _ => None,
+    }
+}
+
+fn encode_payload_bytes(
+    project_id: Option<String>,
+    id_key: Option<String>,
+    data: CommandPayload,
+) -> Result<(Vec<u8>, Option<AttachmentLogInfo>), AppError> {
     let _encode = super::timing::Phase::Encode.start();
+    let attachment_log = attachment_log_for_payload(&data);
     let envelope = Envelope {
         schema_version: 1,
-        project_id: store.map(|store| store.project_id.to_string()),
-        id_key: store.and_then(|store| store.project_key.clone()),
+        project_id,
+        id_key,
         data,
     };
-    let json = bounded_json(&envelope)?;
     let text = envelope.text();
     if text.len() > MAX_RESPONSE_BYTES {
         return Err(AppError::ResponseLimit(
             "text response exceeds 16 MiB. Split the read".into(),
         ));
     }
-    let bytes = bounded_json(&ApiOutput {
-        output: serde_json::from_slice(&json)?,
-        text,
-        catalog_name: None,
+    let bytes = bounded_json(&ApiOutputRef {
+        output: &envelope,
+        text: &text,
     })?;
+    Ok((bytes, attachment_log))
+}
+
+pub(crate) fn output(store: &Store, data: CommandPayload) -> Result<Value, AppError> {
+    output_with_project(Some(store), data)
+}
+
+fn output_with_project(store: Option<&Store>, data: CommandPayload) -> Result<Value, AppError> {
+    let (bytes, _) = encode_payload_bytes(
+        store.map(|store| store.project_id.to_string()),
+        store.and_then(|store| store.project_key.clone()),
+        data,
+    )?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn encoded_result(
+    result: Result<(Vec<u8>, Option<AttachmentLogInfo>), AppError>,
+) -> Result<EncodedReply, ServiceError> {
+    match result {
+        Ok((bytes, attachment_log)) => Ok(EncodedReply::JsonBytes {
+            status: 200,
+            bytes,
+            attachment_log,
+        }),
+        Err(error) => match receipts::refusal(&error) {
+            Some(reply) => Ok(EncodedReply::Structured(reply)),
+            None => Err(error.into()),
+        },
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, AppError> {
@@ -98,6 +158,9 @@ fn not_found() -> AppError {
 }
 pub(crate) fn catalogued(server: &OwnedServer, id: Uuid) -> Result<bool, ServiceError> {
     let _catalog = super::timing::Phase::Catalog.start();
+    if let Some(pg) = &server.pg {
+        return Ok(pg.is_catalogued(id));
+    }
     let connection = server
         .catalog_connection
         .lock()
@@ -148,6 +211,9 @@ pub(crate) fn context(
     Ok(attribution)
 }
 fn unique_key(server: &OwnedServer, project: Uuid, key: &str) -> Result<(), AppError> {
+    if let Some(pg) = &server.pg {
+        return pg.unique_key(project, key);
+    }
     if let Some(owner) = crate::keys::find_owner(server.data_root(), key)? {
         if owner.project_id != project {
             return Err(AppError::Conflict(format!(
@@ -159,7 +225,117 @@ fn unique_key(server: &OwnedServer, project: Uuid, key: &str) -> Result<(), AppE
     Ok(())
 }
 
-fn query(server: &OwnedServer, store: &mut Store, request: ReadRequest) -> Result<Value, AppError> {
+enum QueryOutput {
+    Payload {
+        project_id: String,
+        project_key: Option<String>,
+        data: Box<CommandPayload>,
+    },
+    Titles(TitlesResult),
+}
+
+fn execute_query(
+    server: &OwnedServer,
+    project: Uuid,
+    request: ReadRequest,
+) -> Result<QueryOutput, AppError> {
+    if let Some(pg) = &server.pg {
+        match request {
+            ReadRequest::History {
+                id,
+                after,
+                limit,
+                event,
+            } => {
+                let _query = super::timing::Phase::Query.start();
+                let (project_key, data) = pg.history(project, &id, after, limit, event)?;
+                return Ok(QueryOutput::Payload {
+                    project_id: project.to_string(),
+                    project_key,
+                    data: Box::new(data),
+                });
+            }
+            ReadRequest::ProjectHistory { after, limit } => {
+                let _query = super::timing::Phase::Query.start();
+                let (project_key, data) = pg.project_history(project, after, limit)?;
+                return Ok(QueryOutput::Payload {
+                    project_id: project.to_string(),
+                    project_key,
+                    data: Box::new(data),
+                });
+            }
+            ReadRequest::ProjectKey => {
+                let _query = super::timing::Phase::Query.start();
+                let project_key = pg.project_key_direct(project)?;
+                return Ok(QueryOutput::Payload {
+                    project_id: project.to_string(),
+                    project_key: project_key.clone(),
+                    data: Box::new(CommandPayload::ProjectKey {
+                        project_key,
+                        previous_key: None,
+                    }),
+                });
+            }
+            ReadRequest::Rules => {
+                let _query = super::timing::Phase::Query.start();
+                let (project_key, rules) = pg.rules_direct(project)?;
+                return Ok(QueryOutput::Payload {
+                    project_id: project.to_string(),
+                    project_key,
+                    data: Box::new(CommandPayload::RulesShow(rules)),
+                });
+            }
+            ReadRequest::Titles { references } => {
+                let _query = super::timing::Phase::Query.start();
+                return Ok(QueryOutput::Titles(pg.titles(project, references)?));
+            }
+            other => {
+                let _guard = pg.read_project(project)?;
+                let mut store = Store::open_pg_projection_readonly(
+                    server.data_root(),
+                    &project.to_string(),
+                    pg.snapshot_epoch(),
+                    pg.project_keys(),
+                )?;
+                let result = query_in_store(server, &mut store, other);
+                {
+                    let _close = super::timing::Phase::Close.start();
+                    drop(store);
+                }
+                return result;
+            }
+        }
+    }
+    let mut store = Store::open_readonly(server.data_root(), &project.to_string())?;
+    let result = query_in_store(server, &mut store, request);
+    {
+        let _close = super::timing::Phase::Close.start();
+        drop(store);
+    }
+    result
+}
+
+fn encode_query_output_bytes(
+    out: QueryOutput,
+) -> Result<(Vec<u8>, Option<AttachmentLogInfo>), AppError> {
+    match out {
+        QueryOutput::Payload {
+            project_id,
+            project_key,
+            data,
+        } => encode_payload_bytes(Some(project_id), project_key, *data),
+        QueryOutput::Titles(titles) => {
+            let _encode = super::timing::Phase::Encode.start();
+            Ok((bounded_json(&titles)?, None))
+        }
+    }
+}
+
+fn query_in_store(
+    server: &OwnedServer,
+    store: &mut Store,
+    request: ReadRequest,
+) -> Result<QueryOutput, AppError> {
     let query = super::timing::Phase::Query.start();
     let data = match request {
         ReadRequest::Attachments {
@@ -380,7 +556,7 @@ fn query(server: &OwnedServer, store: &mut Store, request: ReadRequest) -> Resul
                 .map(|((key, id), title)| TitleMatch { key, id, title })
                 .collect::<Vec<_>>();
             titles.sort_by(|a, b| (&a.key, a.id).cmp(&(&b.key, b.id)));
-            return Ok(serde_json::to_value(TitlesResult { titles, known_keys })?);
+            return Ok(QueryOutput::Titles(TitlesResult { titles, known_keys }));
         }
         ReadRequest::ViewerTasks { request } => {
             CommandPayload::ViewerTasks(crate::viewer::tasks_in_store(store, request)?)
@@ -390,7 +566,11 @@ fn query(server: &OwnedServer, store: &mut Store, request: ReadRequest) -> Resul
         }
     };
     drop(query);
-    output(store, data)
+    Ok(QueryOutput::Payload {
+        project_id: store.project_id.to_string(),
+        project_key: store.project_key.clone(),
+        data: Box::new(data),
+    })
 }
 
 enum Mutation {
@@ -548,8 +728,21 @@ fn create_project(
     let id = identity(auth, method, uri)?;
     let canonical = canonical(bytes)?;
     let _lock = crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
-    crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
-    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
+    let write_guard = match &server.pg {
+        Some(pg) => Some(pg.write_project(project, true)?),
+        None => None,
+    };
+    let mut store = if let Some(pg) = &server.pg {
+        Store::open_pg_projection_rw(
+            server.data_root(),
+            &project.to_string(),
+            pg.snapshot_epoch(),
+            pg.project_keys(),
+        )?
+    } else {
+        crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
+        Store::open_rw(server.data_root(), &project.to_string())?
+    };
     store.set_attribution(&attribution)?;
     let result = receipts::execute_hosted(server.pg.as_ref(), store, &id, &canonical, |store| {
         let request = prepared?;
@@ -574,6 +767,9 @@ fn create_project(
         value["catalog_name"] = json!(request.name);
         Ok(value)
     })?;
+    if let (Some(pg), Some(guard)) = (&server.pg, &write_guard) {
+        pg.refresh_project_size(project, guard);
+    }
     if result.status == 200 && server.pg.is_none() {
         let name = result
             .body
@@ -626,6 +822,13 @@ fn projects(server: &OwnedServer, uri: &Uri) -> Result<ReceiptResponse, ServiceE
     if !(1..=100).contains(&limit) {
         return Err(ServiceError::Validation("catalog limit must be 1-100"));
     }
+    if let Some(pg) = &server.pg {
+        return Ok(ReceiptResponse {
+            receipt: None,
+            status: 200,
+            body: pg.projects_page(&after, limit)?,
+        });
+    }
     let conn = server.connect()?;
     let mut stmt = conn.prepare(
         "SELECT project_id,name FROM projects WHERE project_id>?1 ORDER BY project_id LIMIT ?2",
@@ -657,13 +860,28 @@ fn projects(server: &OwnedServer, uri: &Uri) -> Result<ReceiptResponse, ServiceE
     })
 }
 
-fn viewer_projects(server: &OwnedServer, bytes: &[u8]) -> Result<ReceiptResponse, ServiceError> {
+fn viewer_projects_payload(
+    server: &OwnedServer,
+    bytes: &[u8],
+) -> Result<Result<CommandPayload, AppError>, ServiceError> {
     let input: ViewerProjectsRequest = match parse(bytes) {
         Ok(input) => input,
-        Err(error) => return response(Err(error)),
+        Err(error) => return Ok(Err(error)),
     };
     if input.root_matches.len() > 10_000 {
-        return response(Err(AppError::validation("too many root matches")));
+        return Ok(Err(AppError::validation("too many root matches")));
+    }
+    if let Some(pg) = &server.pg {
+        let snapshots = match pg.viewer_projects_snapshots() {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        return Ok(crate::viewer::projects_from_pg_snapshots(
+            input.request,
+            snapshots,
+            &input.root_matches,
+        )
+        .map(CommandPayload::ViewerProjects));
     }
     let conn = server.connect()?;
     let mut statement =
@@ -678,14 +896,26 @@ fn viewer_projects(server: &OwnedServer, bytes: &[u8]) -> Result<ReceiptResponse
             .map_err(|_| ServiceError::Validation("invalid server catalog project UUID"))?;
         catalog.push((id, name));
     }
-    let result = crate::viewer::projects_in_store(
+    Ok(crate::viewer::projects_in_store(
         server.data_root(),
         input.request,
         catalog,
         &input.root_matches,
     )
-    .and_then(|payload| output_with_project(None, CommandPayload::ViewerProjects(payload)));
-    response(result)
+    .map(CommandPayload::ViewerProjects))
+}
+
+fn viewer_projects(server: &OwnedServer, bytes: &[u8]) -> Result<ReceiptResponse, ServiceError> {
+    let payload = viewer_projects_payload(server, bytes)?;
+    response(payload.and_then(|p| output_with_project(None, p)))
+}
+
+fn viewer_projects_encoded(
+    server: &OwnedServer,
+    bytes: &[u8],
+) -> Result<EncodedReply, ServiceError> {
+    let payload = viewer_projects_payload(server, bytes)?;
+    encoded_result(payload.and_then(|p| encode_payload_bytes(None, None, p)))
 }
 
 /// Capability and viewer operation advertisements share the C1 remote source
@@ -698,6 +928,45 @@ fn remote_attachment_operations() -> &'static [&'static str] {
     crate::attachment::command::viewer_operations(
         crate::attachment::command::AttachmentBackend::Remote,
     )
+}
+
+/// HTTP transport entry point: encodes read payloads in a single pass directly
+/// to JSON bytes, avoiding intermediate `serde_json::Value` trees.
+pub(crate) fn handle_encoded(
+    server: &OwnedServer,
+    auth: &AuthenticatedRequest,
+    method: &Method,
+    uri: &Uri,
+    bytes: &[u8],
+) -> Result<EncodedReply, ServiceError> {
+    if *method == Method::POST && uri.path() == "/v1/viewer/projects" && uri.query().is_none() {
+        return viewer_projects_encoded(server, bytes);
+    }
+    if *method == Method::POST && uri.query().is_none() {
+        let parts = uri.path().split('/').collect::<Vec<_>>();
+        if parts.len() == 5 && parts[1] == "v1" && parts[2] == "projects" && parts[4] == "query" {
+            let project = match Uuid::parse_str(parts[3]) {
+                Ok(id) if !id.is_nil() && id.to_string() == parts[3] => id,
+                _ => {
+                    return Ok(EncodedReply::Structured(response(Err(
+                        AppError::validation("project route requires a canonical non-nil UUID"),
+                    ))?));
+                }
+            };
+            if missing_guard(server, project)?.is_some() {
+                return Ok(EncodedReply::Structured(response(Err(not_found()))?));
+            }
+            let input: ReadRequest = match parse(bytes) {
+                Ok(v) => v,
+                Err(error) => return Ok(EncodedReply::Structured(response(Err(error))?)),
+            };
+            let encoded = execute_query(server, project, input).and_then(encode_query_output_bytes);
+            return encoded_result(encoded);
+        }
+    }
+    Ok(EncodedReply::Structured(handle(
+        server, auth, method, uri, bytes,
+    )?))
 }
 
 /// Called only after signature verification, nonce admission and body digest.
@@ -803,10 +1072,28 @@ pub fn handle(
             // Keep a terminal missing-project refusal under the same UUID, so
             // a later project creation cannot turn its replay into a write.
             let attribution = context(auth, Attribution::default())?;
+            if let Some(pg) = &server.pg {
+                let write_guard = pg.write_project(project, true)?;
+                let store = Store::open_pg_projection_rw(
+                    server.data_root(),
+                    &project.to_string(),
+                    pg.snapshot_epoch(),
+                    pg.project_keys(),
+                )?;
+                let reply = receipts::execute_hosted(
+                    Some(pg),
+                    store,
+                    &identity(auth, method, uri)?,
+                    &canonical(bytes)?,
+                    |_| Err(not_found()),
+                )?;
+                pg.refresh_project_size(project, &write_guard);
+                return Ok(reply);
+            }
             crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
             let store = Store::open_rw(server.data_root(), &project.to_string())?;
             return Ok(receipts::execute_hosted(
-                server.pg.as_ref(),
+                None,
                 store,
                 &identity(auth, method, uri)?,
                 &canonical(bytes)?,
@@ -820,12 +1107,9 @@ pub fn handle(
             Ok(v) => v,
             Err(error) => return response(Err(error)),
         };
-        let mut store = Store::open_readonly(server.data_root(), &project.to_string())?;
-        let result = query(server, &mut store, input);
-        {
-            let _close = super::timing::Phase::Close.start();
-            drop(store);
-        }
+        let result = execute_query(server, project, input)
+            .and_then(encode_query_output_bytes)
+            .and_then(|(bytes, _)| Ok(serde_json::from_slice(&bytes)?));
         return response(result);
     }
     if parts.len() == 5 && parts[4] == "export" && *method == Method::GET {
@@ -873,7 +1157,20 @@ pub fn handle(
     } else {
         None
     };
-    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
+    let write_guard = match &server.pg {
+        Some(pg) => Some(pg.write_project(project, false)?),
+        None => None,
+    };
+    let mut store = if let Some(pg) = &server.pg {
+        Store::open_pg_projection_rw(
+            server.data_root(),
+            &project.to_string(),
+            pg.snapshot_epoch(),
+            pg.project_keys(),
+        )?
+    } else {
+        Store::open_rw(server.data_root(), &project.to_string())?
+    };
     let attribution = match attribution {
         Ok(Some(v)) => {
             store.set_attribution(&v)?;
@@ -882,20 +1179,18 @@ pub fn handle(
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    Ok(receipts::execute_hosted(
-        server.pg.as_ref(),
-        store,
-        &id,
-        &canonical,
-        |store| {
-            attribution?;
-            prepared?.apply(store, server)
-        },
-    )?)
+    let reply = receipts::execute_hosted(server.pg.as_ref(), store, &id, &canonical, |store| {
+        attribution?;
+        prepared?.apply(store, server)
+    })?;
+    if let (Some(pg), Some(guard)) = (&server.pg, &write_guard) {
+        pg.refresh_project_size(project, guard);
+    }
+    Ok(reply)
 }
 
 pub(crate) enum ExportPreparation {
-    Ready(Box<Store>),
+    Ready(Box<Store>, Option<super::postgres::ProjectReadGuard>),
     Refused(ReceiptResponse),
 }
 pub(crate) fn prepare_export(
@@ -933,8 +1228,21 @@ pub(crate) fn prepare_export(
     if !catalogued(server, project)? {
         return Ok(refusal(404, "not_found", "unknown server project"));
     }
-    Ok(ExportPreparation::Ready(Box::new(Store::open_readonly(
-        server.data_root(),
-        &project.to_string(),
-    )?)))
+    if let Some(pg) = &server.pg {
+        let guard = pg.read_project(project)?;
+        let store = Store::open_pg_projection_readonly(
+            server.data_root(),
+            &project.to_string(),
+            pg.snapshot_epoch(),
+            pg.project_keys(),
+        )?;
+        return Ok(ExportPreparation::Ready(Box::new(store), Some(guard)));
+    }
+    Ok(ExportPreparation::Ready(
+        Box::new(Store::open_readonly(
+            server.data_root(),
+            &project.to_string(),
+        )?),
+        None,
+    ))
 }

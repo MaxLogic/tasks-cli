@@ -1198,6 +1198,44 @@ pub fn projects_in_store(
             stats,
         });
     }
+    finish_server_projects(query, records, root_matches)
+}
+
+/// Server-owned catalog rows sampled directly from PostgreSQL in one query.
+#[cfg(feature = "server")]
+pub(crate) fn projects_from_pg_snapshots(
+    request: Value,
+    snapshots: Vec<(String, String, ProjectStats, Option<i64>)>,
+    root_matches: &[Uuid],
+) -> Result<ViewerProjectsPayload, AppError> {
+    if snapshots.len() > 10_000 {
+        return Err(AppError::ResponseLimit(
+            "viewer catalog exceeds 10000 projects".into(),
+        ));
+    }
+    let query = project_request(request)?;
+    let sampled_at_ms = now_ms();
+    let records = snapshots
+        .into_iter()
+        .map(|(project_id, name, stats, archived_at_ms)| ProjectRecord {
+            project_id,
+            name,
+            roots: Vec::new(),
+            availability: Availability::Available,
+            error: None,
+            sampled_at_ms,
+            archived_at_ms,
+            stats: Some(stats),
+        })
+        .collect();
+    finish_server_projects(query, records, root_matches)
+}
+
+fn finish_server_projects(
+    query: ProjectQuery,
+    records: Vec<ProjectRecord>,
+    root_matches: &[Uuid],
+) -> Result<ViewerProjectsPayload, AppError> {
     let mut catalog_digest = catalog_hash(&records);
     let mut matched_ids = root_matches.iter().map(Uuid::to_string).collect::<Vec<_>>();
     matched_ids.sort();
@@ -1943,8 +1981,7 @@ pub fn tasks(
 pub fn tasks_in_store(store: &Store, request: Value) -> Result<ViewerTasksPayload, AppError> {
     let query = task_request(request)?;
     let project_id = store.project_id.to_string();
-    let db_path = &store.db_path;
-    let identity_before = fingerprint::file_identity(db_path);
+    let identity_before = store.snapshot_identity();
     let tx = store.conn.unchecked_transaction()?;
     let max_event_id: i64 =
         tx.query_row("SELECT COALESCE(MAX(event_id), 0) FROM events", [], |row| {

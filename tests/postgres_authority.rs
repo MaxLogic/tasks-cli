@@ -9,6 +9,8 @@ use tasks_cli::server::{maintenance, postgres as authority, transport::ServiceSt
 use tasks_cli::{model::TaskStatus, store};
 use uuid::Uuid;
 
+static PG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Schema(Client, String);
 impl Drop for Schema {
     fn drop(&mut self) {
@@ -21,6 +23,9 @@ impl Drop for Schema {
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
 fn migrate_serve_restart_and_reconcile() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let config =
         std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
             .unwrap();
@@ -334,4 +339,583 @@ fn migrate_serve_restart_and_reconcile() {
     let init: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     let server = authority::open(&cache, &cfg).unwrap();
     assert_eq!(init, serde_json::json!({"server_id":server.server_id()}));
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
+fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let config =
+        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
+            .unwrap();
+    let mut db = Client::connect(config.trim(), NoTls).unwrap();
+    let name = format!("tasks_lean_{}", Uuid::new_v4().simple());
+    db.batch_execute(&format!("CREATE SCHEMA {name}")).unwrap();
+    let schema = Schema(db, name);
+    let temp = support::temp::TempDir::new();
+    let cfg = temp.path().join("pg");
+    std::fs::write(
+        &cfg,
+        format!("{} options=-csearch_path={}", config.trim(), schema.1),
+    )
+    .unwrap();
+    let client = temp.path().join("client");
+    std::fs::create_dir(&client).unwrap();
+    let keys = client.join("key");
+    let reg = ok(run(
+        &client,
+        &["remote", "keygen", "--directory", keys.to_str().unwrap()],
+    ));
+    let src = temp.path().join("original");
+    let old = OwnedServer::initialize(&src).unwrap();
+    let id = old.server_id();
+    let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
+    let mut ids = vec![];
+    for key in ["ALP", "BET"] {
+        let source = temp.path().join("seeds");
+        let project = Uuid::new_v4();
+        store::create_project_db_with_key(&source, &project, Some(key)).unwrap();
+        let mut s = store::Store::open_rw(&source, &project.to_string()).unwrap();
+        s.create_task("alpha title", "body text", TaskStatus::Ready, vec![])
+            .unwrap();
+        drop(s);
+        maintenance::import_project(
+            &old,
+            &store::data_root_project_path(&source, &project.to_string()),
+            &format!("{key} project"),
+        )
+        .unwrap();
+        ids.push(project.to_string());
+    }
+    drop(old);
+    authority::import(&src, &cfg).unwrap();
+
+    let cache = temp.path().join("cache");
+    let server = authority::open(&cache, &cfg).unwrap();
+
+    // 1. Lazy startup: no project SQLite files materialized on boot.
+    let projection_root = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().starts_with("projection-"))
+        .expect("projection dir")
+        .path();
+    assert!(
+        !projection_root.join("projects").exists(),
+        "lazy startup must not materialize project SQLite files eagerly"
+    );
+
+    // 2. Atomic consume_nonce CTE: fresh, replay, expired reuse, and revocation.
+    server
+        .consume_nonce(credential, "n_fresh", 1120, 1000)
+        .unwrap();
+    assert!(server
+        .consume_nonce(credential, "n_fresh", 1120, 1000)
+        .is_err());
+    server.consume_nonce(credential, "n_exp", 500, 400).unwrap();
+    // Expired row (500 < 1000 - 30) may be reused without failing.
+    server
+        .consume_nonce(credential, "n_exp", 1120, 1000)
+        .unwrap();
+    let extra = server
+        .register(&server.credential(credential).unwrap())
+        .unwrap();
+    // Warm credential cache, then revoke and verify immediate rejection.
+    assert!(server.credential(extra).is_ok());
+    server.revoke(extra).unwrap();
+    assert!(server.credential(extra).is_err());
+    assert!(server
+        .consume_nonce(extra, "after_revoke", 1120, 1000)
+        .is_err());
+
+    let state = ServiceState::new(server);
+    let backend = HttpBackend::new(state.clone());
+    let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
+    let profile = tasks_cli::remote::config::Profile::Remote {
+        server_url: gateway.url(),
+        server_id: id,
+        credential_id: credential,
+        credential_file: keys.join("signing-key.pem"),
+        private_ca: gateway.options().private_ca,
+        connect_timeout_seconds: 5,
+        request_timeout_seconds: 30,
+    };
+    tasks_cli::remote::config::save(&client, &profile).unwrap();
+    let exec = |args: &[&str]| ok(run(&client, args))["data"].clone();
+
+    // 3. Direct PG reads (projects, viewer projects, history, project-history, enrich/titles)
+    //    must work without materializing project SQLite files.
+    assert_eq!(exec(&["projects"])["items"].as_array().unwrap().len(), 2);
+    let vp_req = temp.path().join("vp.json");
+    std::fs::write(&vp_req, r#"{"state":"all","limit":50}"#).unwrap();
+    let vp = exec(&[
+        "viewer",
+        "projects",
+        "--request-file",
+        vp_req.to_str().unwrap(),
+    ]);
+    assert_eq!(vp["total_count"], 2);
+    let hist = exec(&["--project", &ids[0], "history", "ALP-001"]);
+    assert_eq!(hist["items"].as_array().unwrap().len(), 1);
+    let ev = exec(&["--project", &ids[0], "history", "ALP-001", "--event", "1"]);
+    assert_eq!(ev["items"][0]["snapshot"]["title"], "alpha title");
+    let ph = exec(&["--project", &ids[0], "project-history"]);
+    assert!(!ph["items"].as_array().unwrap().is_empty());
+    let enrich_in = temp.path().join("enrich.txt");
+    std::fs::write(&enrich_in, "See ALP-001 and BET-001").unwrap();
+    let enriched = run(
+        &client,
+        &[
+            "--project",
+            &ids[0],
+            "enrich",
+            "--file",
+            enrich_in.to_str().unwrap(),
+        ],
+    );
+    assert!(enriched.status.success());
+    let enriched_text = String::from_utf8(enriched.stdout).unwrap();
+    assert!(enriched_text.contains("ALP-001 (alpha title)"));
+    assert!(enriched_text.contains("BET-001 (alpha title)"));
+    assert!(
+        !projection_root.join("projects").exists(),
+        "direct PG reads must not materialize project SQLite files"
+    );
+
+    // 4. Write + upload + download + export on project 0: verify lean SQLite projection.
+    exec(&[
+        "--project",
+        &ids[0],
+        "update",
+        "1",
+        "--expect-version",
+        "1",
+        "--title",
+        "updated alpha",
+    ]);
+    let payload_bytes = b"attachment content verified across PG download\n".repeat(64);
+    let att_file = temp.path().join("sample.txt");
+    std::fs::write(&att_file, &payload_bytes).unwrap();
+    exec(&[
+        "--project",
+        &ids[0],
+        "attachment",
+        "add",
+        "ALP-001",
+        "--expect-version",
+        "2",
+        "--file",
+        att_file.to_str().unwrap(),
+    ]);
+
+    // Download directly from PostgreSQL and verify exact bytes.
+    let get_out = exec(&["--project", &ids[0], "attachment", "get", "ALP-001", "A1"]);
+    let downloaded_path = get_out["items"][0]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(downloaded_path).unwrap(), payload_bytes);
+
+    // Verify history after update & attach reads full events from PostgreSQL.
+    let hist_after = exec(&["--project", &ids[0], "history", "ALP-001"]);
+    assert_eq!(hist_after["items"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        hist_after["items"][1]["changed_fields"],
+        serde_json::json!(["title"])
+    );
+
+    // Verify buffered streaming export succeeds and matches content.
+    let export_out = temp.path().join("export.md");
+    exec(&[
+        "--project",
+        &ids[0],
+        "export",
+        "--out",
+        export_out.to_str().unwrap(),
+    ]);
+    let exported = std::fs::read_to_string(&export_out).unwrap();
+    assert!(exported.contains("updated alpha"));
+    assert!(exported.contains("sample.txt"));
+
+    // Inspect the disposable SQLite projection for project 0: zero blob bytes,
+    // zero mutation receipts, zero imports, and only 1 tiny watermark row in events.
+    let sqlite_path = projection_root
+        .join("projects")
+        .join(&ids[0])
+        .join("TASKS.sqlite");
+    let conn = rusqlite::Connection::open_with_flags(
+        &sqlite_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let blob_len: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(length(envelope)), 0) FROM attachment_blobs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        blob_len, 0,
+        "projection SQLite must not duplicate attachment envelopes"
+    );
+    let receipt_count: i64 = conn
+        .query_row("SELECT count(*) FROM mutation_receipts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        receipt_count, 0,
+        "projection SQLite must not store mutation receipts"
+    );
+    let event_count: i64 = conn
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        event_count, 1,
+        "projection SQLite must retain only the event watermark"
+    );
+    let event_snap: String = conn
+        .query_row("SELECT snapshot_json FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(event_snap, "{}");
+    drop(conn);
+
+    // Project 1 was never queried via SQLite, so it still is not materialized.
+    assert!(!projection_root.join("projects").join(&ids[1]).exists());
+
+    drop(gateway);
+    drop(backend);
+    drop(state);
+}
+
+fn decode_chunked(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size_str = std::str::from_utf8(&raw[..pos])
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).unwrap();
+        raw = &raw[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
+fn projection_concurrency_foreign_keys_and_eviction() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let config =
+        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
+            .unwrap();
+    let mut db = Client::connect(config.trim(), NoTls).unwrap();
+    let name = format!("tasks_r123_{}", Uuid::new_v4().simple());
+    db.batch_execute(&format!("CREATE SCHEMA {name}")).unwrap();
+    let schema = Schema(db, name);
+    let temp = support::temp::TempDir::new();
+    let cfg = temp.path().join("pg");
+    std::fs::write(
+        &cfg,
+        format!("{} options=-csearch_path={}", config.trim(), schema.1),
+    )
+    .unwrap();
+    let client = temp.path().join("client");
+    std::fs::create_dir(&client).unwrap();
+    let keys = client.join("key");
+    let reg = ok(run(
+        &client,
+        &["remote", "keygen", "--directory", keys.to_str().unwrap()],
+    ));
+    let src = temp.path().join("original");
+    let old = OwnedServer::initialize(&src).unwrap();
+    let id = old.server_id();
+    let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
+    let mut ids = vec![];
+    for (idx, key) in ["ALP", "BET"].iter().enumerate() {
+        let source = temp.path().join("seeds");
+        let project = Uuid::new_v4();
+        store::create_project_db_with_key(&source, &project, Some(key)).unwrap();
+        let mut s = store::Store::open_rw(&source, &project.to_string()).unwrap();
+        s.create_task("original title", "first body", TaskStatus::Ready, vec![])
+            .unwrap();
+        if idx == 0 {
+            // Seed ~2.5 MiB of markdown in ALP so a paused HTTP export fills
+            // Channel(2) + socket buffers and stays blocked mid-stream.
+            let big_body =
+                "Export payload line for WAL snapshot concurrency verification.\n".repeat(1000);
+            for n in 2..=42 {
+                s.create_task(&format!("bulk {n}"), &big_body, TaskStatus::Ready, vec![])
+                    .unwrap();
+            }
+        }
+        drop(s);
+        maintenance::import_project(
+            &old,
+            &store::data_root_project_path(&source, &project.to_string()),
+            &format!("{key} project"),
+        )
+        .unwrap();
+        ids.push(project.to_string());
+    }
+    drop(old);
+    authority::import(&src, &cfg).unwrap();
+
+    let cache = temp.path().join("cache");
+    let server = authority::open(&cache, &cfg).unwrap();
+    let projection_root = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().starts_with("projection-"))
+        .expect("projection dir")
+        .path();
+    let state = ServiceState::new(server);
+    let backend = HttpBackend::new(state.clone());
+    let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
+    let profile = tasks_cli::remote::config::Profile::Remote {
+        server_url: gateway.url(),
+        server_id: id,
+        credential_id: credential,
+        credential_file: keys.join("signing-key.pem"),
+        private_ca: gateway.options().private_ca,
+        connect_timeout_seconds: 5,
+        request_timeout_seconds: 30,
+    };
+    tasks_cli::remote::config::save(&client, &profile).unwrap();
+    let exec = |args: &[&str]| ok(run(&client, args))["data"].clone();
+
+    // --- R2: foreign project keys resolve owner even when owner is unmaterialized ---
+    assert!(!projection_root.join("projects").join(&ids[1]).exists());
+    let foreign_show = run(&client, &["--project", &ids[0], "show", "BET-001"]);
+    assert_eq!(foreign_show.status.code(), Some(3));
+    let show_err = String::from_utf8(foreign_show.stderr).unwrap();
+    assert!(
+        show_err.contains("belongs to project") && show_err.contains(&ids[1]),
+        "expected foreign owner in show error, got: {show_err}"
+    );
+    let foreign_dep = run(
+        &client,
+        &[
+            "--project",
+            &ids[0],
+            "update",
+            "1",
+            "--expect-version",
+            "1",
+            "--deps",
+            "BET-001",
+        ],
+    );
+    assert_eq!(foreign_dep.status.code(), Some(3));
+    let dep_err = String::from_utf8(foreign_dep.stderr).unwrap();
+    assert!(
+        dep_err.contains("belongs to project") && dep_err.contains(&ids[1]),
+        "expected foreign owner in update error, got: {dep_err}"
+    );
+    // Rename BET -> GAM, evict idle projections, and verify live key cache reflects GAM.
+    exec(&["--project", &ids[1], "project-key", "--set", "GAM"]);
+    state.evict_idle_projections();
+    assert!(!projection_root.join("projects").join(&ids[1]).exists());
+    let renamed_show = run(&client, &["--project", &ids[0], "show", "GAM-001"]);
+    assert_eq!(renamed_show.status.code(), Some(3));
+    let renamed_err = String::from_utf8(renamed_show.stderr).unwrap();
+    assert!(
+        renamed_err.contains("belongs to project") && renamed_err.contains(&ids[1]),
+        "expected updated foreign owner GAM, got: {renamed_err}"
+    );
+    let old_key_show = run(&client, &["--project", &ids[0], "show", "BET-001"]);
+    assert_eq!(old_key_show.status.code(), Some(3));
+    let old_key_err = String::from_utf8(old_key_show.stderr).unwrap();
+    assert!(
+        old_key_err.contains("no project has key BET"),
+        "old key BET should no longer match, got: {old_key_err}"
+    );
+
+    // --- R3: viewer tasks snapshot token survives projection eviction ---
+    let page1_req = temp.path().join("vt_p1.json");
+    std::fs::write(&page1_req, r#"{"scope":"all","limit":1,"offset":0}"#).unwrap();
+    let p1 = exec(&[
+        "--project",
+        &ids[0],
+        "viewer",
+        "tasks",
+        "--request-file",
+        page1_req.to_str().unwrap(),
+    ]);
+    let snap = p1["snapshot"].as_str().unwrap().to_string();
+    assert_eq!(p1["has_more"], true);
+    assert!(projection_root.join("projects").join(&ids[0]).exists());
+
+    // Evict ALP's projection from /data and prove page 2 still succeeds.
+    state.evict_idle_projections();
+    assert!(
+        !projection_root.join("projects").join(&ids[0]).exists(),
+        "idle projection must be evicted"
+    );
+    let page2_req = temp.path().join("vt_p2.json");
+    std::fs::write(
+        &page2_req,
+        serde_json::json!({"scope":"all","limit":1,"offset":1,"snapshot":snap}).to_string(),
+    )
+    .unwrap();
+    let p2 = exec(&[
+        "--project",
+        &ids[0],
+        "viewer",
+        "tasks",
+        "--request-file",
+        page2_req.to_str().unwrap(),
+    ]);
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert_ne!(p2["items"][0]["id"], p1["items"][0]["id"]);
+
+    // A real mutation must still invalidate the old snapshot token (exit 4).
+    exec(&[
+        "--project",
+        &ids[0],
+        "update",
+        "1",
+        "--expect-version",
+        "1",
+        "--title",
+        "before-export-title",
+    ]);
+    let stale_p2 = run(
+        &client,
+        &[
+            "--project",
+            &ids[0],
+            "viewer",
+            "tasks",
+            "--request-file",
+            page2_req.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(stale_p2.status.code(), Some(4));
+
+    // --- R1: write commits while a streaming export of the same project is paused ---
+    let signing_key =
+        tasks_cli::remote::credentials::load_key(&keys.join("signing-key.pem")).unwrap();
+    let signer = tasks_cli::remote::signing::SigningIdentity {
+        credential_id: credential,
+        server_id: id,
+        key: signing_key,
+    };
+    let export_path = format!("/v1/projects/{}/export", ids[0]);
+    let uri: http::Uri = export_path.parse().unwrap();
+    let headers = signer
+        .sign_now(&http::Method::GET, &uri, b"", None)
+        .unwrap();
+    let mut stream = TcpStream::connect(backend.address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .unwrap();
+    let mut req_buf =
+        format!("GET {export_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (k, v) in &headers {
+        req_buf.push_str(&format!("{}: {}\r\n", k.as_str(), v.to_str().unwrap()));
+    }
+    req_buf.push_str("\r\n");
+    stream.write_all(req_buf.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    // Read ONLY HTTP status line and headers so ExportWriter stalls with its
+    // ProjectReadGuard + SQLite WAL read transaction still open.
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for export, got: {status_line}"
+    );
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        if line.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && line.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    // Read a small prefix of the body (Begin + first Chunk bytes) so ExportWriter
+    // is deterministically inside write_markdown's WAL snapshot transaction and
+    // blocked on Channel(2) + socket backpressure with ~2.5 MiB remaining.
+    let mut prefix = [0u8; 512];
+    let n_prefix = reader.read(&mut prefix).unwrap();
+    assert!(n_prefix > 0, "expected initial export stream bytes");
+
+    // Concurrent mutation on the SAME project must commit promptly without waiting for the export!
+    let updated = exec(&[
+        "--project",
+        &ids[0],
+        "update",
+        "1",
+        "--expect-version",
+        "2",
+        "--title",
+        "committed-during-export",
+    ]);
+    assert_eq!(updated["version"], 3);
+
+    // Now drain the paused export stream and confirm it finished cleanly with the pre-update snapshot.
+    let mut raw_body = prefix[..n_prefix].to_vec();
+    reader.read_to_end(&mut raw_body).unwrap();
+    let body = if chunked {
+        decode_chunked(&raw_body)
+    } else {
+        raw_body
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut saw_begin = false;
+    let mut saw_end = false;
+    let mut exported_bytes = Vec::new();
+    for line in std::str::from_utf8(&body).unwrap().lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+        match frame["kind"].as_str().unwrap() {
+            "begin" => saw_begin = true,
+            "chunk" => {
+                let decoded = STANDARD.decode(frame["data"].as_str().unwrap()).unwrap();
+                exported_bytes.extend_from_slice(&decoded);
+            }
+            "end" => saw_end = true,
+            other => panic!("unexpected export frame: {other} ({frame})"),
+        }
+    }
+    let exported_md = String::from_utf8(exported_bytes).unwrap();
+    assert!(
+        saw_begin && saw_end,
+        "export stream must complete begin..end"
+    );
+    assert!(
+        exported_md.contains("before-export-title"),
+        "export must preserve its original WAL snapshot"
+    );
+    assert!(
+        !exported_md.contains("committed-during-export"),
+        "export snapshot must not mix in concurrent later writes"
+    );
+    assert_eq!(
+        exec(&["--project", &ids[0], "show", "1"])["title"],
+        "committed-during-export"
+    );
+
+    drop(gateway);
+    drop(backend);
+    drop(state);
 }

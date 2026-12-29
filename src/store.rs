@@ -63,9 +63,20 @@ fn validate_receipt_schema(conn: &Connection) -> Result<(), AppError> {
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
-    let expected = Connection::open_in_memory()?;
-    create_receipt_schema(&expected)?;
-    if definitions(conn)? != definitions(&expected)? {
+    static EXPECTED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let expected = match EXPECTED.get() {
+        Some(defs) => defs,
+        None => {
+            let reference = Connection::open_in_memory()?;
+            create_receipt_schema(&reference)?;
+            let defs = definitions(&reference)?;
+            let _ = EXPECTED.set(defs);
+            EXPECTED.get().ok_or_else(|| {
+                AppError::Database("mutation receipt schema reference unavailable".into())
+            })?
+        }
+    };
+    if &definitions(conn)? != expected {
         return Err(AppError::Database(
             "mutation receipt schema is damaged; restore a verified backup".into(),
         ));
@@ -242,6 +253,9 @@ fn create_selection_schema(conn: &Connection) -> Result<(), AppError> {
 
 pub type TaskUpdateResult = (u64, TaskStatus, u64, Option<u64>);
 
+#[cfg(feature = "server")]
+pub(crate) type PgKeyMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Uuid, String)>>>;
+
 #[derive(Debug)]
 pub struct Store {
     pub project_id: Uuid,
@@ -254,6 +268,14 @@ pub struct Store {
     migration_lock: Option<ExclusiveLock>,
     /// Validated and serialized before entering any mutation transaction.
     attribution_json: String,
+    /// True only for the server's disposable PostgreSQL projection working copy.
+    is_pg_projection: bool,
+    /// Stable process-scoped identity for PostgreSQL projection snapshot tokens.
+    #[cfg(feature = "server")]
+    pg_snapshot_id: Option<String>,
+    /// Authoritative key -> (project_id, name) map for PostgreSQL foreign-key errors.
+    #[cfg(feature = "server")]
+    pg_keys: Option<PgKeyMap>,
 }
 
 pub struct StoreInfo {
@@ -344,6 +366,67 @@ pub(crate) fn prepare_server_project(
     create_project_database(data_root, project_id, None, attribution, false)
 }
 
+/// Creates a lean, process-private disposable SQLite working copy for one
+/// project backed by the PostgreSQL authority. FTS5 triggers can be deferred
+/// until after bulk row loading (`with_fts_triggers = false`) so initial
+/// materialization runs one bulk FTS5 rebuild instead of per-row triggers.
+#[cfg(feature = "server")]
+pub(crate) fn prepare_pg_projection(
+    data_root: &Path,
+    project_id: &Uuid,
+    with_fts_triggers: bool,
+) -> Result<Connection, AppError> {
+    let data_root = validate_storage_root(data_root)?;
+    let db_path = data_root_project_path(&data_root, &project_id.to_string());
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| AppError::io_path("create the projection directory", parent, error))?;
+    }
+    let mut conn = Connection::open(&db_path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=OFF;
+         PRAGMA wal_autocheckpoint=100;
+         PRAGMA cache_size=-1024;
+         PRAGMA temp_store=MEMORY;",
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    create_schema_objects(&tx)?;
+    tx.execute_batch(
+        "CREATE TABLE task_labels(task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,label TEXT NOT NULL,PRIMARY KEY(task_id,label));
+         CREATE INDEX idx_task_labels_label ON task_labels(label,task_id);
+         CREATE VIRTUAL TABLE tasks_fts USING fts5(title,body,content='tasks',content_rowid='id',tokenize='unicode61',prefix='2 3');",
+    )?;
+    if with_fts_triggers {
+        crate::full_text::create_triggers(&tx)?;
+    }
+    create_selection_schema(&tx)?;
+    // Prunable events/metadata_events: PostgreSQL owns the append-only ledger
+    // and enforces immutability triggers. SQLite keeps only the latest archive
+    // row and max(event_id) watermark so tmpfs never grows monotonically.
+    tx.execute_batch(
+        "ALTER TABLE events ADD COLUMN attribution_json TEXT;
+         CREATE TABLE metadata_events(
+             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+             operation TEXT NOT NULL,
+             created_ms INTEGER NOT NULL,
+             snapshot_json TEXT NOT NULL,
+             attribution_json TEXT NOT NULL
+         );",
+    )?;
+    create_receipt_schema(&tx)?;
+    crate::attachment::db::create_pg_projection_schema(&tx)?;
+    tx.execute(
+        "INSERT INTO project(project_id, rules_markdown, rules_version, next_task_number, project_key) VALUES (?1, '', 1, 1, NULL)",
+        [project_id.to_string()],
+    )?;
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(conn)
+}
+
 fn create_project_database(
     data_root: &Path,
     project_id: &Uuid,
@@ -409,6 +492,16 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, AppError> {
         [table],
         |row| row.get::<_, i64>(0),
     )? != 0)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, AppError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    let mut columns = HashSet::new();
+    while let Some(row) = rows.next()? {
+        columns.insert(row.get::<_, String>(1)?);
+    }
+    Ok(columns)
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, AppError> {
@@ -632,6 +725,22 @@ fn validate_current_schema(
             db_path.display()
         )));
     }
+    let mut tables = HashSet::new();
+    let mut triggers = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger')")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            if kind == "table" {
+                tables.insert(name);
+            } else {
+                triggers.insert(name);
+            }
+        }
+    }
     for table in [
         "project",
         "tasks",
@@ -643,38 +752,38 @@ fn validate_current_schema(
         "metadata_events",
         "mutation_receipts",
     ] {
-        if !table_exists(conn, table)? {
+        if !tables.contains(table) {
             return Err(missing(&format!("the {table} table")));
         }
     }
     validate_receipt_schema(conn)?;
     crate::attachment::db::validate_schema(conn)?;
-    for column in [
-        "project_id",
-        "rules_markdown",
-        "rules_version",
-        "next_task_number",
-        "project_key",
-    ] {
-        if !column_exists(conn, "project", column)? {
-            return Err(missing(&format!("the project.{column} column")));
-        }
-    }
-    for column in [
-        "id",
-        "title",
-        "body",
-        "status",
-        "version",
-        "created_ms",
-        "updated_ms",
-        "priority",
-    ] {
-        if !column_exists(conn, "tasks", column)? {
-            return Err(missing(&format!("the tasks.{column} column")));
-        }
-    }
     for (table, columns) in [
+        (
+            "project",
+            [
+                "project_id",
+                "rules_markdown",
+                "rules_version",
+                "next_task_number",
+                "project_key",
+            ]
+            .as_slice(),
+        ),
+        (
+            "tasks",
+            [
+                "id",
+                "title",
+                "body",
+                "status",
+                "version",
+                "created_ms",
+                "updated_ms",
+                "priority",
+            ]
+            .as_slice(),
+        ),
         (
             "mutation_receipts",
             [
@@ -728,8 +837,9 @@ fn validate_current_schema(
             .as_slice(),
         ),
     ] {
+        let present = table_columns(conn, table)?;
         for column in columns {
-            if !column_exists(conn, table, column)? {
+            if !present.contains(*column) {
                 return Err(missing(&format!("the {table}.{column} column")));
             }
         }
@@ -743,12 +853,7 @@ fn validate_current_schema(
         "mutation_receipts_no_update",
         "mutation_receipts_no_delete",
     ] {
-        let count: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name=?1",
-            [trigger],
-            |r| r.get(0),
-        )?;
-        if count != 1 {
+        if !triggers.contains(trigger) {
             return Err(missing(&format!("the {trigger} trigger")));
         }
     }
@@ -1888,7 +1993,105 @@ impl Store {
             data_root,
             migration_lock: None,
             attribution_json: crate::attribution::current().validated_json()?,
+            is_pg_projection: false,
+            #[cfg(feature = "server")]
+            pg_snapshot_id: None,
+            #[cfg(feature = "server")]
+            pg_keys: None,
         })
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn open_pg_projection_readonly(
+        data_root: &Path,
+        project: &str,
+        pg_snapshot_id: String,
+        pg_keys: PgKeyMap,
+    ) -> Result<Self, AppError> {
+        let _open = crate::server::timing::Phase::Open.start();
+        let project_id = Uuid::parse_str(project).map_err(|error| {
+            AppError::Usage(format!(
+                "--project '{project}' is not a UUID ({error}); pass the UUID printed by tasks init"
+            ))
+        })?;
+        let db_path = data_root_project_path(data_root, &project_id.to_string());
+        let conn = open_for_reading(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024; PRAGMA temp_store=MEMORY;",
+        )?;
+        let project_key = conn
+            .query_row("SELECT project_key FROM project LIMIT 1", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(Self {
+            project_id,
+            db_path,
+            conn,
+            project_key,
+            data_root: data_root.to_path_buf(),
+            migration_lock: None,
+            attribution_json: String::new(),
+            is_pg_projection: true,
+            pg_snapshot_id: Some(pg_snapshot_id),
+            pg_keys: Some(pg_keys),
+        })
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn open_pg_projection_rw(
+        data_root: &Path,
+        project: &str,
+        pg_snapshot_id: String,
+        pg_keys: PgKeyMap,
+    ) -> Result<Self, AppError> {
+        let _open = crate::server::timing::Phase::Open.start();
+        let project_id = Uuid::parse_str(project).map_err(|error| {
+            AppError::Usage(format!(
+                "--project '{project}' is not a UUID ({error}); pass the UUID printed by tasks init"
+            ))
+        })?;
+        let db_path = data_root_project_path(data_root, &project_id.to_string());
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=OFF; PRAGMA cache_size=-1024; PRAGMA temp_store=MEMORY;",
+        )?;
+        let project_key = conn
+            .query_row("SELECT project_key FROM project LIMIT 1", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(Self {
+            project_id,
+            db_path,
+            conn,
+            project_key,
+            data_root: data_root.to_path_buf(),
+            migration_lock: None,
+            attribution_json: Attribution::default().validated_json()?,
+            is_pg_projection: true,
+            pg_snapshot_id: Some(pg_snapshot_id),
+            pg_keys: Some(pg_keys),
+        })
+    }
+
+    /// Stable identity bound into `viewer tasks` snapshot tokens. For local and
+    /// SQLite-authority stores this is the database file identity; for disposable
+    /// PostgreSQL projections it stays stable across LRU eviction/rematerialization
+    /// within the same server process and changes on restart.
+    pub(crate) fn snapshot_identity(&self) -> String {
+        #[cfg(feature = "server")]
+        if let Some(ref id) = self.pg_snapshot_id {
+            return id.clone();
+        }
+        crate::fingerprint::file_identity(&self.db_path)
     }
 
     pub fn open_for_diagnostics(data_root: &Path, project: &str) -> Result<Self, AppError> {
@@ -1905,6 +2108,11 @@ impl Store {
             data_root,
             migration_lock: None,
             attribution_json: crate::attribution::current().validated_json()?,
+            is_pg_projection: false,
+            #[cfg(feature = "server")]
+            pg_snapshot_id: None,
+            #[cfg(feature = "server")]
+            pg_keys: None,
         })
     }
 
@@ -1940,6 +2148,11 @@ impl Store {
             data_root,
             migration_lock: None,
             attribution_json: crate::attribution::current().validated_json()?,
+            is_pg_projection: false,
+            #[cfg(feature = "server")]
+            pg_snapshot_id: None,
+            #[cfg(feature = "server")]
+            pg_keys: None,
         })
     }
 
@@ -1981,6 +2194,11 @@ impl Store {
             data_root,
             migration_lock: Some(migration_lock),
             attribution_json: crate::attribution::current().validated_json()?,
+            is_pg_projection: false,
+            #[cfg(feature = "server")]
+            pg_snapshot_id: None,
+            #[cfg(feature = "server")]
+            pg_keys: None,
         })
     }
 
@@ -2002,6 +2220,22 @@ impl Store {
         reference
             .resolve(self.project_key.as_deref())
             .map_err(|key| {
+                #[cfg(feature = "server")]
+                if let Some(ref pg_keys) = self.pg_keys {
+                    let formatted = render_keyed_task_id(Some(&key), reference.id);
+                    let own_form = self.project_key.as_deref().unwrap_or("T");
+                    let owner = pg_keys.read().ok().and_then(|map| map.get(&key).cloned());
+                    return match owner {
+                        Some((owner_id, owner_name)) => AppError::NotFound(format!(
+                            "{formatted} belongs to project {owner_name} ({owner_id}, no bound root), not to this project {} (IDs {own_form}-N); dependencies stay within one project. Run the command in that project's root or pass --project {owner_id}",
+                            self.project_id
+                        )),
+                        None => AppError::NotFound(format!(
+                            "{formatted}: no project has key {key}; this project {} uses {own_form}-N IDs",
+                            self.project_id
+                        )),
+                    };
+                }
                 crate::keys::foreign_reference_error(
                     &self.data_root,
                     &key,
@@ -3959,6 +4193,7 @@ impl Store {
         if self.conn.is_autocommit() {
             self.conn.pragma_update(None, "temp_store", "MEMORY")?;
         }
+        let omit_envelope = self.is_pg_projection;
         let tx = WriteTransaction::begin(&mut self.conn)?;
         let result = crate::attachment::db::attach(
             &tx,
@@ -3968,6 +4203,7 @@ impl Store {
             &effective_limits,
             sqlite_now_ms(),
             &self.attribution_json,
+            omit_envelope,
         )?;
         maybe_precommit_fail("attach")?;
         tx.commit()?;

@@ -23,15 +23,20 @@ PostgreSQL owns the project catalogue, tasks, dependencies, labels, history,
 imports, attachments, request receipts, client credentials, replay protection
 and cross-project links. Each project retains its UUID and task numbering.
 Markdown bodies and rules use UTF-8 bytes because historical text can contain
-NUL. The directory, report and relationships query PostgreSQL directly.
+NUL. The directory, report, relationships, project listings, history, cross-project
+titles, and attachment downloads query PostgreSQL directly.
 
-On each start, the server builds a private, disposable SQLite working copy
-under `--data-root` for the established FTS5, export, validation and snapshot
-code. Use empty ephemeral storage with space for all projects, indexes,
-temporary files and concurrent operations. This is separate from the migration
-source. Startup cost grows with total data. The server binds after it rebuilds
-and checks the working copy. Never share this directory or restore it as the
-authority. Do not edit the PostgreSQL tables while the service runs.
+On each start, the server initializes a private, disposable working directory
+under `--data-root` and materializes lean per-project SQLite working copies on
+demand for the established FTS5, export, validation and snapshot code. Cold and
+append-only tables (attachment envelopes, imports, historical events, and
+mutation receipts) stay in PostgreSQL rather than duplicating into ephemeral
+storage, and idle project working copies are evicted LRU when total working-copy
+size exceeds `TASKS_PROJECTION_MAX_MIB` (default 64 MiB). Use empty ephemeral
+storage with space for active projects, indexes, temporary files and concurrent
+operations. This is separate from the migration source. Never share this
+directory or restore it as the authority. Do not edit the PostgreSQL tables
+while the service runs.
 
 Changed rows and the request receipt commit in one synchronous PostgreSQL
 transaction before publication in the local working copy. A lost session or
