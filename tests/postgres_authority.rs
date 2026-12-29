@@ -2116,6 +2116,33 @@ fn pg19_writes_project() {
         f.scalar("SELECT count(*) FROM events WHERE entity_type='rules' AND operation='set'"),
         1
     );
+    for _ in 0..2 {
+        let reply = send(
+            f.mutation(
+                Method::PUT,
+                &format!("{route}/archive"),
+                &json!({"archived":false}),
+                Uuid::new_v4(),
+            ),
+            200,
+        );
+        assert_eq!(
+            reply["output"]["data"]["archived_at_ms"],
+            serde_json::Value::Null
+        );
+        assert_eq!(f.scalar("SELECT count(*) FROM directory WHERE archived"), 0);
+        assert_eq!(f.scalar("SELECT count(*) FROM metadata_events"), 4);
+    }
+    send(
+        f.mutation(
+            Method::PUT,
+            &format!("{route}/archive"),
+            &json!({"archived":true}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM directory WHERE archived"), 1);
     let new = send(
         f.mutation(
             Method::POST,
@@ -2127,7 +2154,7 @@ fn pg19_writes_project() {
     );
     assert_eq!(new["output"]["data"]["display_id"], "FOO-001");
     assert_eq!(f.scalar("SELECT count(*) FROM directory WHERE archived"), 0);
-    assert_eq!(f.scalar("SELECT count(*) FROM metadata_events WHERE attribution_json::json->>'actor_id' IS NOT NULL"),3);
+    assert_eq!(f.scalar("SELECT count(*) FROM metadata_events WHERE attribution_json::json->>'actor_id' IS NOT NULL"),5);
     f.assert_no_project_files();
 }
 
@@ -2354,4 +2381,89 @@ fn pg19_writes_atomic() {
     assert_eq!(f.scalar("SELECT count(*) FROM events"), 9);
     assert_eq!(f.scalar("SELECT count(*) FROM task_search"), 4);
     f.assert_no_project_files();
+}
+
+#[test]
+#[cfg(feature = "test-hooks")]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_detached_quota() {
+    use tasks_cli::attachment::{envelope, Limits};
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bytes = b"deduplicated content";
+    let size = envelope::encode(&bytes[..], "a.txt", &Limits::PRODUCTION)
+        .unwrap()
+        .bytes()
+        .len();
+    // Only the child gets the exact project quota, never concurrent tests.
+    const CHILD: &str = "TASKS_TEST_DETACHED_QUOTA_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = support::process::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pg19_writes_detached_quota",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TASKS_TEST_PROJECT_ATTACHMENT_QUOTA", size.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let mut f = Hosted::new(|_| {});
+    let path = f.root.path().join("a.txt");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    f.exec(&["create", "--title", "quota", "--body-file", file]);
+    f.exec(&[
+        "attachment",
+        "add",
+        "1",
+        "--expect-version",
+        "1",
+        "--file",
+        file,
+    ]);
+    f.exec(&["attachment", "detach", "1", "A1", "--expect-version", "2"]);
+    assert_eq!(
+        f.scalar("SELECT sum(stored_size)::bigint FROM attachment_blobs"),
+        size as i64
+    );
+    assert_eq!(
+        f.scalar("SELECT count(*) FROM task_attachments WHERE detached_event_id IS NULL"),
+        0
+    );
+    std::fs::write(&path, b"different content").unwrap();
+    let add = [
+        "attachment",
+        "add",
+        "1",
+        "--expect-version",
+        "3",
+        "--file",
+        file,
+    ];
+    let denied = f.call(&add);
+    assert_eq!(
+        denied.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    let err: serde_json::Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "project_attachment_quota");
+    std::fs::write(&path, bytes).unwrap();
+    let hit = f.exec(&add);
+    assert_eq!(hit["attachments"][0]["deduplicated"], true);
+    assert_eq!(hit["version"], 4);
+    assert_eq!(f.scalar("SELECT count(*) FROM attachment_blobs"), 1);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 4);
 }
