@@ -86,6 +86,52 @@ mod api_routes {
 
     #[test]
     #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+    fn receipt_identity_and_route_conflicts_do_not_replay_or_write() {
+        let mut f = ApiFixture::new();
+        let project = Uuid::new_v4();
+        assert_eq!(f.create(project).status, 200);
+        let path = format!("/v1/projects/{project}/tasks");
+        let body = json!({"title":"only once","body":"original"});
+        let id = Some(Uuid::new_v4());
+        let original_id = f.signer.credential_id;
+        let original = f.server.credential(original_id).unwrap();
+        let saved = f.request(Method::POST, &path, body.clone(), id);
+        assert_eq!(saved.status, 200);
+
+        let mut actor = original.clone();
+        actor.actor_id = "another-owner".into();
+        let mut installation = original;
+        installation.installation_id = Uuid::new_v4();
+        // Keep the signed payload identical. Vary one field of the receipt
+        // identity at a time, then show that the real owner can still replay.
+        for (credential, method, route) in [
+            (
+                f.server.register(&actor).unwrap(),
+                Method::POST,
+                path.clone(),
+            ),
+            (
+                f.server.register(&installation).unwrap(),
+                Method::POST,
+                path.clone(),
+            ),
+            (original_id, Method::PATCH, format!("{path}/1")),
+        ] {
+            f.signer.credential_id = credential;
+            let response = f.request(method, &route, body.clone(), id);
+            assert_eq!(response.status, 409);
+            assert_eq!(response.body["error"]["code"], "idempotency_conflict");
+            assert!(response.receipt.is_none());
+        }
+        f.signer.credential_id = original_id;
+        assert_eq!(f.request(Method::POST, &path, body, id), saved);
+        assert_eq!(count(&f.root, "SELECT count(*) FROM tasks"), 1);
+        assert_eq!(count(&f.root, "SELECT count(*) FROM events"), 1);
+        assert_eq!(count(&f.root, "SELECT count(*) FROM mutation_receipts"), 2);
+    }
+
+    #[test]
+    #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
     fn catalog_reads_refresh_after_publication_across_workers() {
         let f = ApiFixture::new();
         let project = Uuid::new_v4();
