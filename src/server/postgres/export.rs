@@ -1,7 +1,7 @@
 //! A held cursor on the leased writer copies the entire export into PostgreSQL
-//! temporary storage at COMMIT. Instead, hand the snapshot to a short-lived
+//! temporary storage at COMMIT. Instead, hand the snapshot to a dedicated
 //! read-only transaction and fetch bounded batches through its portal.
-use super::{bad, reads::ACTIVE_ATTACHMENTS, session, Authority, Result};
+use super::{bad, reads::ACTIVE_ATTACHMENTS, Authority, Result};
 use crate::{
     markdown::write_canonical_frame,
     model::{render_keyed_task_id, AttachmentSummary},
@@ -11,16 +11,6 @@ use std::io::Write;
 use uuid::Uuid;
 
 impl Authority {
-    pub(in crate::server) fn export_reader(&self) -> Result<Client> {
-        let mut reader = session(&self.export_config)?;
-        reader.batch_execute(
-            "SET application_name='tasks-export'; SET default_transaction_read_only=on;
-             SET statement_timeout='15s'; SET transaction_timeout='300s';
-             SET idle_in_transaction_session_timeout='300s'",
-        )?;
-        Ok(reader)
-    }
-
     pub(in crate::server) fn write_markdown(
         &self,
         db: &mut Client,
@@ -33,20 +23,11 @@ impl Authority {
             .read_only(true)
             .isolation_level(IsolationLevel::RepeatableRead)
             .start()?;
-        {
-            // Importing the writer's snapshot also rejects a reader pointed
-            // at a different database. SET TRANSACTION requires a literal.
-            let mut writer = self.lock_conn()?;
-            let mut snapshot = writer.client.build_transaction().read_only(true).start()?;
-            let token: String = snapshot
-                .query_one("SELECT pg_export_snapshot()", &[])?
-                .try_get(0)?;
-            if token.is_empty() || !token.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
-                return Err(bad("invalid PostgreSQL export snapshot identifier"));
-            }
-            tx.batch_execute(&format!("SET TRANSACTION SNAPSHOT '{token}'"))?;
-            snapshot.commit()?;
-        }
+        tx.batch_execute(
+            "SET LOCAL application_name='tasks-export'; SET LOCAL statement_timeout='15s';
+             SET LOCAL transaction_timeout='300s'; SET LOCAL idle_in_transaction_session_timeout='300s'",
+        )?;
+        self.import_snapshot(&mut tx)?;
 
         let pid = project.to_string();
         let meta = tx.query_one(

@@ -40,12 +40,18 @@ In the viewer use **Check pending change**. Keep the pending files and the
 original signing key until the outcome is confirmed. Never repeat an uncertain
 write with a fresh ID.
 
-Allow three database connections for the server. One holds the authority lease
-and serializes writes. Each active Markdown export opens a read-only connection,
-imports a snapshot from the writer and fetches up to eight tasks at a time.
-Writers can commit while the client reads. Exports share two transfer slots
-with attachment uploads and downloads. A stalled stream closes after 15 seconds
-without progress. The whole export has a five-minute deadline.
+Allow **four database connections** for one running server. One session
+holds the authority lease and serializes writes, including nonce admission.
+The server opens up to three read-only sessions on demand and reuses them.
+Use direct connections to the same primary database and schema. Transaction
+pooling cannot preserve the lease and session settings.
+
+Each request reads one snapshot. A Markdown export imports its snapshot from
+the writer and fetches up to eight tasks at a time. Writers can commit while
+the client reads. Exports share two transfer slots with attachment uploads
+and downloads. A stalled stream closes after 15 seconds without progress.
+The whole export has a five-minute deadline. A request that waits ten seconds
+for a read session receives a busy response.
 
 ## First installation
 
@@ -82,8 +88,9 @@ service and run `tasks-server admin revoke CREDENTIAL_UUID`.
    `tasks-server admin migrate` offline. **Never run `admin init` on an
    existing authority.** Migration takes the service lease, validates the
    identity and immutable ledgers, then installs missing schema revisions in a
-   transaction. It builds indexes and backfills search documents for existing
-   tasks. Repeating the command is safe.
+   transaction. It builds indexes, backfills search documents and counts
+   retained nonces. It installs the history comparison function without
+   rewriting existing events. Repeating the command is safe.
 4. Compare the reported UUID with the recorded value. Confirm it with
    `tasks-server admin info`. The server refuses a missing or incompatible
    schema version. Resolve any error before starting the new service.
@@ -137,3 +144,47 @@ Give the test login schema creation rights only in that database.
 Each test uses a unique schema. The suite covers upgrades, signed HTTPS
 operations, restarts, lost responses and cleanup. Never use a production
 database for these checks.
+
+### Rehearse a restore
+
+Use the local Docker engine with its default context, Python 3 and OpenSSL
+on the command path. The following commands build the release client and
+server. Adjust the executable path for Windows or a custom Cargo target.
+
+```sh
+cargo build --locked --release --bin tasks
+docker build -t tasks-server:rehearsal .
+python release/verify-postgres.py --cli target/release/tasks --image tasks-server:rehearsal
+```
+
+The [restore check](../release/verify-postgres.py) creates its own network,
+PostgreSQL 19 container, credentials and HTTPS gateway. It drops a committed
+reply, restores a custom-format dump into a second database, reconciles the
+original request, and checks the task, search results, history and downloaded
+bytes. Both server runs have a read-only filesystem. The check removes its
+containers, network and temporary credentials on exit.
+
+### Compare release builds
+
+Run the [signed workload](../benches/postgres.rs) from Linux for process
+memory readings. Use a dedicated test database with `fsync`,
+`synchronous_commit` and `full_page_writes` enabled. To compare against the
+previous implementation, build `tasks-server` from commit `03b1f6a` with
+`cargo build --release --locked --features server --bin tasks-server` in a
+separate checkout and keep its executable outside the current target folder.
+
+```sh
+export TASKS_TEST_PG_CONFIG=/absolute/path/to/test-only.cfg
+export TASKS_BENCH_REFERENCE=/absolute/path/to/previous/tasks-server
+export MALLOC_ARENA_MAX=2
+cargo bench --locked --features server --bench postgres
+```
+
+Omit `TASKS_BENCH_REFERENCE` to measure the current build alone. Each run
+seeds a new schema with 50 projects and 5,000 tasks. It times signed requests
+on loopback, checks responses and receipt counts, then starts seven list
+requests alongside a 19 MiB download and again alongside a page of 100
+revisions with 1 MiB bodies. Compare the same host, PostgreSQL settings and
+storage across several runs. Report migration time separately from startup.
+The [viewer measurements](../viewer/tool/measure.ps1) include CLI startup
+and larger catalogues.

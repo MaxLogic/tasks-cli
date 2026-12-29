@@ -98,6 +98,9 @@ impl axum::serve::Listener for TransferListener {
     type Addr = std::net::SocketAddr;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (socket, address) = axum::serve::Listener::accept(&mut self.0).await;
+        // A short final frame must not wait for the peer's delayed ACK of
+        // the preceding chunk. The stream still works if the OS declines.
+        let _ = socket.set_nodelay(true);
         (
             TransferIo {
                 socket,
@@ -531,15 +534,13 @@ async fn dispatch(
             let released = Arc::new(tokio::sync::Notify::new());
             let started = std::time::Instant::now();
             let mut sender = sender;
-            for chunk in download
-                .prefix
-                .chunks(256 * 1024)
-                .chain(download.envelope.chunks(256 * 1024))
-            {
+            let envelope = download.envelope;
+            let chunks = envelope.chunks(256 * 1024).map(|s| envelope.slice_ref(s));
+            for chunk in std::iter::once(download.prefix.into()).chain(chunks) {
                 let timeout = Duration::from_secs(600)
                     .saturating_sub(started.elapsed())
                     .min(Duration::from_secs(15));
-                let data = TransferBytes::frame(chunk.to_vec(), &transfer, &released);
+                let data = TransferBytes::frame(chunk, &transfer, &released);
                 if !matches!(
                     tokio::time::timeout(timeout, sender.send_data(data)).await,
                     Ok(Ok(()))
@@ -558,7 +559,7 @@ async fn dispatch(
             // send_data means queued, not consumed by the socket. Keep the
             // same deadlines over final buffered chunks after closing the queue.
             drop(sender);
-            drop(download);
+            drop(envelope);
             while Arc::strong_count(&transfer) > 1 {
                 let timeout = Duration::from_secs(600)
                     .saturating_sub(started.elapsed())
@@ -735,18 +736,18 @@ struct ResponseBytes {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 pub(super) struct TransferBytes {
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
     permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     released: Arc<tokio::sync::Notify>,
 }
 impl TransferBytes {
     pub(super) fn frame(
-        bytes: Vec<u8>,
+        bytes: impl Into<axum::body::Bytes>,
         permit: &Arc<tokio::sync::OwnedSemaphorePermit>,
         released: &Arc<tokio::sync::Notify>,
     ) -> axum::body::Bytes {
         axum::body::Bytes::from_owner(Self {
-            bytes,
+            bytes: bytes.into(),
             permit: Some(permit.clone()),
             released: released.clone(),
         })

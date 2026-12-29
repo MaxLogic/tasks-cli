@@ -869,3 +869,70 @@ fn replay_consumption_is_atomic_persistent_and_never_evicts_live_entries() {
         .consume_nonce(credential, "after-expiry", 1271, 1151)
         .unwrap();
 }
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn replay_usage_tracks_expiration_reuse_rollbacks_and_detects_drift() {
+    let root = tempfile::tempdir().unwrap();
+    let mut schema = Schema::new(root.path());
+    let server = schema.open();
+    let first = server.register(&registration()).unwrap();
+    let second = server.register(&registration()).unwrap();
+    let usage = |db: &mut postgres::Client| {
+        db.query(
+            "SELECT coalesce(u.entries,0),coalesce(n.actual,0) FROM replay_usage u FULL JOIN
+            (SELECT credential_id, count(*) actual FROM replay_nonces GROUP BY credential_id) n
+            USING(credential_id) ORDER BY credential_id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let count = row.get::<_, i64>(0);
+            assert_eq!(count, row.get::<_, i64>(1), "replay accounting diverged");
+            count
+        })
+        .sum::<i64>()
+    };
+    server.consume_nonce(first, "same", 1120, 1000).unwrap();
+    server.consume_nonce(first, "expire", 1120, 1000).unwrap();
+    server.consume_nonce(second, "same", 1121, 1001).unwrap();
+    assert_eq!(usage(&mut schema.0), 3);
+    schema
+        .0
+        .batch_execute("BEGIN; DELETE FROM replay_nonces")
+        .unwrap();
+    assert_eq!(usage(&mut schema.0), 0);
+    schema.0.batch_execute("ROLLBACK").unwrap();
+    assert_eq!(usage(&mut schema.0), 3);
+    // Expiration is strict. Reusing the expired nonce updates its row while
+    // deleting the other expired nonce, and preserves the other credential.
+    assert!(matches!(
+        server.consume_nonce(first, "same", 1270, 1150),
+        Err(ServiceError::Unauthorized(_))
+    ));
+    server.consume_nonce(first, "same", 1271, 1151).unwrap();
+    assert_eq!(usage(&mut schema.0), 2);
+    assert!(matches!(
+        server.consume_nonce(second, "same", 1271, 1151),
+        Err(ServiceError::Unauthorized(_))
+    ));
+    server.consume_nonce(first, "new", 1272, 1152).unwrap();
+    assert_eq!(usage(&mut schema.0), 2);
+    drop(server);
+    drop(schema.open());
+    schema
+        .0
+        .batch_execute("ALTER TABLE replay_nonces DISABLE TRIGGER count_replay_additions")
+        .unwrap();
+    assert!(authority::open(&schema.2).is_err());
+    schema
+        .0
+        .batch_execute(
+            "ALTER TABLE replay_nonces ENABLE TRIGGER count_replay_additions;
+        UPDATE replay_usage SET entries=entries+1",
+        )
+        .unwrap();
+    assert!(authority::open(&schema.2).is_err());
+    assert!(authority::migrate(&schema.2).is_err());
+}

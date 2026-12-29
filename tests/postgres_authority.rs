@@ -212,6 +212,10 @@ fn pg19_admin_upgrade_populated() {
             id.to_string()
         );
         assert_eq!(before, authority_rows(&mut schema.0));
+        assert_eq!(
+            schema.0.query_one("SELECT entries FROM replay_usage WHERE credential_id='10000000-0000-4000-8000-000000000001'", &[]).unwrap().get::<_,i64>(0),
+            1, "migration preserves and accounts for existing nonces, including revoked credentials"
+        );
     }
     assert_eq!(authority::open(&cfg).unwrap().server_id(), id);
     assert_eq!(
@@ -1037,6 +1041,24 @@ impl Hosted {
         self.call(&["viewer", "tasks", "--request-file", path.to_str().unwrap()])
     }
 
+    fn query(&self, request: serde_json::Value) -> reqwest::blocking::RequestBuilder {
+        let path = format!("/v1/projects/{FIRST}/query");
+        let body = serde_json::to_vec(&request).unwrap();
+        let headers = self
+            .signer()
+            .sign_now(&http::Method::POST, &path.parse().unwrap(), &body, None)
+            .unwrap();
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap()
+            .post(format!("http://{}{path}", self._backend.address))
+            .headers(headers)
+            .body(body)
+    }
+
     fn assert_no_project_files(&self) {
         for entry in std::fs::read_dir(self.root.path()).unwrap() {
             let path = entry.unwrap().path();
@@ -1201,6 +1223,319 @@ fn pg19_reads_filters_and_limits() {
     assert_eq!(ids(smaller.clone()), [3, 4]);
     assert_eq!(smaller["items"][1]["body"].as_str().unwrap().len(), 1000000);
     f.assert_no_project_files();
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
+    use serde_json::json;
+    let f = Hosted::new(|db| {
+        for (project, id, title, body) in [
+            (FIRST, 1i64, "z", "a\0Żółć %_\\000 FoO"),
+            (FIRST, 2, "A", "AŻółć %_\\000 foo"),
+            (FIRST, 3, "FOO", "unrelated"),
+            (SECOND, 1, "other FOO", "a\0Żółć %_\\000 foo"),
+        ] {
+            db.execute(
+                "INSERT INTO tasks VALUES ($1,$2,$3,$4,'todo',1,1,1,'P2')",
+                &[&project, &id, &title, &body.as_bytes()],
+            )
+            .unwrap();
+        }
+    });
+    let page = |request| ok(f.viewer(request))["data"].take();
+    for (needle, count) in [
+        ("A\0Ż", 1),
+        ("\0", 1),
+        ("żółć", 0),
+        ("Ż", 2),
+        (r"\000", 2),
+        ("%_", 2),
+        ("AŻ", 1),
+        ("xyz", 0),
+    ] {
+        let result = page(json!({"query":needle}));
+        assert_eq!(result["total_count"], count, "{needle:?}");
+        assert_eq!(result["items"].as_array().unwrap().len(), count);
+    }
+    let first = page(json!({"query":"fOo","sort":"title","limit":1}));
+    assert_eq!(first["total_count"], 3);
+    assert_eq!(first["items"][0]["id"], 2);
+    let next = page(
+        json!({"query":"fOo","sort":"title","limit":1,"offset":1,"snapshot":first["snapshot"]}),
+    );
+    assert_eq!(next["total_count"], 3);
+    assert_eq!(next["items"][0]["id"], 3);
+    let beyond = page(json!({"query":"fOo","sort":"title","offset":10}));
+    assert_eq!(beyond["total_count"], 3);
+    assert_eq!(beyond["items"], json!([]));
+    let literal = f.exec(&["search", r"%_\000 FOO"]);
+    assert_eq!(
+        literal["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_titles_resolve_distinct_published_references() {
+    use serde_json::json;
+    let f = Hosted::new(|db| {
+        db.batch_execute(
+            "INSERT INTO project VALUES ('40000000-0000-4000-8000-000000000003','',1,2,'HID'),
+                                      ('40000000-0000-4000-8000-000000000004','',1,2,'CAT');
+             INSERT INTO projects SELECT project_id,'Visible' FROM project WHERE project_key='CAT';
+             INSERT INTO tasks SELECT project_id,1,project_key,'','todo',1,1,1,'P2' FROM project",
+        )
+        .unwrap();
+    });
+    let query = |refs: serde_json::Value| f.query(json!({"operation":"titles","references":refs}));
+    assert_eq!(
+        send(
+            query(json!([
+                "BET-9", "CAT-002", "bet-1", "t-01", "HID-1", "1", "ALP-1", "BET-1", "ZZZ-1"
+            ])),
+            200
+        ),
+        json!({"known_keys":["BET","CAT"],"titles":[
+            {"id":1,"key":null,"title":"ALP"},
+            {"id":1,"key":"BET","title":"BET"}
+        ]})
+    );
+    assert_eq!(
+        send(query(json!(vec!["BET-1"; 500])), 200)["titles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    send(query(json!(vec!["BET-1"; 501])), 400);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_blocked_search_does_not_hold_the_writer_or_mix_versions() {
+    use http::Method;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut f = Hosted::new(|_| {});
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    send(
+        f.mutation(
+            Method::POST,
+            &path,
+            &json!({"title":"match","body":"body","status":"todo"}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    let read = || f.query(json!({"operation":"search","text":"match","ranked":true}));
+    let search = read();
+    let after = read();
+    let edit = f.mutation(
+        Method::PATCH,
+        &format!("{path}/1"),
+        &json!({"task_ref":"1","expect_version":1,"changes":{"status":"in-progress"}}),
+        Uuid::new_v4(),
+    );
+    // Delay the second read statement, after the project snapshot was taken.
+    // The edit leaves the indexed title and body alone.
+    f.schema
+        .0
+        .batch_execute("BEGIN; LOCK TABLE task_search IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let slow = std::thread::spawn(move || send(search, 200));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.scalar("SELECT count(*) FROM pg_locks WHERE relation='task_search'::regclass
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND NOT granted")==0 {
+        assert!(Instant::now()<deadline,"no blocked reader");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (notify, done) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let reply = send(edit, 200);
+        notify.send(()).unwrap();
+        reply
+    });
+    let completed = done.recv_timeout(Duration::from_secs(4));
+    f.schema.0.batch_execute("COMMIT").unwrap();
+    let previous = slow.join().unwrap();
+    let updated = writer.join().unwrap();
+    completed.expect("writer waited for a blocked search");
+    assert_eq!(updated["output"]["data"]["version"], 2);
+    let row = &previous["output"]["data"]["items"][0];
+    assert_eq!(row["status"], "todo");
+    assert_eq!(row["version"], 1);
+    let next = send(after, 200);
+    let row = &next["output"]["data"]["items"][0];
+    assert_eq!(row["version"], 2);
+    assert_eq!(row["status"], "in-progress");
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_lost_reader_fails_one_request_and_returns_capacity() {
+    use serde_json::json;
+    let mut f = Hosted::new(|_| {});
+    let body = f.root.path().join("body.md");
+    std::fs::write(&body, "body").unwrap();
+    f.exec(&[
+        "create",
+        "--title",
+        "original",
+        "--body-file",
+        body.to_str().unwrap(),
+    ]);
+    f.exec(&["update", "1", "--expect-version", "1", "--title", "second"]);
+    // Break only the reader that runs our disposable schema's history query.
+    // Repeat beyond the slot count so leaking even one slot per error is observable.
+    f.schema
+        .0
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION task_history_changes(prior_text text, current_text text)
+         RETURNS text[] LANGUAGE plpgsql STRICT AS $$
+         BEGIN
+           IF current_setting('application_name') = 'tasks-reader' THEN
+             PERFORM pg_terminate_backend(pg_backend_pid());
+           END IF;
+           RETURN ARRAY[]::text[];
+         END $$",
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let error = send(f.query(json!({"operation":"history","id":"1"})), 500);
+        assert_eq!(error["error"]["code"], "storage");
+    }
+    assert_eq!(
+        f.exec(&["update", "1", "--expect-version", "2", "--title", "third"])["version"],
+        3
+    );
+    assert_eq!(f.exec(&["show", "1"])["title"], "third");
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 3);
+    assert_eq!(f.scalar("SELECT count(*) FROM mutation_receipts"), 3);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_history_upgrade_and_sql_comparison() {
+    let temp = support::temp::TempDir::new();
+    let mut schema = Schema::new(temp.path());
+    // Simulate the last version without the comparison helper.
+    schema
+        .0
+        .batch_execute(
+            "DROP FUNCTION IF EXISTS task_history_changes(text,text);
+         UPDATE tasks_schema SET version=4",
+        )
+        .unwrap();
+    authority::migrate(&schema.2).unwrap();
+    let exists = "SELECT to_regprocedure('task_history_changes(text,text)') IS NOT NULL";
+    assert!(
+        schema.0.query_one(exists, &[]).unwrap().get::<_, bool>(0),
+        "migration did not install the compact history comparison"
+    );
+    let mut diff = |a: &str, b: &str| {
+        schema
+            .0
+            .query_one("SELECT task_history_changes($1,$2)", &[&a, &b])
+            .unwrap()
+            .get::<_, Option<Vec<String>>>(0)
+    };
+    let before = r#"{"version":1,"title":"Title","body":"A","priority":null,"labels":[],"deps":[2],"attachments":[{"id":1,"size":4}]}"#;
+    let after = r#"{"version":2,"title":"New","body":"B","priority":"P2","status":"done","labels":["a"],"deps":[],"attachments":[{"size":4,"id":1}]}"#;
+    assert_eq!(
+        diff(before, after).unwrap(),
+        ["title", "body", "labels", "deps"]
+    );
+    assert_eq!(diff(after, after).unwrap(), Vec::<String>::new());
+    for raw in ["legacy", "null", "[]", r#"{"body":"a\u0000b"}"#] {
+        assert_eq!(diff(raw, after), None);
+        assert_eq!(diff(before, raw), None);
+    }
+    schema
+        .0
+        .batch_execute("DROP FUNCTION task_history_changes(text,text)")
+        .unwrap();
+    assert!(
+        authority::open(&schema.2).is_err(),
+        "partial restore must fail closed"
+    );
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_history_does_not_block_admission_or_lose_the_predecessor() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut f = Hosted::new(|db| {
+        db.execute(
+            "INSERT INTO tasks VALUES ($1,1,'task','body','todo',4,1,1,'P2')",
+            &[&FIRST],
+        )
+        .unwrap();
+        for (i, snapshot) in [
+            "legacy text",
+            r#"{"title":"t","body":"a\u0000b","status":"todo"}"#,
+            r#"{"title":"changed","body":"a\u0000c","status":"todo","labels":["new"]}"#,
+            r#"{"title":"changed","body":"a\u0000c","status":"done","labels":["new"]}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO events VALUES ($1,$2,1,'task','update',$2,1,$3,NULL)",
+                &[&FIRST, &((i + 1) as i64), snapshot],
+            )
+            .unwrap();
+        }
+    });
+    let history = f.query(json!({"operation":"history","id":"ALP-001","limit":3}));
+    let list = f.query(json!({"operation":"list"}));
+    f.schema
+        .0
+        .batch_execute("BEGIN; LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let slow = std::thread::spawn(move || send(history, 200));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.scalar("SELECT count(*) FROM pg_locks WHERE relation='events'::regclass
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND NOT granted")==0 {
+        assert!(Instant::now()<deadline,"no blocked history reader");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (notify, done) = std::sync::mpsc::channel();
+    let fast = std::thread::spawn(move || {
+        let reply = send(list, 200);
+        notify.send(()).unwrap();
+        reply
+    });
+    let completed = done.recv_timeout(Duration::from_secs(4));
+    f.schema.0.batch_execute("COMMIT").unwrap();
+    let page = slow.join().unwrap()["output"]["data"].take();
+    let listed = fast.join().unwrap();
+    completed.expect("admission waited for a blocked history query");
+    assert_eq!(listed["output"]["data"]["items"][0]["title"], "task");
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["next_after"], 3);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| i.get("snapshot").is_none()));
+    assert!(items[0].get("changed_fields").is_none());
+    assert!(items[1].get("changed_fields").is_none());
+    assert_eq!(items[2]["changed_fields"], json!(["title", "body"]));
+    let next = f.exec(&["history", "1", "--after", "3"]);
+    assert_eq!(next["has_more"], false);
+    assert_eq!(next["items"][0]["changed_fields"], json!(["status"]));
+    let selected = f.exec(&["history", "1", "--event", "3"]);
+    assert_eq!(selected["items"][0]["snapshot"]["body"], "a\0c");
+    assert_eq!(
+        selected["items"][0]["changed_fields"],
+        items[2]["changed_fields"]
+    );
 }
 
 #[test]
@@ -1558,6 +1893,13 @@ fn pg19_export() {
         markdown.find("### ALP-020 ").unwrap() < markdown.find("## done\n\n### ALP-002 ").unwrap()
     );
     f.wait_for_reader_close();
+    let pooled = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+        AND usename=current_user AND application_name IN ('tasks-reader','tasks-export')";
+    assert_eq!(
+        f.scalar(pooled),
+        1,
+        "a completed export should return one reader"
+    );
     let mut held = [f.export(), f.export()];
     for paused in &mut held {
         paused.read_exact(&mut [0u8; 1000]).unwrap();
@@ -1565,6 +1907,11 @@ fn pg19_export() {
     assert_eq!(f.readers(), 2);
     assert_eq!(f.export().status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(f.exec(&["show", "20"])["version"], 2);
+    assert_eq!(
+        f.scalar(pooled),
+        3,
+        "two exports leave a slot for interactive reads"
+    );
     drop(held);
     f.wait_for_reader_close();
     for _ in 0..3 {
@@ -1575,6 +1922,11 @@ fn pg19_export() {
         f.wait_for_reader_close();
     }
     assert_eq!(f.exec(&["show", "20"])["title"], "after-edit");
+    assert_eq!(
+        f.scalar(&format!("{pooled} AND state='idle' AND xact_start IS NULL")),
+        3,
+        "reuse the sessions without retaining snapshots or locks"
+    );
 
     // A client keeps TCP open without draining the response. Waiting for
     // the sender's queue alone cannot release bytes held by a blocked socket.

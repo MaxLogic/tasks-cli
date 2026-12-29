@@ -5,7 +5,7 @@ use postgres::{Client, GenericClient, Transaction};
 use std::path::Path;
 use uuid::Uuid;
 
-const CURRENT: i32 = 3;
+const CURRENT: i32 = 5;
 
 pub fn initialize(file: &Path) -> Result<Uuid> {
     let mut db = connect(file)?;
@@ -76,7 +76,24 @@ pub(super) fn check(db: &mut Client) -> Result<Uuid> {
     }
     validate_layout(db)?;
     validate_indexes(db)?;
+    validate_replays(db)?;
+    validate_history(db)?;
     identity(db)
+}
+
+fn validate_history(db: &mut impl GenericClient) -> Result<()> {
+    let installed: bool = db
+        .query_one(
+            "SELECT to_regprocedure('task_history_changes(text,text)') IS NOT NULL",
+            &[],
+        )?
+        .try_get(0)?;
+    if !installed {
+        return Err(bad(
+            "missing task history function; verify the PostgreSQL restore",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_indexes(db: &mut impl GenericClient) -> Result<()> {
@@ -107,6 +124,30 @@ fn validate_indexes(db: &mut impl GenericClient) -> Result<()> {
     if !search {
         return Err(bad(
             "incomplete search index or trigger; verify the PostgreSQL restore",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replays(db: &mut impl GenericClient) -> Result<()> {
+    // Refuse to serve a partial restore or mismatched replay accounting.
+    let valid: bool = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM pg_trigger
+            WHERE tgrelid='replay_nonces'::regclass AND tgenabled IN ('O','A')
+            AND tgname IN ('count_replay_additions','count_replay_deletions',
+                           'count_replay_reset','keep_replay_owner')) = 4
+         AND NOT EXISTS (
+            SELECT FROM replay_usage FULL JOIN (
+                SELECT credential_id, count(*) actual FROM replay_nonces GROUP BY credential_id
+            ) n USING(credential_id) WHERE entries IS DISTINCT FROM actual
+         )",
+            &[],
+        )?
+        .get(0);
+    if !valid {
+        return Err(bad(
+            "inconsistent PostgreSQL replay counts or triggers; verify the restore",
         ));
     }
     Ok(())
@@ -168,6 +209,14 @@ pub(super) fn upgrade(tx: &mut Transaction<'_>) -> Result<Uuid> {
         tx.batch_execute("SET LOCAL statement_timeout = 0")?;
         tx.batch_execute(include_str!("search.sql"))?;
     }
+    if version.unwrap_or(0) < 4 {
+        tx.batch_execute(include_str!("replay.sql"))?;
+    }
+    if version.unwrap_or(0) < 5 {
+        tx.batch_execute(include_str!("history.sql"))?;
+    }
     validate_indexes(tx)?;
+    validate_replays(tx)?;
+    validate_history(tx)?;
     Ok(id)
 }

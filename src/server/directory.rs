@@ -11,7 +11,7 @@ use crate::{
     AppError,
 };
 use http::{Method, Uri};
-use postgres::Transaction;
+use postgres::{types::Type, Transaction};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -21,7 +21,7 @@ fn output(data: Value, text: String) -> Result<Value> {
     Ok(reply)
 }
 
-fn projects(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
+fn projects(db: &Authority, uri: &Uri) -> Result<Value> {
     let key = uri
         .query()
         .map(|q| {
@@ -32,8 +32,7 @@ fn projects(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
         .transpose()?;
     // Aggregate tasks per project before joining the directory view so
     // archived-watermark subqueries execute once per project, not per task row.
-    let stmt = pg.cached_query(
-        "directory_projects",
+    let rows = db.read_rows(
         "WITH task_counts AS (
            SELECT project_id,
                   count(*) AS total,
@@ -48,8 +47,8 @@ fn projects(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
          WHERE $1::text IS NULL OR d.project_key = $1
          ORDER BY d.project_key, d.name, d.project_id
          LIMIT 10001",
+        &[(&key, Type::TEXT)],
     )?;
-    let rows = pg.client.query(&stmt, &[&key])?;
     if rows.len() > 10000 {
         return Err(AppError::ResponseLimit(
             "directory exceeds 10000 projects; select a key".into(),
@@ -79,7 +78,7 @@ fn projects(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
     output(json!({"command":"projects","items":items}), text)
 }
 
-fn report(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
+fn report(db: &Authority, uri: &Uri) -> Result<Value> {
     let mut args = std::collections::HashMap::new();
     for pair in uri
         .query()
@@ -111,9 +110,10 @@ fn report(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
         ));
     }
     let n = limit + 1;
-    let changes_stmt = pg.cached_query(
-        "report_changes",
-        "SELECT c.project_id, c.name, p.project_key, t.id, t.title,
+    let (changes, decisions) = db.reader()?.run(|reader| {
+        let mut tx = reader.transaction()?;
+        let changes = tx.query_typed(
+            "SELECT c.project_id, c.name, p.project_key, t.id, t.title,
                 e.event_id, e.resulting_version, e.created_ms, e.operation
          FROM events e
          JOIN tasks t ON (t.project_id, t.id) = (e.project_id, e.task_id)
@@ -122,10 +122,10 @@ fn report(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
          WHERE e.created_ms >= (extract(epoch from now())*1000)::bigint - $1::bigint*3600000
          ORDER BY e.created_ms DESC, e.project_id, e.event_id DESC
          LIMIT $2 OFFSET $3",
-    )?;
-    let decisions_stmt = pg.cached_query(
-        "report_decisions",
-        "WITH dir AS MATERIALIZED (
+            &[(&hours, Type::INT8), (&n, Type::INT8), (&start, Type::INT8)],
+        )?;
+        let decisions = tx.query_typed(
+            "WITH dir AS MATERIALIZED (
            SELECT project_id, name, project_key FROM directory WHERE NOT archived
          )
          SELECT d.project_id, d.name, d.project_key, t.id, t.title, t.status
@@ -135,11 +135,11 @@ fn report(pg: &mut PgConn, uri: &Uri) -> Result<Value> {
          WHERE l.label = 'needs-human' AND t.status NOT IN ('done','cancelled')
          ORDER BY t.priority, t.updated_ms, d.project_id, t.id
          LIMIT $1 OFFSET $2",
-    )?;
-    let mut tx = pg.client.build_transaction().read_only(true).start()?;
-    let changes = tx.query(&changes_stmt, &[&hours, &n, &start])?;
-    let decisions = tx.query(&decisions_stmt, &[&n, &decisions_start])?;
-    tx.commit()?;
+            &[(&n, Type::INT8), (&decisions_start, Type::INT8)],
+        )?;
+        tx.commit()?;
+        Ok((changes, decisions))
+    })?;
     let mut data = json!({"command":"report","hours":hours});
     let mut text = String::new();
     for (name, heading, rows, offset) in [
@@ -347,15 +347,16 @@ pub(super) fn handle(
     uri: &Uri,
     bytes: &[u8],
 ) -> std::result::Result<ReceiptResponse, ServiceError> {
-    let mut pg = db.lock_conn()?;
     match (method.as_str(), uri.path()) {
-        ("GET", "/v1/directory") => api::response(projects(&mut pg, uri)),
-        ("GET", "/v1/report") => api::response(report(&mut pg, uri)),
+        ("GET", "/v1/directory") => api::response(projects(db, uri)),
+        ("GET", "/v1/report") => api::response(report(db, uri)),
         ("GET", path) if path.starts_with("/v1/links/") && uri.query().is_none() => {
+            let mut pg = db.lock_conn()?;
             api::response(links(&mut pg, &path[10..]))
         }
         ("POST", "/v1/links") if uri.query().is_none() => {
             let id = api::identity(auth, method, uri)?;
+            let mut pg = db.lock_conn()?;
             let mut tx = pg.client.transaction()?;
             let reply = match write(&mut tx, id, bytes) {
                 Ok(r) => r,

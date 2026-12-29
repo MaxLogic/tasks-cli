@@ -5,7 +5,7 @@ use super::{
     Result,
 };
 use crate::{output::CommandPayload, server::postgres::validation::validate_limit, AppError};
-use postgres::{types::Type, Client};
+use postgres::{types::Type, Transaction};
 
 const RANKED: &str = r#"
 WITH input AS MATERIALIZED (
@@ -58,7 +58,7 @@ pub(super) struct Search {
 impl Search {
     pub(super) fn page(
         self,
-        db: &mut Client,
+        db: &mut Transaction<'_>,
         pid: &str,
         key: Option<&str>,
     ) -> Result<CommandPayload> {

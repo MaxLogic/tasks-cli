@@ -115,7 +115,7 @@ fn prepare(
 pub(crate) struct Download {
     pub metadata: frame::DownloadMetadata,
     pub prefix: Vec<u8>,
-    pub envelope: Vec<u8>,
+    pub envelope: axum::body::Bytes,
 }
 
 pub(crate) fn download(server: &OwnedServer, uri: &Uri) -> Result<Download, AppError> {

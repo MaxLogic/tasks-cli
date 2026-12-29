@@ -1,6 +1,8 @@
 //! PostgreSQL owns all hosted reads and mutations. The leased session
 //! serializes changes. Export readers import its snapshot for bounded streaming.
 mod export;
+mod history;
+mod readers;
 mod reads;
 mod schema;
 mod search;
@@ -13,22 +15,19 @@ use super::{
 };
 use crate::{
     attachment::frame,
-    model::{
-        render_keyed_task_id, AttachmentRecord, AttachmentSummary, Attribution, HistoryEvent,
-        MetadataEvent, Pagination,
-    },
-    output::CommandPayload,
+    model::{render_keyed_task_id, AttachmentRecord, AttachmentSummary},
     remote::protocol::{TitleMatch, TitlesResult},
     viewer::ProjectStats,
     AppError,
 };
 use postgres::{types::Type, Client, NoTls, Statement, Transaction};
+pub(super) use readers::Reader;
 pub use schema::{initialize, migrate};
 use serde_json::{json, Value as JsonValue};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::{Mutex, MutexGuard, RwLock},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
 };
 use uuid::Uuid;
 pub(super) use writes::commit_write;
@@ -52,15 +51,8 @@ impl From<postgres::Error> for AppError {
     }
 }
 
-const HISTORY_FIELDS: [&str; 7] = [
-    "title",
-    "body",
-    "status",
-    "priority",
-    "labels",
-    "deps",
-    "attachments",
-];
+// All CTEs see the pre-delete snapshot. Subtract just the expired range
+// (including a matching nonce being reused), without scanning all live nonces.
 const CONSUME_NONCE_SQL: &str = "
 WITH pruned AS (
   DELETE FROM replay_nonces
@@ -69,11 +61,18 @@ WITH pruned AS (
 cred AS (
   SELECT 1 AS ok FROM credentials WHERE credential_id = $1 AND revoked = 0 FOR SHARE
 ),
+occupied AS (
+  SELECT coalesce(sum(entries),0)::bigint AS total,
+         coalesce(max(entries) FILTER (WHERE credential_id=$1),0) AS per_cred
+  FROM replay_usage
+),
+expired AS (
+  SELECT count(*) AS total, count(*) FILTER (WHERE credential_id=$1) AS per_cred
+  FROM replay_nonces WHERE expires<$4
+),
 counts AS (
-  SELECT
-    count(*) FILTER (WHERE expires >= $4) AS total,
-    count(*) FILTER (WHERE expires >= $4 AND credential_id = $1) AS per_cred
-  FROM replay_nonces
+  SELECT occupied.total-expired.total AS total, occupied.per_cred-expired.per_cred AS per_cred
+  FROM occupied, expired
 ),
 ins AS (
   INSERT INTO replay_nonces(credential_id, nonce, expires)
@@ -113,6 +112,16 @@ impl PgConn {
         })
     }
 
+    fn admission_error(&mut self, error: postgres::Error) -> ServiceError {
+        // The synchronous driver can return a FATAL response before is_closed()
+        // reflects the disconnect. Probe only after a failed admission query.
+        // Never repeat the query or dispatch a request with an uncertain nonce.
+        if self.client.is_closed() || self.client.check_connection().is_err() {
+            lease_lost();
+        }
+        error.into()
+    }
+
     pub(super) fn cached_query(&mut self, key: &'static str, sql: &str) -> Result<Statement> {
         if let Some(stmt) = self.queries.get(key) {
             return Ok(stmt.clone());
@@ -124,11 +133,20 @@ impl PgConn {
 }
 
 pub struct Authority {
-    export_config: zeroize::Zeroizing<String>,
+    config: zeroize::Zeroizing<String>,
+    server_id: Uuid,
+    readers: Arc<readers::Readers>,
     conn: Mutex<PgConn>,
     snapshot_epoch: String,
     credentials: RwLock<HashMap<Uuid, Registration>>,
     catalog: RwLock<HashSet<Uuid>>,
+}
+
+fn lease_lost() -> ! {
+    // Let the supervisor reacquire the lease and reload current credentials
+    // and the project catalogue. Never reconnect under the old identity.
+    eprintln!("PostgreSQL session closed; restart required");
+    std::process::exit(5);
 }
 
 impl Authority {
@@ -138,10 +156,7 @@ impl Authority {
             .lock()
             .map_err(|_| bad("authority connection unavailable"))?;
         if guard.client.is_closed() {
-            // The session lease is gone. Let the supervisor reacquire it and
-            // reload current credentials and project catalogue on restart.
-            eprintln!("PostgreSQL session closed; restart required");
-            std::process::exit(5);
+            lease_lost();
         }
         Ok(guard)
     }
@@ -216,8 +231,8 @@ fn leased_session(config: &str) -> Result<Client> {
 /// Startup validates an already initialized authority. Only the identity,
 /// published UUIDs and active registrations are retained between requests.
 pub fn open(file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
-    let export_config = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
-    let mut db = leased_session(&export_config)?;
+    let config = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
+    let mut db = leased_session(&config)?;
     let id = schema::check(&mut db)?;
     let mut catalog = HashSet::new();
     for row in db.query("SELECT project_id FROM projects", &[])? {
@@ -235,7 +250,9 @@ pub fn open(file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
     Ok(OwnedServer {
         id,
         pg: Authority {
-            export_config,
+            config,
+            server_id: id,
+            readers: Arc::new(readers::Readers::new()),
             conn: Mutex::new(PgConn::new(db)?),
             // Cursors survive ordinary requests but never an authority restart.
             snapshot_epoch: Uuid::new_v4().to_string(),
@@ -266,7 +283,8 @@ impl Authority {
         )?;
         let row = pg
             .client
-            .query_opt(&stmt, &[&id.to_string()])?
+            .query_opt(&stmt, &[&id.to_string()])
+            .map_err(|error| pg.admission_error(error))?
             .ok_or(ServiceError::Unauthorized("unknown or revoked credential"))?;
         let reg = registration(&row)?;
         if let Ok(mut map) = self.credentials.write() {
@@ -288,7 +306,8 @@ impl Authority {
         let stmt = pg.consume_stmt.clone();
         let row = pg
             .client
-            .query_one(&stmt, &[&id_str, &nonce, &expires, &cutoff])?;
+            .query_one(&stmt, &[&id_str, &nonce, &expires, &cutoff])
+            .map_err(|error| pg.admission_error(error))?;
         let active: bool = row.get(0);
         let full: bool = row.get(1);
         let inserted: bool = row.get(2);
@@ -367,9 +386,8 @@ impl Authority {
     }
 
     pub(super) fn projects_page(&self, after: &str, limit: usize) -> Result<JsonValue> {
-        let mut pg = self.lock_conn()?;
-        let stmt = pg.cached_query(
-            "projects_page",
+        let fetch = (limit + 1) as i64;
+        let mut rows = self.read_rows(
             "WITH page AS (
                SELECT c.project_id, c.name, p.project_key
                FROM projects c
@@ -391,9 +409,8 @@ impl Authority {
              FROM page
              LEFT JOIN task_counts tc USING (project_id)
              ORDER BY page.project_id",
+            &[(&after, Type::TEXT), (&fetch, Type::INT8)],
         )?;
-        let fetch = (limit + 1) as i64;
-        let mut rows = pg.client.query(&stmt, &[&after, &fetch])?;
         let has_more = rows.len() > limit;
         if has_more {
             rows.pop();
@@ -449,9 +466,7 @@ impl Authority {
     }
 
     pub(super) fn viewer_projects_snapshots(&self) -> Result<Vec<ViewerProjectSnapshot>> {
-        let mut pg = self.lock_conn()?;
-        let stmt = pg.cached_query(
-            "viewer_projects_snapshots",
+        let rows = self.read_rows(
             "WITH task_stats AS (
                SELECT project_id,
                       count(*) AS total,
@@ -486,8 +501,8 @@ impl Authority {
              ) a ON true
              ORDER BY c.project_id
              LIMIT 10001",
+            &[],
         )?;
-        let rows = pg.client.query(&stmt, &[])?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let project_id: String = row.get(0);
@@ -533,98 +548,62 @@ impl Authority {
                 "title lookup accepts at most 500 references",
             ));
         }
-        let own_id = own_project.to_string();
-        let mut pg = self.lock_conn()?;
-        let own_key_stmt = pg.cached_query(
-            "project_key_by_id",
-            "SELECT project_key FROM project WHERE project_id = $1",
-        )?;
-        let own_key: Option<String> = pg
-            .client
-            .query_opt(&own_key_stmt, &[&own_id])?
-            .and_then(|r| r.get(0));
-
-        let mut by_slot = BTreeMap::<Option<String>, Vec<i64>>::new();
-        for reference in references {
-            let reference =
-                crate::model::parse_task_ref(&reference).map_err(AppError::validation)?;
+        let mut keys = Vec::with_capacity(references.len());
+        let mut ids = Vec::with_capacity(references.len());
+        for raw in references {
+            let reference = crate::model::parse_task_ref(&raw).map_err(AppError::validation)?;
             if reference.id == 0 || reference.id > i64::MAX as u64 {
                 return Err(AppError::validation("invalid title lookup ID"));
             }
-            let key = reference
-                .key
-                .filter(|k| Some(k.as_str()) != own_key.as_deref());
-            by_slot.entry(key).or_default().push(reference.id as i64);
+            keys.push(reference.key);
+            ids.push(reference.id as i64);
         }
 
-        const BUDGET: u64 = 4 * 1024 * 1024;
-        let mut used: u64 = 0;
-        let mut titles = HashMap::<(Option<String>, u64), String>::new();
+        // Resolve the whole batch in one snapshot, including known projects
+        // with no matching task. Bare IDs and the project's own key coincide.
+        let rows = self.read_rows(
+            r#"WITH targets AS (
+                     SELECT DISTINCT CASE WHEN r.key IS NULL THEN $1 ELSE p.project_id END pid,
+                                     r.id
+                     FROM unnest($2, $3) AS r(key,id)
+                     LEFT JOIN project p ON p.project_key=r.key
+                   )
+                   SELECT CASE WHEN x.pid<>$1 THEN p.project_key END COLLATE "C" AS foreign_key,
+                          x.id, t.title
+                   FROM targets x JOIN projects c ON c.project_id=x.pid
+                   JOIN project p ON p.project_id=x.pid
+                   LEFT JOIN tasks t ON t.project_id=x.pid AND t.id=x.id
+                   ORDER BY foreign_key NULLS FIRST, x.id"#,
+            &[
+                (&own_project.to_string(), Type::TEXT),
+                (&keys, Type::TEXT_ARRAY),
+                (&ids, Type::INT8_ARRAY),
+            ],
+        )?;
         let mut known_keys = Vec::new();
-
-        if let Some(ids) = by_slot.get(&None) {
-            let stmt = pg.cached_query(
-                "titles_own",
-                "SELECT id, title FROM tasks WHERE project_id = $1 AND id = ANY($2)",
-            )?;
-            for row in pg.client.query(&stmt, &[&own_id, ids])? {
-                let id = row.get::<_, i64>(0) as u64;
-                let title: String = row.get(1);
-                used = used.saturating_add(title.len() as u64);
-                if used > BUDGET {
+        let mut titles = Vec::with_capacity(rows.len());
+        let mut used = 0;
+        for row in rows {
+            let key: Option<String> = row.try_get(0)?;
+            if let Some(ref k) = key {
+                if known_keys.last() != Some(k) {
+                    known_keys.push(k.clone());
+                }
+            }
+            if let Some(title) = row.try_get::<_, Option<String>>(2)? {
+                used += title.len();
+                if used > 4 * 1024 * 1024 {
                     return Err(AppError::ResponseLimit(
                         "title lookup exceeds the response budget; request fewer references".into(),
                     ));
                 }
-                titles.insert((None, id), title);
+                titles.push(TitleMatch {
+                    key,
+                    id: row.try_get::<_, i64>(1)? as u64,
+                    title,
+                });
             }
         }
-
-        let foreign_keys: Vec<String> = by_slot.keys().filter_map(|k| k.clone()).collect();
-        if !foreign_keys.is_empty() {
-            let resolve_stmt = pg.cached_query(
-                "foreign_projects_by_key",
-                "SELECT p.project_key, p.project_id
-                 FROM project p JOIN projects c USING (project_id)
-                 WHERE p.project_key = ANY($1)
-                 ORDER BY p.project_key",
-            )?;
-            let resolved: Vec<(String, String)> = pg
-                .client
-                .query(&resolve_stmt, &[&foreign_keys])?
-                .into_iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect();
-            let title_stmt = pg.cached_query(
-                "titles_own",
-                "SELECT id, title FROM tasks WHERE project_id = $1 AND id = ANY($2)",
-            )?;
-            for (key, pid) in resolved {
-                let key_opt = Some(key.clone());
-                let Some(ids) = by_slot.get(&key_opt) else {
-                    continue;
-                };
-                for row in pg.client.query(&title_stmt, &[&pid, ids])? {
-                    let id = row.get::<_, i64>(0) as u64;
-                    let title: String = row.get(1);
-                    used = used.saturating_add(title.len() as u64);
-                    if used > BUDGET {
-                        return Err(AppError::ResponseLimit(
-                            "title lookup exceeds the response budget; request fewer references"
-                                .into(),
-                        ));
-                    }
-                    titles.insert((key_opt.clone(), id), title);
-                }
-                known_keys.push(key);
-            }
-        }
-
-        let mut titles = titles
-            .into_iter()
-            .map(|((key, id), title)| TitleMatch { key, id, title })
-            .collect::<Vec<_>>();
-        titles.sort_by(|a, b| (&a.key, a.id).cmp(&(&b.key, b.id)));
         Ok(TitlesResult { titles, known_keys })
     }
 
@@ -659,226 +638,6 @@ impl Authority {
         })
     }
 
-    pub(super) fn history(
-        &self,
-        project: Uuid,
-        raw_id: &str,
-        after: Option<u64>,
-        limit: usize,
-        event: Option<u64>,
-    ) -> Result<(Option<String>, CommandPayload)> {
-        let pid = project.to_string();
-        let mut pg = self.lock_conn()?;
-        let key_stmt = pg.cached_query(
-            "project_key_by_id",
-            "SELECT project_key FROM project WHERE project_id = $1",
-        )?;
-        let project_key: Option<String> = pg
-            .client
-            .query_opt(&key_stmt, &[&pid])?
-            .and_then(|r| r.get(0));
-        let task_id =
-            Self::resolve_ref_pg(&mut pg.client, project, project_key.as_deref(), raw_id)?;
-        let display_id = render_keyed_task_id(project_key.as_deref(), task_id);
-
-        if let Some(event_id) = event {
-            let stmt = pg.cached_query(
-                "history_event",
-                "SELECT e.event_id, e.task_id, e.entity_type, e.operation, e.resulting_version,
-                        e.created_ms, e.snapshot_json, e.attribution_json,
-                        (SELECT p.snapshot_json FROM events p
-                         WHERE p.project_id = e.project_id AND p.task_id = e.task_id
-                           AND p.entity_type = 'task' AND p.event_id < e.event_id
-                         ORDER BY p.event_id DESC LIMIT 1) AS ps
-                 FROM events e
-                 WHERE e.project_id = $1 AND e.event_id = $2 AND e.task_id = $3 AND e.entity_type = 'task'
-                 LIMIT 1",
-            )?;
-            let ev_i64 = i64::try_from(event_id)
-                .map_err(|_| AppError::Validation("event ID exceeds supported range".into()))?;
-            let row = pg
-                .client
-                .query_opt(&stmt, &[&pid, &ev_i64, &(task_id as i64)])?
-                .ok_or_else(|| {
-                    AppError::NotFound(format!(
-                        "event {event_id} not found for task {display_id} in project {project}; run tasks history --project {project} to list events"
-                    ))
-                })?;
-            let mut item = pg_history_event(&row, true)?;
-            if item.snapshot_json.is_none() {
-                item.snapshot_json = Some(row.get::<_, String>(6));
-            }
-            return Ok((
-                project_key,
-                CommandPayload::History {
-                    id: task_id,
-                    display_id,
-                    items: vec![item],
-                    has_more: false,
-                    next_after: None,
-                },
-            ));
-        }
-
-        if !(1..=100).contains(&limit) {
-            return Err(AppError::Validation(format!(
-                "invalid limit {limit}: the list limit must be between 1 and 100; pass --limit with a value in that range"
-            )));
-        }
-        let after_i64 = i64::try_from(after.unwrap_or(0))
-            .map_err(|_| AppError::Validation("history cursor exceeds supported range".into()))?;
-        let fetch = (limit + 1) as i64;
-        let stmt = pg.cached_query(
-            "history_page_v2",
-            "SELECT event_id, task_id, entity_type, operation, resulting_version,
-                    created_ms, snapshot_json, attribution_json
-             FROM events
-             WHERE project_id = $1 AND task_id = $2 AND event_id > $3
-             ORDER BY event_id ASC LIMIT $4",
-        )?;
-        let rows = pg
-            .client
-            .query(&stmt, &[&pid, &(task_id as i64), &after_i64, &fetch])?;
-        let has_more = rows.len() > limit;
-        let page_len = rows.len().min(limit);
-        let mut prev_snapshot: Option<String> = if let Some(first) = rows.first() {
-            let first_id: i64 = first.get(0);
-            let prev_stmt = pg.cached_query(
-                "history_prev_snapshot",
-                "SELECT snapshot_json FROM events
-                 WHERE project_id = $1 AND task_id = $2 AND entity_type = 'task' AND event_id < $3
-                 ORDER BY event_id DESC LIMIT 1",
-            )?;
-            pg.client
-                .query_opt(&prev_stmt, &[&pid, &(task_id as i64), &first_id])?
-                .map(|r| r.get(0))
-        } else {
-            None
-        };
-        let mut items = Vec::with_capacity(page_len);
-        for row in rows.iter().take(page_len) {
-            let snapshot_text: &str = row.get(6);
-            let entity_type: String = row.get(2);
-            let attribution_text: Option<&str> = row.get(7);
-            let attribution = attribution_text.map(serde_json::from_str).transpose()?;
-            let changed_fields = compute_changed_fields(snapshot_text, prev_snapshot.as_deref());
-            if entity_type == "task" {
-                prev_snapshot = Some(snapshot_text.to_owned());
-            }
-            items.push(HistoryEvent {
-                event_id: row.get::<_, i64>(0) as u64,
-                task_id: row.get::<_, Option<i64>>(1).map(|v| v as u64),
-                entity_type,
-                operation: row.get(3),
-                resulting_version: row.get(4),
-                created_ms: row.get(5),
-                attribution,
-                changed_fields,
-                snapshot_json: None,
-            });
-        }
-        let next_after = items.last().map(|r| r.event_id);
-        Ok((
-            project_key,
-            CommandPayload::History {
-                id: task_id,
-                display_id,
-                items,
-                has_more,
-                next_after,
-            },
-        ))
-    }
-
-    pub(super) fn project_history(
-        &self,
-        project: Uuid,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<(Option<String>, CommandPayload)> {
-        if !(1..=100).contains(&limit) {
-            return Err(AppError::Validation(format!(
-                "invalid limit {limit}: the list limit must be between 1 and 100; pass --limit with a value in that range"
-            )));
-        }
-        let after_i64 = i64::try_from(after.unwrap_or(0)).map_err(|_| {
-            AppError::Validation("metadata cursor exceeds the supported event range".into())
-        })?;
-        let pid = project.to_string();
-        let mut pg = self.lock_conn()?;
-        let key_stmt = pg.cached_query(
-            "project_key_by_id",
-            "SELECT project_key FROM project WHERE project_id = $1",
-        )?;
-        let project_key: Option<String> = pg
-            .client
-            .query_opt(&key_stmt, &[&pid])?
-            .and_then(|r| r.get(0));
-
-        let budget_stmt = pg.cached_query(
-            "project_history_budget",
-            "SELECT COALESCE(SUM(octet_length(snapshot_json)::bigint + octet_length(attribution_json)::bigint + 256), 0)::bigint
-             FROM (
-               SELECT snapshot_json, attribution_json
-               FROM metadata_events
-               WHERE project_id = $1 AND event_id > $2
-               ORDER BY event_id LIMIT $3
-             ) s",
-        )?;
-        let bytes: i64 = pg
-            .client
-            .query_one(&budget_stmt, &[&pid, &after_i64, &(limit as i64)])?
-            .get(0);
-        if bytes > 4 * 1024 * 1024 {
-            return Err(AppError::ResponseLimit(
-                "project history exceeds the response budget; request a smaller page".into(),
-            ));
-        }
-
-        let stmt = pg.cached_query(
-            "project_history_page",
-            "SELECT event_id, operation, created_ms, snapshot_json, attribution_json
-             FROM metadata_events
-             WHERE project_id = $1 AND event_id > $2
-             ORDER BY event_id LIMIT $3",
-        )?;
-        let fetch = (limit + 1) as i64;
-        let rows = pg.client.query(&stmt, &[&pid, &after_i64, &fetch])?;
-        let has_more = rows.len() > limit;
-        let mut items = Vec::with_capacity(rows.len().min(limit));
-        for row in rows.into_iter().take(limit) {
-            let snap_text: &str = row.get(3);
-            let attr_text: &str = row.get(4);
-            let snapshot: JsonValue = serde_json::from_str(snap_text)?;
-            let attribution: Attribution = serde_json::from_str(attr_text)?;
-            items.push(MetadataEvent {
-                event_id: row.get::<_, i64>(0) as u64,
-                operation: row.get(1),
-                created_ms: row.get(2),
-                snapshot,
-                attribution,
-            });
-        }
-        let next_after = if has_more {
-            items.last().map(|e| e.event_id)
-        } else {
-            None
-        };
-        let page = Pagination {
-            items,
-            has_more,
-            next_after,
-        };
-        Ok((
-            project_key,
-            CommandPayload::ProjectHistory {
-                items: page.items,
-                has_more: page.has_more,
-                next_after: page.next_after,
-            },
-        ))
-    }
-
     pub(super) fn download_attachment(
         &self,
         project: Uuid,
@@ -887,34 +646,38 @@ impl Authority {
         task_ref: Option<&str>,
     ) -> Result<Download> {
         let pid = project.to_string();
-        let mut pg = self.lock_conn()?;
-        let stmt = pg.cached_query(
-            "download_attachment",
-            "SELECT p.project_key, a.attachment_id, a.name, a.kind, a.media_type,
-                    b.original_size, b.stored_size, b.content_sha256,
-                    a.added_ms, a.detached_ms, b.envelope
-             FROM project p
-             LEFT JOIN task_attachments a
-               ON a.project_id = p.project_id AND a.task_id = $2 AND a.attachment_id = $3
-             LEFT JOIN attachment_blobs b
-               ON b.project_id = a.project_id AND b.blob_id = a.blob_id
-             WHERE p.project_id = $1",
-        )?;
-        let row = pg
-            .client
-            .query_opt(&stmt, &[&pid, &(task as i64), &(attachment_id as i64)])?
-            .ok_or_else(|| AppError::NotFound("unknown server project".into()))?;
-        let project_key: Option<String> = row.get(0);
-        if let Some(reference) = task_ref {
-            if Self::resolve_ref_pg(&mut pg.client, project, project_key.as_deref(), reference)?
-                != task
-            {
-                return Err(AppError::validation(
-                    "task reference does not match the route ID",
-                ));
+        let row = self.reader()?.run(|reader| {
+            let mut tx = reader.transaction()?;
+            let row = tx
+                .query_typed_opt(
+                    "SELECT p.project_key, a.attachment_id, a.name, a.kind, a.media_type,
+                        b.original_size, b.stored_size, b.content_sha256,
+                        a.added_ms, a.detached_ms, b.envelope
+                 FROM project p JOIN projects USING(project_id)
+                 LEFT JOIN task_attachments a
+                   ON a.project_id = p.project_id AND a.task_id = $2 AND a.attachment_id = $3
+                 LEFT JOIN attachment_blobs b
+                   ON b.project_id = a.project_id AND b.blob_id = a.blob_id
+                 WHERE p.project_id = $1",
+                    &[
+                        (&pid, Type::TEXT),
+                        (&reads::integer(task)?, Type::INT8),
+                        (&reads::integer(attachment_id)?, Type::INT8),
+                    ],
+                )?
+                .ok_or_else(|| AppError::NotFound("unknown server project".into()))?;
+            if let Some(reference) = task_ref {
+                if Self::resolve_ref_pg(&mut tx, project, row.try_get(0)?, reference)? != task {
+                    return Err(AppError::validation(
+                        "task reference does not match the route ID",
+                    ));
+                }
             }
-        }
-        let Some(aid) = row.get::<_, Option<i64>>(1) else {
+            tx.commit()?;
+            Ok(row)
+        })?;
+        let project_key: Option<String> = row.try_get(0)?;
+        let Some(aid) = row.try_get::<_, Option<i64>>(1)? else {
             return Err(AppError::NotFound(format!(
                 "attachment A{attachment_id} does not belong to task {task}"
             )));
@@ -924,17 +687,17 @@ impl Authority {
             attachment: AttachmentSummary {
                 id: aid,
                 display_id: format!("A{aid}"),
-                name: row.get(2),
-                kind: row.get(3),
-                media_type: row.get(4),
-                original_size: row.get::<_, i64>(5) as u64,
-                stored_size: row.get::<_, i64>(6) as u64,
-                sha256: row.get(7),
-                added_ms: row.get(8),
+                name: row.try_get(2)?,
+                kind: row.try_get(3)?,
+                media_type: row.try_get(4)?,
+                original_size: row.try_get::<_, i64>(5)? as u64,
+                stored_size: row.try_get::<_, i64>(6)? as u64,
+                sha256: row.try_get(7)?,
+                added_ms: row.try_get(8)?,
             },
-            detached_ms: row.get(9),
+            detached_ms: row.try_get(9)?,
         };
-        let envelope: Vec<u8> = row.get(10);
+        let envelope: &[u8] = row.try_get("envelope")?;
         let context = task_ref.map(|_| frame::DownloadContext {
             id_key: project_key,
             detached_ms: record.detached_ms,
@@ -955,47 +718,20 @@ impl Authority {
         Ok(Download {
             metadata,
             prefix,
-            envelope,
+            envelope: axum::body::Bytes::from_owner(StoredEnvelope(row)),
         })
     }
 }
 
-fn pg_history_event(row: &postgres::Row, include_snapshot: bool) -> Result<HistoryEvent> {
-    let snapshot_text: &str = row.get(6);
-    let prev_snapshot: Option<&str> = row.get(8);
-    let attribution_text: Option<&str> = row.get(7);
-    let attribution = attribution_text.map(serde_json::from_str).transpose()?;
-    let changed_fields = compute_changed_fields(snapshot_text, prev_snapshot);
-    Ok(HistoryEvent {
-        event_id: row.get::<_, i64>(0) as u64,
-        task_id: row.get::<_, Option<i64>>(1).map(|v| v as u64),
-        entity_type: row.get(2),
-        operation: row.get(3),
-        resulting_version: row.get(4),
-        created_ms: row.get(5),
-        attribution,
-        changed_fields,
-        snapshot_json: include_snapshot.then(|| snapshot_text.to_owned()),
-    })
-}
+// The immutable row owns the bytea buffer. Its non-null type and length
+// were checked above, before starting the HTTP response. Sharing slices
+// avoids a second full copy of each download (up to 20 MiB per transfer).
+struct StoredEnvelope(postgres::Row);
 
-fn compute_changed_fields(current: &str, previous: Option<&str>) -> Option<Vec<String>> {
-    let previous = previous?;
-    let Ok(JsonValue::Object(cur)) = serde_json::from_str::<JsonValue>(current) else {
-        return None;
-    };
-    let Ok(JsonValue::Object(prev)) = serde_json::from_str::<JsonValue>(previous) else {
-        return None;
-    };
-    let mut fields = Vec::new();
-    for field in HISTORY_FIELDS {
-        if let (Some(cv), Some(pv)) = (cur.get(field), prev.get(field)) {
-            if !cv.is_null() && !pv.is_null() && cv != pv {
-                fields.push(field.to_owned());
-            }
-        }
+impl AsRef<[u8]> for StoredEnvelope {
+    fn as_ref(&self) -> &[u8] {
+        self.0.get("envelope")
     }
-    Some(fields)
 }
 
 impl Authority {

@@ -90,17 +90,18 @@ impl ExportWriter {
         mut self,
         server: &super::OwnedServer,
         project_id: uuid::Uuid,
-        mut source: Box<postgres::Client>,
+        source: Box<super::postgres::Reader>,
     ) -> Result<(), AppError> {
         let result = (|| {
             self.send(ExportFrame::Begin {
                 protocol_version: 1,
                 project_id,
             })?;
-            let task_count =
+            let task_count = source.run(|db| {
                 server
                     .pg
-                    .write_markdown(&mut source, server.server_id(), project_id, &mut self)?;
+                    .write_markdown(db, server.server_id(), project_id, &mut self)
+            })?;
             self.flush_buffer()?;
             let sha256 = crate::format_hash(&self.digest.clone().finalize());
             self.send(ExportFrame::End {

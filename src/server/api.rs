@@ -200,15 +200,6 @@ fn execute_query(
     let _query = super::timing::Phase::Query.start();
     let pg = &server.pg;
     let (project_key, data) = match request {
-        ReadRequest::History {
-            id,
-            after,
-            limit,
-            event,
-        } => pg.history(project, &id, after, limit, event)?,
-        ReadRequest::ProjectHistory { after, limit } => {
-            pg.project_history(project, after, limit)?
-        }
         ReadRequest::ProjectKey => {
             let project_key = pg.project_key_direct(project)?;
             (
@@ -573,11 +564,11 @@ pub fn handle(
     )?)
 }
 
-pub(crate) enum ExportPreparation {
-    Ready(Uuid, Box<postgres::Client>),
+pub(super) enum ExportPreparation {
+    Ready(Uuid, Box<super::postgres::Reader>),
     Refused(ReceiptResponse),
 }
-pub(crate) fn prepare_export(
+pub(super) fn prepare_export(
     server: &OwnedServer,
     uri: &Uri,
 ) -> Result<ExportPreparation, ServiceError> {
@@ -612,6 +603,6 @@ pub(crate) fn prepare_export(
     if !catalogued(server, project) {
         return Ok(refusal(404, "not_found", "unknown server project"));
     }
-    let source = Box::new(server.pg.export_reader()?);
+    let source = Box::new(server.pg.reader()?);
     Ok(ExportPreparation::Ready(project, source))
 }

@@ -1,6 +1,6 @@
-//! Project-scoped reads. The leased connection stays locked from reference
-//! resolution through the last query. Only this authority can commit changes.
-use super::{bad, Authority, PgConn, Result};
+//! Project-scoped reads. Resolve references, validate the response budget
+//! and fetch each page from the same repeatable-read snapshot.
+use super::{bad, Authority, Result};
 use crate::{
     model::{
         parse_ledger_task_id, render_keyed_task_id, AttachmentRecord, AttachmentSummary,
@@ -35,11 +35,13 @@ const RUNNABLE: &str = "t.status IN ('todo','in-progress')
     AND NOT EXISTS(SELECT FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
         WHERE d.project_id=t.project_id AND d.task_id=t.id AND p.status NOT IN ('done','to-verify'))";
 
-// "C" folds only ASCII letters. Escape represents NUL, high bytes and
-// backslashes with digits/backslashes. Undo it before matching, so punctuation
-// and literal escape sequences (including after a NUL) retain their meaning.
+// Fold only ASCII under "C". Keep the needle as bytea, including embedded
+// NULs. Text conversion is fast for ordinary UTF-8. Only the exceptional
+// bodies need the reversible escape encoding for NULs and backslashes.
 pub(super) const SUBSTRING: &str = r#"(position($2::bytea in convert_to(lower(t.title COLLATE "C"),'UTF8'))>0 OR
-    position($2::bytea in decode(lower(encode(t.body,'escape') COLLATE "C"),'escape'))>0)"#;
+    position($2::bytea in CASE WHEN position(decode('00','hex') in t.body)=0
+      THEN convert_to(lower(convert_from(t.body,'UTF8') COLLATE "C"),'UTF8')
+      ELSE decode(lower(encode(t.body,'escape') COLLATE "C"),'escape') END)>0)"#;
 
 pub(super) fn integer(n: u64) -> Result<i64> {
     i64::try_from(n)
@@ -75,24 +77,133 @@ impl Authority {
         project: Uuid,
         request: ReadRequest,
     ) -> Result<(Option<String>, CommandPayload)> {
+        let ReadRequest::List {
+            status,
+            after,
+            limit,
+            label,
+            open,
+            needs_human,
+        } = request
+        else {
+            return self.reader()?.run(|reader| {
+                let mut tx = reader.transaction()?;
+                let result = self.task_snapshot(&mut tx, project, request)?;
+                tx.commit()?;
+                Ok(result)
+            });
+        };
         let pid = project.to_string();
-        let mut pg = self.lock_conn()?;
-        let meta = pg.cached_query(
-            "task_read_meta",
-            "SELECT project_key,
-            CASE WHEN $2 THEN (SELECT coalesce(max(event_id),0) FROM events WHERE project_id=$1) ELSE 0 END
-            FROM project JOIN projects USING(project_id) WHERE project_id=$1",
+        if open && needs_human {
+            return Err(AppError::validation(
+                "open and needs_human cannot be combined",
+            ));
+        }
+        let cursor = after
+            .map(|s| s.parse::<ListCursor>().map_err(AppError::validation))
+            .transpose()?;
+        let label = crate::labels::filter(label.as_deref())?;
+        let limit = validate_limit(limit)?;
+        let status = status.map(|v| v.to_string());
+        let (priority, id) = cursor.map_or_else(
+            || ("P0".to_string(), 0),
+            |c| (c.priority.to_string(), c.id as i64),
+        );
+        let condition = if needs_human {
+            "t.status NOT IN ('done','cancelled') AND EXISTS(SELECT FROM task_labels h
+                     WHERE h.project_id=t.project_id AND h.task_id=t.id AND h.label='needs-human')"
+        } else if status.is_some() {
+            "true"
+        } else if open {
+            "t.status NOT IN ('done','cancelled')"
+        } else {
+            RUNNABLE
+        };
+        // The key and the page share one statement snapshot. A left join
+        // preserves the project key even when the cursor is past the end.
+        let sql = format!(
+            "SELECT p.project_key, page.* FROM project p JOIN projects USING(project_id)
+             LEFT JOIN (
+               SELECT {SUMMARY} FROM tasks t WHERE t.project_id=$1
+               AND (t.priority,t.id)>($2,$3) AND ($4 IS NULL OR t.status=$4)
+               AND ($5 IS NULL OR EXISTS(SELECT FROM task_labels l
+                   WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=$5))
+               AND {condition} ORDER BY t.priority,t.id LIMIT $6
+             ) page ON true
+             WHERE p.project_id=$1 ORDER BY page.priority,page.id"
+        );
+        let mut rows = self.read_rows(
+            &sql,
+            &[
+                (&pid, Type::TEXT),
+                (&priority, Type::TEXT),
+                (&id, Type::INT8),
+                (&status, Type::TEXT),
+                (&label, Type::TEXT),
+                (&((limit + 1) as i64), Type::INT8),
+            ],
         )?;
-        let meta = pg
-            .client
-            .query_opt(
-                &meta,
-                &[&pid, &matches!(request, ReadRequest::ViewerTasks { .. })],
+        let first = rows
+            .first()
+            .ok_or_else(|| AppError::NotFound("unknown server project".into()))?;
+        let key: Option<String> = first.try_get("project_key")?;
+        if first.try_get::<_, Option<i64>>("id")?.is_none() {
+            rows.clear();
+        }
+        let has_more = rows.len() > limit;
+        let items = rows
+            .iter()
+            .take(limit)
+            .map(|r| summary(r, key.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
+        let next_after = items.last().filter(|_| has_more).map(|t| {
+            ListCursor {
+                priority: t.priority,
+                id: t.id,
+            }
+            .to_string()
+        });
+        Ok((
+            key,
+            CommandPayload::List {
+                items,
+                has_more,
+                next_after,
+            },
+        ))
+    }
+
+    fn task_snapshot(
+        &self,
+        db: &mut postgres::Transaction<'_>,
+        project: Uuid,
+        request: ReadRequest,
+    ) -> Result<(Option<String>, CommandPayload)> {
+        let pid = project.to_string();
+        let viewer = matches!(request, ReadRequest::ViewerTasks { .. });
+        let meta = db
+            .query_typed_opt(
+                "SELECT project_key,
+                 CASE WHEN $2 THEN (SELECT coalesce(max(event_id),0) FROM events WHERE project_id=$1) ELSE 0 END
+                 FROM project JOIN projects USING(project_id) WHERE project_id=$1",
+                &[(&pid, Type::TEXT), (&viewer, Type::BOOL)],
             )?
             .ok_or_else(|| AppError::NotFound("unknown server project".into()))?;
         let key: Option<String> = meta.try_get(0)?;
         let own = key.as_deref();
         let data = match request {
+            ReadRequest::History {
+                id,
+                after,
+                limit,
+                event,
+            } => {
+                let task = Self::resolve_ref_pg(db, project, own, &id)?;
+                super::history::task(db, &pid, own, task, after, limit, event)?
+            }
+            ReadRequest::ProjectHistory { after, limit } => {
+                super::history::project(db, &pid, after, limit)?
+            }
             ReadRequest::Search {
                 text,
                 ranked,
@@ -110,93 +221,16 @@ impl Authority {
                 offset,
                 limit,
             }
-            .page(&mut pg.client, &pid, own)?,
-            ReadRequest::List {
-                status,
-                after,
-                limit,
-                label,
-                open,
-                needs_human,
-            } => {
-                if open && needs_human {
-                    return Err(AppError::validation(
-                        "open and needs_human cannot be combined",
-                    ));
-                }
-                let cursor = after
-                    .map(|s| s.parse::<ListCursor>().map_err(AppError::validation))
-                    .transpose()?;
-                let label = crate::labels::filter(label.as_deref())?;
-                let limit = validate_limit(limit)?;
-                let status = status.map(|v| v.to_string());
-                let (priority, id) = cursor.map_or_else(
-                    || ("P0".to_string(), 0),
-                    |c| (c.priority.to_string(), c.id as i64),
-                );
-                let condition = if needs_human {
-                    "t.status NOT IN ('done','cancelled') AND EXISTS(SELECT FROM task_labels h
-                     WHERE h.project_id=t.project_id AND h.task_id=t.id AND h.label='needs-human')"
-                } else if status.is_some() {
-                    "true"
-                } else if open {
-                    "t.status NOT IN ('done','cancelled')"
-                } else {
-                    RUNNABLE
-                };
-                let sql = format!(
-                    "SELECT {SUMMARY} FROM tasks t WHERE t.project_id=$1
-                    AND (t.priority,t.id)>($2,$3) AND ($4 IS NULL OR t.status=$4)
-                    AND ($5 IS NULL OR EXISTS(SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=$5))
-                    AND {condition} ORDER BY t.priority,t.id LIMIT $6"
-                );
-                let rows = pg.client.query_typed(
-                    &sql,
-                    &[
-                        (&pid, Type::TEXT),
-                        (&priority, Type::TEXT),
-                        (&id, Type::INT8),
-                        (&status, Type::TEXT),
-                        (&label, Type::TEXT),
-                        (&((limit + 1) as i64), Type::INT8),
-                    ],
-                )?;
-                let has_more = rows.len() > limit;
-                let items = rows
-                    .iter()
-                    .take(limit)
-                    .map(|r| summary(r, own))
-                    .collect::<Result<Vec<_>>>()?;
-                let next_after = items.last().filter(|_| has_more).map(|t| {
-                    ListCursor {
-                        priority: t.priority,
-                        id: t.id,
-                    }
-                    .to_string()
-                });
-                CommandPayload::List {
-                    items,
-                    has_more,
-                    next_after,
-                }
-            }
-            ReadRequest::Unlocks { offset, limit } => unlocks(&mut pg, &pid, own, offset, limit)?,
+            .page(db, &pid, own)?,
+            ReadRequest::Unlocks { offset, limit } => unlocks(db, &pid, own, offset, limit)?,
             ReadRequest::Attachments {
                 id,
                 all,
                 after,
                 limit,
             } => {
-                let task = Self::resolve_ref_pg(&mut pg.client, project, own, &id)?;
-                attachment_page(
-                    &mut pg.client,
-                    &pid,
-                    own,
-                    task,
-                    all,
-                    after.unwrap_or(0),
-                    limit,
-                )?
+                let task = Self::resolve_ref_pg(db, project, own, &id)?;
+                attachment_page(db, &pid, own, task, all, after.unwrap_or(0), limit)?
             }
             ReadRequest::Show { ids, rules } => {
                 if ids.len() > MAX_SHOW_IDS {
@@ -207,21 +241,21 @@ impl Authority {
                 }
                 let mut unique = Vec::with_capacity(ids.len());
                 for raw in ids {
-                    let id = integer(Self::resolve_ref_pg(&mut pg.client, project, own, &raw)?)?;
+                    let id = integer(Self::resolve_ref_pg(db, project, own, &raw)?)?;
                     if !unique.contains(&id) {
                         unique.push(id);
                     }
                 }
-                show(&mut pg, &pid, own, &unique, rules, false)?
+                show(db, &pid, own, &unique, rules, false)?
             }
             ReadRequest::ViewerShow { id } => {
-                let task = Self::resolve_ref_pg(&mut pg.client, project, own, &id)?;
-                show(&mut pg, &pid, own, &[integer(task)?], true, true)?
+                let task = Self::resolve_ref_pg(db, project, own, &id)?;
+                show(db, &pid, own, &[integer(task)?], true, true)?
             }
             ReadRequest::ViewerTasks { request } => {
                 let query = viewer::task_request(request)?;
                 let page = viewer_page(
-                    &mut pg,
+                    db,
                     &pid,
                     own,
                     &self.snapshot_epoch(),
@@ -237,7 +271,7 @@ impl Authority {
 }
 
 fn unlocks(
-    pg: &mut PgConn,
+    db: &mut postgres::Transaction<'_>,
     pid: &str,
     key: Option<&str>,
     offset: u64,
@@ -261,10 +295,14 @@ fn unlocks(
     WHERE t.status NOT IN ('done','cancelled','to-verify')
     ORDER BY x.ready DESC,x.direct DESC,t.priority,t.id LIMIT $2 OFFSET $3"
     );
-    let stmt = pg.cached_query("unlocks", &sql)?;
-    let rows = pg
-        .client
-        .query(&stmt, &[&pid, &((limit + 1) as i64), &integer(offset)?])?;
+    let rows = db.query_typed(
+        &sql,
+        &[
+            (&pid, Type::TEXT),
+            (&((limit + 1) as i64), Type::INT8),
+            (&integer(offset)?, Type::INT8),
+        ],
+    )?;
     let has_more = rows.len() > limit;
     let items = rows
         .iter()
@@ -508,22 +546,14 @@ impl Details {
     }
 }
 fn show(
-    pg: &mut PgConn,
+    db: &mut postgres::Transaction<'_>,
     pid: &str,
     key: Option<&str>,
     ids: &[i64],
     include_rules: bool,
     viewer: bool,
 ) -> Result<CommandPayload> {
-    let details = details(
-        &mut pg.client,
-        pid,
-        key,
-        ids,
-        include_rules,
-        viewer,
-        4 * 1024 * 1024,
-    )?;
+    let details = details(db, pid, key, ids, include_rules, viewer, 4 * 1024 * 1024)?;
     if viewer {
         return Ok(CommandPayload::ViewerShow(details.viewer(key)?.0));
     }
@@ -548,7 +578,7 @@ fn show(
 }
 
 fn viewer_page(
-    pg: &mut PgConn,
+    db: &mut postgres::Transaction<'_>,
     pid: &str,
     key: Option<&str>,
     epoch: &str,
@@ -602,9 +632,24 @@ fn viewer_page(
     };
     // A one-row count keeps an empty offset page distinguishable from an
     // empty project. Later pages reuse the count carried in the validated token.
+    // A literal filter can visit every body. Compute that set once for the
+    // count and the first page, retaining only IDs. Other pages can use a
+    // sorted index and stop at the limit without spooling the whole project.
+    const COLUMNS: &str =
+        "t.project_id,t.id,t.title,t.status,t.priority,t.version,t.created_ms,t.updated_ms";
+    let (materialize, fields, source) =
+        if count.is_none() && !needle.is_empty() && task_id.is_none() {
+            (
+                "MATERIALIZED",
+                "t.id",
+                "filtered f JOIN tasks t ON t.project_id=$1 AND t.id=f.id",
+            )
+        } else {
+            ("NOT MATERIALIZED", COLUMNS, "filtered t")
+        };
     let sql = format!(
-        r#"WITH filtered AS NOT MATERIALIZED (
-        SELECT t.project_id,t.id,t.title,t.status,t.priority,t.version,t.created_ms,t.updated_ms
+        r#"WITH filtered AS {materialize} (
+        SELECT {fields}
         FROM tasks t WHERE t.project_id=$1
            AND (NOT $6 OR t.status NOT IN ('done','cancelled'))
            AND (cardinality($4)=0 OR t.status=ANY($4))
@@ -613,7 +658,7 @@ fn viewer_page(
              SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=f.label))
            AND ({readiness})
            AND (octet_length($2)=0 OR CASE WHEN $3 IS NOT NULL THEN t.id=$3 ELSE {SUBSTRING} END)
-        ), page AS (SELECT * FROM filtered t ORDER BY {order} LIMIT $8 OFFSET $9)
+        ), page AS (SELECT {COLUMNS} FROM {source} ORDER BY {order} LIMIT $8 OFFSET $9)
         SELECT c.total, t.*,
            ARRAY(SELECT l.label FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C") AS labels,
            (SELECT count(*) FROM task_attachments a WHERE a.project_id=t.project_id AND a.task_id=t.id AND a.detached_event_id IS NULL) AS attachments,
@@ -628,7 +673,7 @@ fn viewer_page(
           WHERE d.project_id=t.project_id AND d.task_id=t.id
         ) deps ON true ORDER BY {order}"#
     );
-    let rows = pg.client.query_typed(
+    let rows = db.query_typed(
         &sql,
         &[
             (&pid, Type::TEXT),
