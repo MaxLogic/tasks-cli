@@ -974,9 +974,9 @@ fn projection_concurrency_foreign_keys_and_eviction() {
     ]);
     let snap = p1["snapshot"].as_str().unwrap().to_string();
     assert_eq!(p1["has_more"], true);
-    assert!(projection_root.join("projects").join(&ids[0]).exists());
+    assert!(!projection_root.join("projects").join(&ids[0]).exists());
 
-    // Evict ALP's projection from /data and prove page 2 still succeeds.
+    // A change in the working set must not affect native page tokens.
     state.evict_idle_projections();
     assert!(
         !projection_root.join("projects").join(&ids[0]).exists(),
@@ -1150,4 +1150,191 @@ fn projection_concurrency_foreign_keys_and_eviction() {
     drop(gateway);
     drop(backend);
     drop(state);
+}
+
+const FIRST: &str = "40000000-0000-4000-8000-000000000001";
+const SECOND: &str = "40000000-0000-4000-8000-000000000002";
+
+/// A real signing key, HTTPS proxy and hosted server with no local source data.
+struct Hosted {
+    client: std::path::PathBuf,
+    _gateway: TlsFixture,
+    _backend: HttpBackend,
+    schema: Schema,
+    root: support::temp::TempDir,
+}
+
+impl Hosted {
+    fn new(seed: impl FnOnce(&mut Client)) -> Self {
+        let root = support::temp::TempDir::new();
+        let (mut schema, cfg) = test_schema(root.path());
+        let server_id = authority::initialize(&cfg).unwrap();
+        for (project, key) in [(FIRST, "ALP"), (SECOND, "BET")] {
+            schema
+                .0
+                .execute(
+                    "INSERT INTO project VALUES ($1,'rules',1,1,$2)",
+                    &[&project, &key],
+                )
+                .unwrap();
+            schema
+                .0
+                .execute("INSERT INTO projects VALUES ($1,$2)", &[&project, &key])
+                .unwrap();
+        }
+        seed(&mut schema.0);
+        let client = root.path().join("client");
+        std::fs::create_dir(&client).unwrap();
+        let keys = client.join("key");
+        let reg = ok(run(
+            &client,
+            &["remote", "keygen", "--directory", keys.to_str().unwrap()],
+        ));
+        let server = authority::open(&root.path().join("host"), &cfg).unwrap();
+        let credential_id = server
+            .register(&serde_json::from_value(reg).unwrap())
+            .unwrap();
+        let backend = HttpBackend::new(ServiceState::new(server));
+        let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
+        tasks_cli::remote::config::save(
+            &client,
+            &tasks_cli::remote::config::Profile::Remote {
+                server_url: gateway.url(),
+                server_id,
+                credential_id,
+                credential_file: keys.join("signing-key.pem"),
+                private_ca: gateway.options().private_ca,
+                connect_timeout_seconds: 5,
+                request_timeout_seconds: 60,
+            },
+        )
+        .unwrap();
+        Self {
+            client,
+            _gateway: gateway,
+            _backend: backend,
+            schema,
+            root,
+        }
+    }
+
+    fn call(&self, args: &[&str]) -> std::process::Output {
+        let mut cmd = vec!["--project", FIRST];
+        cmd.extend_from_slice(args);
+        run(&self.client, &cmd)
+    }
+
+    #[track_caller]
+    fn exec(&self, args: &[&str]) -> serde_json::Value {
+        ok(self.call(args))["data"].take()
+    }
+
+    fn viewer(&self, request: serde_json::Value) -> std::process::Output {
+        let path = self.root.path().join("viewer.json");
+        std::fs::write(&path, request.to_string()).unwrap();
+        self.call(&["viewer", "tasks", "--request-file", path.to_str().unwrap()])
+    }
+
+    fn assert_no_project_files(&self) {
+        let root = self.root.path().join("host");
+        if root.exists() {
+            for entry in std::fs::read_dir(root).unwrap() {
+                assert!(
+                    !entry.unwrap().path().join("projects").exists(),
+                    "project reads must not materialize working copies"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads() {
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|db| {
+        db.batch_execute("INSERT INTO tasks SELECT project_id,i,project_key||' title '||i,decode('610062','hex'),
+          CASE i WHEN 1 THEN 'to-verify' WHEN 3 THEN 'cancelled' ELSE 'todo' END,1,i,i,'P2'
+          FROM project,generate_series(1,7) i;
+          UPDATE project SET next_task_number=8;
+          INSERT INTO dependencies SELECT project_id,i,i-1 FROM project,unnest(ARRAY[2,4,6]) i;
+          INSERT INTO task_labels SELECT project_id,2,lower(project_key) FROM project;
+          INSERT INTO task_labels SELECT project_id,7,'needs-human' FROM project;
+          INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;
+          INSERT INTO attachment_blobs SELECT project_id,1,encode(sha256('abc'),'hex'),3,'raw',55,1,
+             'TASKATT1'::bytea||decode('010000000300000000000000','hex')||sha256('abc')||'abc'::bytea FROM project;
+          INSERT INTO task_attachments SELECT project_id,1,2,1,project_key,'text','text/plain',2,1,NULL,NULL FROM project;
+          INSERT INTO task_attachments SELECT project_id,2,2,1,'old','text','text/plain',2,1,3,2 FROM project;").unwrap();
+    });
+    let list = f.exec(&["list", "--limit", "1"]);
+    assert_eq!(list["items"][0]["id"], 2);
+    assert_eq!(list["items"][0]["labels"], json!(["alp"]));
+    assert_eq!(list["items"][0]["deps"], json!([1]));
+    assert_eq!(list["items"][0]["attachment_count"], 1);
+    let next = f.exec(&["list", "--after", list["next_after"].as_str().unwrap()]);
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next["items"][0]["id"], 5);
+    assert_eq!(f.exec(&["list", "--needs-human"])["items"][0]["id"], 7);
+    let unlocked = f.exec(&["unlocks"]);
+    assert_eq!(unlocked["items"][0]["id"], 5);
+    assert_eq!(unlocked["items"][0]["immediately_runnable"], 1);
+    let show = f.exec(&["show", "2", "1", "ALP-002", "--rules"]);
+    assert_eq!(show["items"].as_array().unwrap().len(), 2);
+    assert_eq!(show["items"][0]["body"], "a\0b");
+    assert_eq!(
+        show["items"][0]["dependency_summaries"][0]["display_id"],
+        "ALP-001"
+    );
+    assert_eq!(show["items"][0]["attachments"][0]["name"], "ALP");
+    assert_eq!(show["rules"], "rules");
+    assert_eq!(f.call(&["show", "1", "111"]).status.code(), Some(3));
+    let page = f.exec(&["attachment", "list", "2", "--all", "--limit", "1"]);
+    assert_eq!(page["next_after"], "A1");
+    assert_eq!(
+        f.exec(&["attachment", "list", "2", "--all", "--after", "A1"])["items"][0]["detached_ms"],
+        2
+    );
+    assert_eq!(f.exec(&["viewer", "show", "2"])["deps"], json!([1]));
+    let waiting = ok(f.viewer(json!({"readiness":"waiting","sort":"id"})));
+    assert_eq!(waiting["data"]["total_count"], 3);
+    assert_eq!(waiting["data"]["items"][0]["verifying_dependency_count"], 1);
+    let ready = ok(f.viewer(json!({"readiness":"runnable","labels":["ALP"]})));
+    assert_eq!(ready["data"]["total_count"], 1);
+    assert_eq!(ready["data"]["items"][0]["id"], 2);
+    let foreign = f.call(&["show", "BET-002"]);
+    assert_eq!(foreign.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains(SECOND));
+    assert_eq!(
+        ok(f.viewer(json!({"query":"ALP-002"})))["data"]["total_count"],
+        1
+    );
+    let sorted = ok(f.viewer(json!({"scope":"all","sort":"title","direction":"desc","limit":2})));
+    assert_eq!(sorted["data"]["items"][0]["id"], 7);
+    assert_eq!(sorted["data"]["items"][1]["id"], 6);
+    let empty = ok(f.viewer(json!({"scope":"all","offset":20})));
+    assert_eq!(empty["data"]["total_count"], 7);
+    assert_eq!(empty["data"]["items"], json!([]));
+    let mismatched =
+        f.viewer(json!({"scope":"all","offset":2,"snapshot":sorted["data"]["snapshot"]}));
+    assert_eq!(mismatched.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("stale_snapshot"));
+    let first = ok(f.viewer(json!({"limit":1})));
+    let second = json!({"limit":1,"offset":1,"snapshot":first["data"]["snapshot"]});
+    assert_eq!(ok(f.viewer(second.clone()))["data"]["items"][0]["id"], 2);
+    assert_eq!(
+        f.schema
+            .0
+            .query_one("SELECT COUNT(*) FROM tasks", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        14
+    );
+    f.assert_no_project_files();
+    f.exec(&["update", "2", "--expect-version", "1", "--title", "changed"]);
+    let stale = f.viewer(second);
+    assert_eq!(stale.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale_snapshot"));
 }

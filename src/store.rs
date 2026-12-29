@@ -613,7 +613,7 @@ fn history_event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEven
 /// Most task IDs one `show` call accepts; matches the list page limit.
 pub const MAX_SHOW_IDS: usize = 100;
 
-fn validate_limit(limit: usize) -> Result<usize, AppError> {
+pub(crate) fn validate_limit(limit: usize) -> Result<usize, AppError> {
     if (1..=100).contains(&limit) {
         Ok(limit)
     } else {

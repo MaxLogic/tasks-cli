@@ -1,0 +1,682 @@
+//! Project-scoped reads. The leased connection stays locked from reference
+//! resolution through the last query. Only this authority can commit changes.
+use super::{bad, Authority, PgConn, Result};
+use crate::{
+    model::{
+        parse_ledger_task_id, render_keyed_task_id, AttachmentRecord, AttachmentSummary,
+        DependencySummary, ListCursor, ShowTask, TaskDetail, TaskStatus, TaskSummary,
+        UnlockSummary,
+    },
+    output::{CommandPayload, ShowPayload},
+    remote::protocol::ReadRequest,
+    store::{validate_limit, MAX_SHOW_IDS},
+    viewer::{
+        self, Direction, Readiness, Scope, TaskItem, TaskQuery, TaskSort, ViewerShowPayload,
+        ViewerTasksPayload,
+    },
+    AppError,
+};
+use postgres::{types::Type, GenericClient, Row};
+use uuid::Uuid;
+
+// All joins include project_id. The planner can stop at the keyset page limit,
+// then fetch labels and edges only for those rows.
+pub(super) const SUMMARY: &str = r#"
+    t.id,t.status,t.version,t.title,t.priority,
+    ARRAY(SELECT d.depends_on_id FROM dependencies d
+          WHERE d.project_id=t.project_id AND d.task_id=t.id ORDER BY d.depends_on_id) AS deps,
+    ARRAY(SELECT l.label FROM task_labels l
+          WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C") AS labels,
+    (SELECT count(*) FROM task_attachments a WHERE a.project_id=t.project_id AND a.task_id=t.id
+          AND a.detached_event_id IS NULL) AS attachments"#;
+
+const RUNNABLE: &str = "t.status IN ('todo','in-progress')
+    AND NOT EXISTS(SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label='needs-human')
+    AND NOT EXISTS(SELECT FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+        WHERE d.project_id=t.project_id AND d.task_id=t.id AND p.status NOT IN ('done','to-verify'))";
+
+// The PostgreSQL escape representation quotes NUL, high bytes and backslashes
+// with digits/backslashes. Translate just ASCII letters, then undo the quoting.
+// This preserves even legacy embedded NULs and treats LIKE metacharacters literally.
+pub(super) const SUBSTRING: &str = "(position($2::bytea in convert_to(translate(t.title,
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'UTF8'))>0 OR
+    position($2::bytea in decode(translate(encode(t.body,'escape'),
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'escape'))>0)";
+
+pub(super) fn integer(n: u64) -> Result<i64> {
+    i64::try_from(n)
+        .map_err(|_| AppError::validation("number exceeds the supported signed integer range"))
+}
+
+pub(super) fn summary(row: &Row, key: Option<&str>) -> Result<TaskSummary> {
+    let id = row.try_get::<_, i64>("id")? as u64;
+    Ok(TaskSummary {
+        id,
+        display_id: render_keyed_task_id(key, id),
+        status: TaskStatus::from_row(row.try_get("status")?)
+            .ok_or_else(|| bad("invalid stored task status"))?,
+        version: row.try_get::<_, i64>("version")? as u64,
+        title: row.try_get("title")?,
+        priority: row
+            .try_get::<_, &str>("priority")?
+            .parse()
+            .map_err(|_| bad("invalid stored priority"))?,
+        deps: row
+            .try_get::<_, Vec<i64>>("deps")?
+            .into_iter()
+            .map(|n| n as u64)
+            .collect(),
+        labels: row.try_get("labels")?,
+        attachment_count: row.try_get::<_, i64>("attachments")? as u64,
+    })
+}
+
+impl Authority {
+    pub(in crate::server) fn task_read(
+        &self,
+        project: Uuid,
+        request: ReadRequest,
+    ) -> Result<(Option<String>, CommandPayload)> {
+        let pid = project.to_string();
+        let mut pg = self.lock_conn()?;
+        let meta = pg.cached_query(
+            "task_read_meta",
+            "SELECT project_key,
+            CASE WHEN $2 THEN (SELECT coalesce(max(event_id),0) FROM events WHERE project_id=$1) ELSE 0 END
+            FROM project JOIN projects USING(project_id) WHERE project_id=$1",
+        )?;
+        let meta = pg
+            .client
+            .query_opt(
+                &meta,
+                &[&pid, &matches!(request, ReadRequest::ViewerTasks { .. })],
+            )?
+            .ok_or_else(|| AppError::NotFound("unknown server project".into()))?;
+        let key: Option<String> = meta.try_get(0)?;
+        let own = key.as_deref();
+        let data = match request {
+            ReadRequest::List {
+                status,
+                after,
+                limit,
+                label,
+                open,
+                needs_human,
+            } => {
+                if open && needs_human {
+                    return Err(AppError::validation(
+                        "open and needs_human cannot be combined",
+                    ));
+                }
+                let cursor = after
+                    .map(|s| s.parse::<ListCursor>().map_err(AppError::validation))
+                    .transpose()?;
+                let label = crate::labels::filter(label.as_deref())?;
+                let limit = validate_limit(limit)?;
+                let status = status.map(|v| v.to_string());
+                let (priority, id) = cursor.map_or_else(
+                    || ("P0".to_string(), 0),
+                    |c| (c.priority.to_string(), c.id as i64),
+                );
+                let condition = if needs_human {
+                    "t.status NOT IN ('done','cancelled') AND EXISTS(SELECT FROM task_labels h
+                     WHERE h.project_id=t.project_id AND h.task_id=t.id AND h.label='needs-human')"
+                } else if status.is_some() {
+                    "true"
+                } else if open {
+                    "t.status NOT IN ('done','cancelled')"
+                } else {
+                    RUNNABLE
+                };
+                let sql = format!(
+                    "SELECT {SUMMARY} FROM tasks t WHERE t.project_id=$1
+                    AND (t.priority,t.id)>($2,$3) AND ($4 IS NULL OR t.status=$4)
+                    AND ($5 IS NULL OR EXISTS(SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=$5))
+                    AND {condition} ORDER BY t.priority,t.id LIMIT $6"
+                );
+                let rows = pg.client.query_typed(
+                    &sql,
+                    &[
+                        (&pid, Type::TEXT),
+                        (&priority, Type::TEXT),
+                        (&id, Type::INT8),
+                        (&status, Type::TEXT),
+                        (&label, Type::TEXT),
+                        (&((limit + 1) as i64), Type::INT8),
+                    ],
+                )?;
+                let has_more = rows.len() > limit;
+                let items = rows
+                    .iter()
+                    .take(limit)
+                    .map(|r| summary(r, own))
+                    .collect::<Result<Vec<_>>>()?;
+                let next_after = items.last().filter(|_| has_more).map(|t| {
+                    ListCursor {
+                        priority: t.priority,
+                        id: t.id,
+                    }
+                    .to_string()
+                });
+                CommandPayload::List {
+                    items,
+                    has_more,
+                    next_after,
+                }
+            }
+            ReadRequest::Unlocks { offset, limit } => unlocks(&mut pg, &pid, own, offset, limit)?,
+            ReadRequest::Attachments {
+                id,
+                all,
+                after,
+                limit,
+            } => {
+                let task = Self::resolve_ref_pg(&mut pg, project, own, &id)?;
+                attachment_page(
+                    &mut pg.client,
+                    &pid,
+                    own,
+                    task,
+                    all,
+                    after.unwrap_or(0),
+                    limit,
+                )?
+            }
+            ReadRequest::Show { ids, rules } => {
+                if ids.len() > MAX_SHOW_IDS {
+                    return Err(AppError::validation(format!(
+                        "show received {} task IDs; the limit is {MAX_SHOW_IDS}. Split the request.",
+                        ids.len()
+                    )));
+                }
+                let mut unique = Vec::with_capacity(ids.len());
+                for raw in ids {
+                    let id = integer(Self::resolve_ref_pg(&mut pg, project, own, &raw)?)?;
+                    if !unique.contains(&id) {
+                        unique.push(id);
+                    }
+                }
+                show(&mut pg, &pid, own, &unique, rules, false)?
+            }
+            ReadRequest::ViewerShow { id } => {
+                let task = Self::resolve_ref_pg(&mut pg, project, own, &id)?;
+                show(&mut pg, &pid, own, &[integer(task)?], true, true)?
+            }
+            ReadRequest::ViewerTasks { request } => {
+                let query = viewer::task_request(request)?;
+                let page = viewer_page(
+                    &mut pg,
+                    &pid,
+                    own,
+                    &self.snapshot_epoch(),
+                    meta.try_get(1)?,
+                    query,
+                )?;
+                CommandPayload::ViewerTasks(page)
+            }
+            _ => return Err(bad("invalid project read dispatch")),
+        };
+        Ok((key, data))
+    }
+}
+
+fn unlocks(
+    pg: &mut PgConn,
+    pid: &str,
+    key: Option<&str>,
+    offset: u64,
+    limit: usize,
+) -> Result<CommandPayload> {
+    let limit = validate_limit(limit)?;
+    let sql = format!(
+        "WITH unsat AS (
+        SELECT d.task_id, count(*) AS missing FROM dependencies d
+        JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+        WHERE d.project_id=$1 AND p.status NOT IN ('done','to-verify') GROUP BY d.task_id
+    ), totals AS (
+        SELECT d.depends_on_id AS id, count(*) AS direct,
+          count(*) FILTER(WHERE child.status IN ('todo','in-progress') AND u.missing=1
+           AND NOT EXISTS(SELECT FROM task_labels h WHERE h.project_id=$1 AND h.task_id=d.task_id AND h.label='needs-human')) AS ready
+        FROM dependencies d JOIN tasks child ON (child.project_id,child.id)=(d.project_id,d.task_id)
+        JOIN unsat u ON u.task_id=d.task_id
+        WHERE d.project_id=$1 AND child.status NOT IN ('done','cancelled') GROUP BY d.depends_on_id
+    )
+    SELECT {SUMMARY}, x.direct,x.ready FROM totals x JOIN tasks t ON t.id=x.id AND t.project_id=$1
+    WHERE t.status NOT IN ('done','cancelled','to-verify')
+    ORDER BY x.ready DESC,x.direct DESC,t.priority,t.id LIMIT $2 OFFSET $3"
+    );
+    let stmt = pg.cached_query("unlocks", &sql)?;
+    let rows = pg
+        .client
+        .query(&stmt, &[&pid, &((limit + 1) as i64), &integer(offset)?])?;
+    let has_more = rows.len() > limit;
+    let items = rows
+        .iter()
+        .take(limit)
+        .map(|row| {
+            Ok(UnlockSummary {
+                task: summary(row, key)?,
+                direct_open_dependents: row.try_get::<_, i64>("direct")? as u64,
+                immediately_runnable: row.try_get::<_, i64>("ready")? as u64,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CommandPayload::Unlocks {
+        items,
+        has_more,
+        next_offset: has_more.then_some(offset + limit as u64),
+    })
+}
+
+pub(super) fn attachment_page(
+    db: &mut impl GenericClient,
+    pid: &str,
+    key: Option<&str>,
+    task: u64,
+    all: bool,
+    after: u64,
+    limit: usize,
+) -> Result<CommandPayload> {
+    if !(1..=100).contains(&limit) {
+        return Err(AppError::validation("attachment page limit must be 1-100"));
+    }
+    let rows = db.query_typed(
+        "SELECT t.version,a.attachment_id,a.name,a.kind,a.media_type,b.original_size,b.stored_size,b.content_sha256,a.added_ms,a.detached_ms
+         FROM tasks t LEFT JOIN task_attachments a ON a.project_id=t.project_id AND a.task_id=t.id
+         AND a.attachment_id>$3 AND ($4 OR a.detached_event_id IS NULL)
+         LEFT JOIN attachment_blobs b ON (b.project_id,b.blob_id)=(a.project_id,a.blob_id)
+         WHERE t.project_id=$1 AND t.id=$2 ORDER BY a.attachment_id LIMIT $5",
+        &[(&pid,Type::TEXT),(&integer(task)?,Type::INT8),(&integer(after)?,Type::INT8),(&all,Type::BOOL),(&((limit+1) as i64),Type::INT8)],
+    )?;
+    let version = rows
+        .first()
+        .ok_or_else(|| AppError::NotFound(format!("task {task}")))?
+        .try_get::<_, i64>(0)? as u64;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::new();
+    for row in rows.iter().take(limit) {
+        let Some(id) = row.try_get::<_, Option<i64>>(1)? else {
+            continue;
+        };
+        items.push(AttachmentRecord {
+            attachment: AttachmentSummary {
+                id: id as u64,
+                display_id: format!("A{id}"),
+                name: row.try_get(2)?,
+                kind: row.try_get(3)?,
+                media_type: row.try_get(4)?,
+                original_size: row.try_get::<_, i64>(5)? as u64,
+                stored_size: row.try_get::<_, i64>(6)? as u64,
+                sha256: row.try_get(7)?,
+                added_ms: row.try_get(8)?,
+            },
+            detached_ms: row.try_get(9)?,
+        });
+    }
+    let next_after = items
+        .last()
+        .filter(|_| has_more)
+        .map(|i| i.attachment.display_id.clone());
+    Ok(CommandPayload::AttachmentList {
+        id: task,
+        display_id: render_keyed_task_id(key, task),
+        version,
+        items,
+        has_more,
+        next_after,
+    })
+}
+
+pub(super) fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| bad("stored Markdown is not UTF-8"))
+}
+
+pub(super) const ACTIVE_ATTACHMENTS: &str = "
+    COALESCE((SELECT json_agg(json_build_object(
+        'id',a.attachment_id,'display_id','A'||a.attachment_id,'name',a.name,
+        'kind',a.kind,'media_type',a.media_type,'original_size',b.original_size,
+        'stored_size',b.stored_size,'sha256',b.content_sha256,'added_ms',a.added_ms)
+        ORDER BY a.attachment_id)
+        FROM task_attachments a JOIN attachment_blobs b USING(project_id,blob_id)
+        WHERE a.project_id=t.project_id AND a.task_id=t.id AND a.detached_event_id IS NULL
+    )::text,'[]') AS retained";
+
+/// Read only lengths before requesting bodies or graph details. Two bounded
+/// statements regardless of the number of tasks, with no attachment envelopes.
+fn details(
+    db: &mut impl GenericClient,
+    pid: &str,
+    key: Option<&str>,
+    ids: &[i64],
+    rules: bool,
+    viewer: bool,
+    budget: i64,
+) -> Result<Details> {
+    let meta = db.query_typed_one(
+        "SELECT rules_version,CASE WHEN $3 THEN rules_markdown END,
+          CASE WHEN $3 THEN octet_length(rules_markdown) ELSE 0 END
+          + (SELECT coalesce(sum(octet_length(title)+octet_length(body)+CASE WHEN $4 THEN 0 ELSE 256 END),0)
+             FROM tasks WHERE project_id=$1 AND id=ANY($2))
+          + (SELECT coalesce(sum(octet_length(p.title)+CASE WHEN $4 THEN 0 ELSE 128 END),0)
+             FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+             WHERE d.project_id=$1 AND d.task_id=ANY($2))
+          + (SELECT coalesce(sum(octet_length(label)+CASE WHEN $4 THEN 0 ELSE 32 END),0)
+             FROM task_labels WHERE project_id=$1 AND task_id=ANY($2))
+          + CASE WHEN $4 THEN 0 ELSE (SELECT coalesce(sum(octet_length(name)+octet_length(media_type)+512),0)
+             FROM task_attachments WHERE project_id=$1 AND task_id=ANY($2) AND detached_event_id IS NULL) END
+         FROM project WHERE project_id=$1",
+        &[(&pid,Type::TEXT),(&ids,Type::INT8_ARRAY),(&rules,Type::BOOL),(&viewer,Type::BOOL)],
+    )?;
+    if meta.try_get::<_, i64>(2)? > budget {
+        return Err(AppError::ResponseLimit(if viewer {
+            "viewer show source text exceeds 4 MiB; reduce the task text or rules"
+        } else {
+            "show contains too much text for one response. Split the request into fewer task IDs; read shared rules separately if needed"
+        }.into()));
+    }
+    let sql = format!(
+        r#"SELECT w.id,t.title,t.status,t.priority,t.version,t.created_ms,t.updated_ms,t.body,
+         ARRAY(SELECT l.label FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C"),
+         COALESCE((SELECT json_agg(json_build_object('id',p.id,'status',p.status,'title',p.title,'version',p.version) ORDER BY p.id)
+          FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+          WHERE d.project_id=t.project_id AND d.task_id=t.id)::text,'[]'),
+         {ACTIVE_ATTACHMENTS},
+         EXISTS(SELECT FROM dependencies c WHERE c.project_id=t.project_id AND c.depends_on_id=t.id)
+         FROM unnest($2::bigint[]) WITH ORDINALITY AS w(id,ord)
+         LEFT JOIN tasks t ON t.project_id=$1 AND t.id=w.id ORDER BY w.ord"#
+    );
+    let rows = db.query_typed(&sql, &[(&pid, Type::TEXT), (&ids, Type::INT8_ARRAY)])?;
+    let mut missing = Vec::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id = r.try_get::<_, i64>(0)? as u64;
+        let display_id = render_keyed_task_id(key, id);
+        let Some(title) = r.try_get::<_, Option<String>>(1)? else {
+            missing.push(display_id);
+            continue;
+        };
+        let mut deps: Vec<DependencySummary> = serde_json::from_str(r.try_get(9)?)?;
+        for dep in &mut deps {
+            dep.display_id = render_keyed_task_id(key, dep.id);
+        }
+        let task = ShowTask {
+            id,
+            display_id,
+            title,
+            status: TaskStatus::from_row(r.try_get(2)?)
+                .ok_or_else(|| bad("invalid stored status"))?,
+            priority: r
+                .try_get::<_, &str>(3)?
+                .parse()
+                .map_err(|_| bad("invalid stored priority"))?,
+            version: r.try_get::<_, i64>(4)? as u64,
+            body: utf8(r.try_get(7)?)?,
+            labels: r.try_get(8)?,
+            dependency_summaries: deps,
+            attachments: serde_json::from_str(r.try_get(10)?)?,
+        };
+        items.push(Detail {
+            task,
+            created_ms: r.try_get(5)?,
+            updated_ms: r.try_get(6)?,
+            has_dependents: r.try_get(11)?,
+        });
+    }
+    if !missing.is_empty() {
+        let noun = if missing.len() == 1 { "task" } else { "tasks" };
+        return Err(AppError::NotFound(format!(
+            "{noun} {} not found in project {pid}; run tasks list to see the IDs in this project",
+            missing.join(", ")
+        )));
+    }
+    Ok(Details {
+        items,
+        rule_version: rules.then_some(meta.try_get::<_, i64>(0)? as u64),
+        rules: meta
+            .try_get::<_, Option<Vec<u8>>>(1)?
+            .map(utf8)
+            .transpose()?,
+    })
+}
+
+struct Details {
+    items: Vec<Detail>,
+    rule_version: Option<u64>,
+    rules: Option<String>,
+}
+struct Detail {
+    task: ShowTask,
+    created_ms: i64,
+    updated_ms: i64,
+    has_dependents: bool,
+}
+
+impl Details {
+    fn viewer(mut self, key: Option<&str>) -> Result<(ViewerShowPayload, bool)> {
+        let Detail {
+            task,
+            created_ms,
+            updated_ms,
+            has_dependents,
+        } = self
+            .items
+            .pop()
+            .ok_or_else(|| bad("missing viewer detail"))?;
+        let detail = TaskDetail {
+            attachments: task.attachments,
+            priority: task.priority,
+            id: task.id,
+            display_id: task.display_id,
+            status: task.status,
+            version: task.version,
+            title: task.title,
+            body: task.body,
+            deps: task.dependency_summaries.iter().map(|d| d.id).collect(),
+            labels: task.labels,
+            dependency_summaries: task.dependency_summaries,
+            rule_version: self
+                .rule_version
+                .ok_or_else(|| bad("missing rule version"))?,
+            rules: self.rules.ok_or_else(|| bad("missing project rules"))?,
+        };
+        Ok((
+            ViewerShowPayload {
+                protocol_version: viewer::PROTOCOL_VERSION,
+                project_key: key.map(str::to_owned),
+                task: detail,
+                created_ms,
+                updated_ms,
+            },
+            has_dependents,
+        ))
+    }
+}
+fn show(
+    pg: &mut PgConn,
+    pid: &str,
+    key: Option<&str>,
+    ids: &[i64],
+    include_rules: bool,
+    viewer: bool,
+) -> Result<CommandPayload> {
+    let details = details(
+        &mut pg.client,
+        pid,
+        key,
+        ids,
+        include_rules,
+        viewer,
+        4 * 1024 * 1024,
+    )?;
+    if viewer {
+        return Ok(CommandPayload::ViewerShow(details.viewer(key)?.0));
+    }
+    let Details {
+        mut items,
+        rule_version,
+        rules,
+    } = details;
+    if items.len() == 1 {
+        Ok(CommandPayload::Show(ShowPayload {
+            task: items.remove(0).task,
+            rule_version,
+            rules,
+        }))
+    } else {
+        Ok(CommandPayload::ShowMany {
+            items: items.into_iter().map(|i| i.task).collect(),
+            rule_version,
+            rules,
+        })
+    }
+}
+
+fn viewer_page(
+    pg: &mut PgConn,
+    pid: &str,
+    key: Option<&str>,
+    epoch: &str,
+    event: i64,
+    q: TaskQuery,
+) -> Result<ViewerTasksPayload> {
+    // A project-key change can change the meaning of a keyed filter even
+    // without a task event. Bind that identity as well as the process epoch.
+    let identity = format!("{epoch}:{}", key.unwrap_or(""));
+    let count = q
+        .snapshot
+        .as_deref()
+        .map(|token| viewer::validate_task_token(token, pid, &identity, event, &q))
+        .transpose()?
+        .map(integer)
+        .transpose()?;
+    let task_id = parse_ledger_task_id(&q.query, key)
+        .ok()
+        .map(integer)
+        .transpose()?;
+    let needle = q.query.to_ascii_lowercase().into_bytes();
+    let statuses = q
+        .statuses
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let priorities = q
+        .priorities
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let readiness = match q.readiness {
+        Readiness::Any => "true",
+        Readiness::Runnable => RUNNABLE,
+        Readiness::Waiting => "t.status NOT IN ('done','cancelled') AND EXISTS(
+          SELECT FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+          WHERE d.project_id=t.project_id AND d.task_id=t.id AND p.status<>'done')",
+    };
+    let dir = match q.direction {
+        Direction::Asc => "ASC",
+        Direction::Desc => "DESC",
+    };
+    let order = match q.sort {
+        TaskSort::Id => format!("t.id {dir}"),
+        TaskSort::Priority => format!("t.priority {dir},t.id"),
+        TaskSort::Status => format!("CASE t.status WHEN 'draft' THEN 0 WHEN 'todo' THEN 1 WHEN 'in-progress' THEN 2
+             WHEN 'to-verify' THEN 3 WHEN 'blocked' THEN 4 WHEN 'done' THEN 5 WHEN 'cancelled' THEN 6 ELSE 7 END {dir},t.id"),
+        TaskSort::Title => format!(r#"translate(t.title,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz') COLLATE "C" {dir},t.title COLLATE "C" {dir},t.id"#),
+        TaskSort::Created => format!("t.created_ms {dir},t.id"),
+        TaskSort::Updated => format!("t.updated_ms {dir},t.id"),
+    };
+    // A one-row count keeps an empty offset page distinguishable from an
+    // empty project. Later pages reuse the count carried in the validated token.
+    let sql = format!(
+        r#"WITH filtered AS NOT MATERIALIZED (
+        SELECT t.project_id,t.id,t.title,t.status,t.priority,t.version,t.created_ms,t.updated_ms
+        FROM tasks t WHERE t.project_id=$1
+           AND (NOT $6 OR t.status NOT IN ('done','cancelled'))
+           AND (cardinality($4)=0 OR t.status=ANY($4))
+           AND (cardinality($5)=0 OR t.priority=ANY($5))
+           AND NOT EXISTS(SELECT FROM unnest($7) f(label) WHERE NOT EXISTS(
+             SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=f.label))
+           AND ({readiness})
+           AND (octet_length($2)=0 OR CASE WHEN $3 IS NOT NULL THEN t.id=$3 ELSE {SUBSTRING} END)
+        ), page AS (SELECT * FROM filtered t ORDER BY {order} LIMIT $8 OFFSET $9)
+        SELECT c.total, t.*,
+           ARRAY(SELECT l.label FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C") AS labels,
+           (SELECT count(*) FROM task_attachments a WHERE a.project_id=t.project_id AND a.task_id=t.id AND a.detached_event_id IS NULL) AS attachments,
+           deps.*
+        FROM (SELECT coalesce($10,(SELECT count(*) FROM filtered)) AS total) c
+        LEFT JOIN page t ON true
+        LEFT JOIN LATERAL (
+          SELECT count(*) AS dependency_count,
+            count(*) FILTER(WHERE t.status NOT IN ('done','cancelled') AND p.status <> 'done') AS waiting,
+            count(*) FILTER(WHERE t.status NOT IN ('done','cancelled') AND p.status = 'to-verify') AS verifying
+          FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
+          WHERE d.project_id=t.project_id AND d.task_id=t.id
+        ) deps ON true ORDER BY {order}"#
+    );
+    let rows = pg.client.query_typed(
+        &sql,
+        &[
+            (&pid, Type::TEXT),
+            (&needle, Type::BYTEA),
+            (&task_id, Type::INT8),
+            (&statuses, Type::TEXT_ARRAY),
+            (&priorities, Type::TEXT_ARRAY),
+            (&(q.scope == Scope::Open), Type::BOOL),
+            (&q.labels, Type::TEXT_ARRAY),
+            (&integer(q.limit)?, Type::INT8),
+            (&integer(q.offset)?, Type::INT8),
+            (&count, Type::INT8),
+        ],
+    )?;
+    let total_count = rows
+        .first()
+        .ok_or_else(|| bad("viewer result missing count"))?
+        .try_get::<_, i64>("total")? as u64;
+    let snapshot = viewer::tasks_token(pid, &identity, event, total_count, &q);
+    let mut items = Vec::with_capacity(rows.len());
+    let mut bytes = 0;
+    for row in rows {
+        let Some(id) = row.try_get::<_, Option<i64>>("id")? else {
+            continue;
+        };
+        let id = id as u64;
+        let title: String = row.try_get("title")?;
+        let labels: Vec<String> = row.try_get("labels")?;
+        bytes += title.len() + labels.iter().map(String::len).sum::<usize>();
+        if bytes > 4 * 1024 * 1024 {
+            return Err(AppError::ResponseLimit(
+                "viewer task page source text exceeds 4 MiB; request a smaller page".into(),
+            ));
+        }
+        items.push(TaskItem {
+            id,
+            display_id: render_keyed_task_id(key, id),
+            title,
+            labels,
+            status: TaskStatus::from_row(row.try_get("status")?)
+                .ok_or_else(|| bad("invalid stored status"))?,
+            priority: row
+                .try_get::<_, &str>("priority")?
+                .parse()
+                .map_err(|_| bad("invalid stored priority"))?,
+            version: row.try_get::<_, i64>("version")? as u64,
+            attachment_count: row.try_get::<_, i64>("attachments")? as u64,
+            dependency_count: row.try_get::<_, i64>("dependency_count")? as u64,
+            waiting_dependency_count: row.try_get::<_, i64>("waiting")? as u64,
+            verifying_dependency_count: row.try_get::<_, i64>("verifying")? as u64,
+            created_ms: row.try_get("created_ms")?,
+            updated_ms: row.try_get("updated_ms")?,
+        });
+    }
+    let end = q.offset + items.len() as u64;
+    Ok(ViewerTasksPayload {
+        protocol_version: viewer::PROTOCOL_VERSION,
+        project_key: key.map(str::to_owned),
+        items,
+        total_count,
+        offset: q.offset,
+        limit: q.limit,
+        has_more: end < total_count,
+        next_offset: (end < total_count).then_some(end),
+        snapshot,
+    })
+}

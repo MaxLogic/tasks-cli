@@ -289,7 +289,7 @@ fn execute_query(
                 let _query = super::timing::Phase::Query.start();
                 return Ok(QueryOutput::Titles(pg.titles(project, references)?));
             }
-            other => {
+            other @ ReadRequest::Search { .. } => {
                 let _guard = pg.read_project(project)?;
                 let mut store = Store::open_pg_projection_readonly(
                     server.data_root(),
@@ -303,6 +303,15 @@ fn execute_query(
                     drop(store);
                 }
                 return result;
+            }
+            other => {
+                let _query = super::timing::Phase::Query.start();
+                let (project_key, data) = pg.task_read(project, other)?;
+                return Ok(QueryOutput::Payload {
+                    project_id: project.to_string(),
+                    project_key,
+                    data: Box::new(data),
+                });
             }
         }
     }

@@ -5,7 +5,7 @@ use postgres::{Client, GenericClient, Transaction};
 use std::path::Path;
 use uuid::Uuid;
 
-const CURRENT: i32 = 1;
+const CURRENT: i32 = 2;
 
 pub fn initialize(file: &Path) -> Result<Uuid> {
     let mut db = connect(file)?;
@@ -124,7 +124,7 @@ fn validate_layout(db: &mut impl GenericClient) -> Result<()> {
 pub(super) fn upgrade(tx: &mut Transaction<'_>) -> Result<Uuid> {
     let id = identity(tx)?;
     let version = version(tx)?;
-    if version.is_some() && version != Some(CURRENT) {
+    if version.is_some_and(|v| !(1..=CURRENT).contains(&v)) {
         return Err(bad("unsupported PostgreSQL authority schema version"));
     }
     validate_layout(tx)?;
@@ -133,6 +133,16 @@ pub(super) fn upgrade(tx: &mut Transaction<'_>) -> Result<Uuid> {
             "CREATE INDEX IF NOT EXISTS task_events ON events(project_id,task_id,event_id);
              CREATE TABLE tasks_schema(singleton boolean PRIMARY KEY CHECK(singleton), version integer NOT NULL);
              INSERT INTO tasks_schema VALUES(true,1);"
+        )?;
+    }
+    if version.unwrap_or(0) < 2 {
+        tx.batch_execute(
+            "CREATE INDEX task_priority_page ON tasks(project_id,priority,id);
+             CREATE INDEX task_status_page ON tasks(project_id,status,priority,id);
+             CREATE INDEX dependency_children ON dependencies(project_id,depends_on_id,task_id);
+             CREATE INDEX label_tasks ON task_labels(project_id,label,task_id);
+             CREATE INDEX attachment_page ON task_attachments(project_id,task_id,attachment_id);
+             UPDATE tasks_schema SET version=2;",
         )?;
     }
     validate_history_index(tx)?;

@@ -5,6 +5,7 @@
 //! remains small and bounded. One PostgreSQL session owns the authority lease
 //! and all commits. A lost session must never be replaced under an already
 //! materialized working copy.
+mod reads;
 mod schema;
 use super::{
     attachments::Download,
@@ -1797,29 +1798,28 @@ impl Authority {
         raw: &str,
     ) -> Result<u64> {
         let reference = crate::model::parse_task_ref(raw).map_err(AppError::Validation)?;
-        reference.resolve(own_key).map_err(|foreign_key| {
-            let formatted = render_keyed_task_id(Some(&foreign_key), reference.id);
-            let own_form = own_key.unwrap_or("T");
-            let owner = pg
-                .cached_query(
-                    "foreign_owner_by_key",
-                    "SELECT p.project_id, c.name FROM project p LEFT JOIN projects c USING(project_id) WHERE p.project_key = $1",
-                )
-                .ok()
-                .and_then(|stmt| pg.client.query_opt(&stmt, &[&foreign_key]).ok().flatten());
-            match owner {
-                Some(row) => {
-                    let pid: String = row.get(0);
-                    let name: Option<String> = row.get(1);
-                    let label = name.unwrap_or_else(|| pid.clone());
-                    AppError::NotFound(format!(
-                        "{formatted} belongs to project {label} ({pid}, no bound root), not to this project {project} (IDs {own_form}-N); dependencies stay within one project. Run the command in that project's root or pass --project {pid}"
-                    ))
-                }
-                None => AppError::NotFound(format!(
-                    "{formatted}: no project has key {foreign_key}; this project {project} uses {own_form}-N IDs"
-                )),
+        let foreign_key = match reference.resolve(own_key) {
+            Ok(id) => return Ok(id),
+            Err(key) => key,
+        };
+        let formatted = render_keyed_task_id(Some(&foreign_key), reference.id);
+        let own_form = own_key.unwrap_or("T");
+        let stmt = pg.cached_query(
+            "foreign_owner_by_key",
+            "SELECT p.project_id, c.name FROM project p JOIN projects c USING(project_id) WHERE p.project_key = $1",
+        )?;
+        let owner = pg.client.query_opt(&stmt, &[&foreign_key])?;
+        Err(match owner {
+            Some(row) => {
+                let pid: String = row.try_get(0)?;
+                let label: String = row.try_get(1)?;
+                AppError::NotFound(format!(
+                    "{formatted} belongs to project {label} ({pid}, no bound root), not to this project {project} (IDs {own_form}-N); dependencies stay within one project. Run the command in that project's root or pass --project {pid}"
+                ))
             }
+            None => AppError::NotFound(format!(
+                "{formatted}: no project has key {foreign_key}; this project {project} uses {own_form}-N IDs"
+            )),
         })
     }
 

@@ -965,7 +965,7 @@ impl ProjectSort {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
+pub(crate) enum Direction {
     Asc,
     Desc,
 }
@@ -1735,7 +1735,7 @@ fn catalog_hash(records: &[ProjectRecord]) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scope {
+pub(crate) enum Scope {
     Open,
     All,
 }
@@ -1760,7 +1760,7 @@ impl Scope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Readiness {
+pub(crate) enum Readiness {
     Any,
     Runnable,
     Waiting,
@@ -1788,7 +1788,7 @@ impl Readiness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskSort {
+pub(crate) enum TaskSort {
     Id,
     Priority,
     Status,
@@ -1824,21 +1824,21 @@ impl TaskSort {
     }
 }
 
-struct TaskQuery {
-    query: String,
-    scope: Scope,
-    statuses: Vec<TaskStatus>,
-    priorities: Vec<Priority>,
-    labels: Vec<String>,
-    readiness: Readiness,
-    sort: TaskSort,
-    direction: Direction,
-    offset: u64,
-    limit: u64,
-    snapshot: Option<String>,
+pub(crate) struct TaskQuery {
+    pub(crate) query: String,
+    pub(crate) scope: Scope,
+    pub(crate) statuses: Vec<TaskStatus>,
+    pub(crate) priorities: Vec<Priority>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) readiness: Readiness,
+    pub(crate) sort: TaskSort,
+    pub(crate) direction: Direction,
+    pub(crate) offset: u64,
+    pub(crate) limit: u64,
+    pub(crate) snapshot: Option<String>,
 }
 
-fn task_request(value: Value) -> Result<TaskQuery, AppError> {
+pub(crate) fn task_request(value: Value) -> Result<TaskQuery, AppError> {
     let map = request_object(value)?;
     reject_unknown_keys(
         &map,
@@ -1916,7 +1916,7 @@ fn task_params(query: &TaskQuery) -> Value {
     })
 }
 
-fn tasks_token(
+pub(crate) fn tasks_token(
     project_id: &str,
     file_identity: &str,
     max_event_id: i64,
@@ -1935,7 +1935,7 @@ fn tasks_token(
 }
 
 /// Validate everything except the bound count, which a valid page reuses.
-fn validate_task_token(
+pub(crate) fn validate_task_token(
     token: &str,
     project_id: &str,
     file_identity: &str,
