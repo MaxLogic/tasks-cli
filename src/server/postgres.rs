@@ -7,6 +7,7 @@
 //! materialized working copy.
 mod reads;
 mod schema;
+mod search;
 use super::{
     attachments::Download,
     maintenance,

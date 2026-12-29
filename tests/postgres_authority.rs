@@ -1431,3 +1431,164 @@ fn pg19_reads_upgrade_from_v1() {
     assert_eq!(row.get::<_, String>(0), "retained");
     assert_eq!(row.get::<_, i64>(1), 5);
 }
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_search() {
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|db| {
+        db.batch_execute(r"INSERT INTO tasks SELECT project_id,i,
+              CASE i WHEN 2 THEN 'Cache Latency' WHEN 3 THEN 'Cache Latency' WHEN 4 THEN 'Cache' ELSE 'Other' END,
+              CASE i WHEN 1 THEN convert_to('cache latency','utf8')
+                WHEN 5 THEN decode('6100','hex')||convert_to('Źródło %_\000 EndToken','utf8')
+                WHEN 6 THEN convert_to('HeadTerm '||(SELECT string_agg('w'||x,' ') FROM generate_series(1,120000) x)||' TailTerm','utf8')
+                WHEN 7 THEN convert_to(repeat('z',1048569)||' marker','utf8') ELSE 'ordinary'::bytea END,
+              CASE i WHEN 3 THEN 'done' ELSE 'todo' END,1,i,i,'P2'
+              FROM project,generate_series(1,7) i;
+            UPDATE project SET next_task_number=8;
+            INSERT INTO task_labels SELECT project_id,i,'performance' FROM project,generate_series(1,2) i;
+            INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;").unwrap();
+    });
+    let ids = |args: &[&str]| {
+        f.exec(args)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = f.exec(&["search", "cache latency", "--ranked", "--limit", "1"]);
+    assert_eq!(first["items"][0]["id"], 2);
+    assert_eq!(first["items"][0]["display_id"], "ALP-002");
+    assert_eq!(first["items"][0]["labels"], json!(["performance"]));
+    assert!(first["items"][0].get("body").is_none());
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(
+        ids(&["search", "cache latency", "--ranked", "--offset", "1"]),
+        [3, 1]
+    );
+    assert_eq!(
+        ids(&[
+            "search",
+            "cac lat",
+            "--ranked",
+            "--prefix",
+            "--label",
+            "PERFORMANCE"
+        ]),
+        [2, 1]
+    );
+    assert!(ids(&["search", "cache | nonexisting", "--ranked"]).is_empty());
+    assert!(ids(&["search", "\" OR *", "--ranked"]).is_empty());
+    for term in ["%", "_", r"\000", "Źródło", "endtoken"] {
+        assert_eq!(ids(&["search", term]), [5], "{term}");
+    }
+    assert!(ids(&["search", "źródło"]).is_empty());
+    assert_eq!(ids(&["search", "Źródło endtoken", "--ranked"]), [5]);
+    assert_eq!(ids(&["search", "headterm tailterm", "--ranked"]), [6]);
+    assert_eq!(ids(&["search", "hea tai", "--ranked", "--prefix"]), [6]);
+    assert!(ids(&["search", "headterm banana", "--ranked"]).is_empty());
+    assert_eq!(ids(&["search", "marker", "--ranked"]), [7]);
+    assert_eq!(
+        f.exec(&["show", "7"])["body"].as_str().unwrap().len(),
+        1048576
+    );
+    // A word outside PostgreSQL's lexeme limit cannot weaken an AND.
+    assert!(ids(&["search", &format!("cache {}", "z".repeat(2047)), "--ranked"]).is_empty());
+    assert_eq!(ids(&["search", &"cache ".repeat(64), "--ranked"]).len(), 4);
+    assert_eq!(
+        f.call(&["search", "cache", "--ranked", "--after", "1"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let plain = f.exec(&["search", "CACHE", "--limit", "2"]);
+    assert_eq!(plain["next_after"], 2);
+    assert_eq!(ids(&["search", "cache", "--after", "2"]), [3, 4]);
+    assert_eq!(ids(&["search", "cache", "--label", "Performance"]), [1, 2]);
+    for term in ["  ".to_owned(), "x ".repeat(65), "x".repeat(4097)] {
+        assert_eq!(
+            f.call(&["search", &term, "--ranked"]).status.code(),
+            Some(2)
+        );
+    }
+    f.assert_no_project_files();
+    assert_eq!(
+        f.call(&[
+            "update",
+            "2",
+            "--title",
+            "changedterm",
+            "--expect-version",
+            "99"
+        ])
+        .status
+        .code(),
+        Some(4)
+    );
+    assert!(ids(&["search", "changedterm", "--ranked"]).is_empty());
+    f.exec(&[
+        "update",
+        "2",
+        "--title",
+        "changedterm",
+        "--expect-version",
+        "1",
+    ]);
+    assert_eq!(ids(&["search", "changedterm", "--ranked"]), [2]);
+    assert_eq!(ids(&["search", "cache latency", "--ranked"]), [3, 1]);
+    assert_eq!(f.schema.0.query_one("SELECT convert_from(substring(body FROM 3),'UTF8') FROM tasks WHERE project_id=$1 AND id=5",&[&FIRST]).unwrap().get::<_,String>(0),r"Źródło %_\000 EndToken");
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_search_backfill_and_rollback() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = support::temp::TempDir::new();
+    let (mut schema, cfg) = test_schema(temp.path());
+    schema
+        .0
+        .batch_execute(include_str!("../src/server/postgres.sql"))
+        .unwrap();
+    schema.0.batch_execute("INSERT INTO server_identity VALUES (1,'10000000-0000-4000-8000-000000000001');
+       INSERT INTO project VALUES ('40000000-0000-4000-8000-000000000001','',1,2,'OLD');
+       INSERT INTO tasks SELECT project_id,1,'urgent',decode('610062','hex'),'todo',1,1,1,'P2' FROM project;").unwrap();
+    let indexes = |db: &mut Client, words: &str| {
+        db.query_one(
+            "SELECT document @@ plainto_tsquery('simple',$1) FROM task_search WHERE task_id=1",
+            &[&words],
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    };
+    for _ in 0..2 {
+        authority::migrate(&cfg).unwrap();
+        assert!(indexes(&mut schema.0, "urgent a b"));
+    }
+    schema
+        .0
+        .batch_execute("BEGIN; UPDATE tasks SET body='replacement' WHERE id=1;")
+        .unwrap();
+    assert!(indexes(&mut schema.0, "replacement"));
+    assert!(!indexes(&mut schema.0, "a b"));
+    schema.0.batch_execute("ROLLBACK").unwrap();
+    assert!(indexes(&mut schema.0, "urgent a b"));
+    assert!(!indexes(&mut schema.0, "replacement"));
+    schema
+        .0
+        .batch_execute("ALTER TABLE tasks DISABLE TRIGGER update_search")
+        .unwrap();
+    assert!(authority::open(&temp.path().join("host"), &cfg).is_err());
+    schema
+        .0
+        .batch_execute(
+            "ALTER TABLE tasks ENABLE TRIGGER update_search; DROP INDEX task_search_terms",
+        )
+        .unwrap();
+    assert!(authority::open(&temp.path().join("host"), &cfg).is_err());
+}

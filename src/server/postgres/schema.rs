@@ -5,7 +5,7 @@ use postgres::{Client, GenericClient, Transaction};
 use std::path::Path;
 use uuid::Uuid;
 
-const CURRENT: i32 = 2;
+const CURRENT: i32 = 3;
 
 pub fn initialize(file: &Path) -> Result<Uuid> {
     let mut db = connect(file)?;
@@ -75,10 +75,10 @@ pub(super) fn check(db: &mut Client) -> Result<()> {
         ));
     }
     validate_layout(db)?;
-    validate_history_index(db)
+    validate_indexes(db)
 }
 
-fn validate_history_index(db: &mut impl GenericClient) -> Result<()> {
+fn validate_indexes(db: &mut impl GenericClient) -> Result<()> {
     // IF NOT EXISTS alone accepts a failed concurrent build or a name collision.
     let usable: bool = db.query_one(
         "SELECT EXISTS(SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
@@ -91,6 +91,22 @@ fn validate_history_index(db: &mut impl GenericClient) -> Result<()> {
     )?.get(0);
     if !usable {
         return Err(bad("missing or invalid task_events index; rebuild it on events(project_id,task_id,event_id) and run admin migrate"));
+    }
+    let search: bool = db.query_one(
+        "SELECT EXISTS(SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+          JOIN pg_am a ON a.oid=c.relam
+          WHERE i.indexrelid=to_regclass('task_search_terms') AND i.indrelid=to_regclass('task_search')
+            AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND a.amname='gin'
+            AND i.indnkeyatts=2 AND pg_get_indexdef(c.oid,1,true)='document'
+            AND pg_get_indexdef(c.oid,2,true)='(ARRAY[project_id])')
+         AND EXISTS(SELECT FROM pg_trigger WHERE tgrelid='tasks'::regclass
+            AND tgname='update_search' AND tgenabled IN ('O','A'))",
+        &[],
+    )?.get(0);
+    if !search {
+        return Err(bad(
+            "incomplete search index or trigger; verify the PostgreSQL restore",
+        ));
     }
     Ok(())
 }
@@ -145,6 +161,12 @@ pub(super) fn upgrade(tx: &mut Transaction<'_>) -> Result<Uuid> {
              UPDATE tasks_schema SET version=2;",
         )?;
     }
-    validate_history_index(tx)?;
+    if version.unwrap_or(0) < 3 {
+        // Building the derived index for an existing authority is offline
+        // maintenance and may legitimately exceed the HTTP statement timeout.
+        tx.batch_execute("SET LOCAL statement_timeout = 0")?;
+        tx.batch_execute(include_str!("search.sql"))?;
+    }
+    validate_indexes(tx)?;
     Ok(id)
 }

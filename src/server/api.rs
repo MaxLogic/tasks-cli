@@ -289,21 +289,6 @@ fn execute_query(
                 let _query = super::timing::Phase::Query.start();
                 return Ok(QueryOutput::Titles(pg.titles(project, references)?));
             }
-            other @ ReadRequest::Search { .. } => {
-                let _guard = pg.read_project(project)?;
-                let mut store = Store::open_pg_projection_readonly(
-                    server.data_root(),
-                    &project.to_string(),
-                    pg.snapshot_epoch(),
-                    pg.project_keys(),
-                )?;
-                let result = query_in_store(server, &mut store, other);
-                {
-                    let _close = super::timing::Phase::Close.start();
-                    drop(store);
-                }
-                return result;
-            }
             other => {
                 let _query = super::timing::Phase::Query.start();
                 let (project_key, data) = pg.task_read(project, other)?;

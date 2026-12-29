@@ -93,6 +93,24 @@ impl Authority {
         let key: Option<String> = meta.try_get(0)?;
         let own = key.as_deref();
         let data = match request {
+            ReadRequest::Search {
+                text,
+                ranked,
+                prefix,
+                label,
+                after,
+                offset,
+                limit,
+            } => super::search::Search {
+                text,
+                ranked,
+                prefix,
+                label,
+                after,
+                offset,
+                limit,
+            }
+            .page(&mut pg.client, &pid, own)?,
             ReadRequest::List {
                 status,
                 after,
