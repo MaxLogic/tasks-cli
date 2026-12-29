@@ -1611,7 +1611,7 @@ fn pg19_search_backfill_and_rollback() {
 }
 
 impl Hosted {
-    fn export(&self) -> reqwest::blocking::Response {
+    fn signer(&self) -> tasks_cli::remote::signing::SigningIdentity {
         let tasks_cli::remote::config::Profile::Remote {
             server_id,
             credential_id,
@@ -1621,11 +1621,15 @@ impl Hosted {
         else {
             panic!("expected remote profile")
         };
-        let signer = tasks_cli::remote::signing::SigningIdentity {
+        tasks_cli::remote::signing::SigningIdentity {
             server_id,
             credential_id,
             key: tasks_cli::remote::credentials::load_key(&credential_file).unwrap(),
-        };
+        }
+    }
+
+    fn export(&self) -> reqwest::blocking::Response {
+        let signer = self.signer();
         let path = format!("/v1/projects/{FIRST}/export");
         let headers = signer
             .sign_now(&http::Method::GET, &path.parse().unwrap(), b"", None)
@@ -1640,6 +1644,53 @@ impl Hosted {
             .send()
             .unwrap()
     }
+    // Send just enough of a signed request for the service to hold its slot.
+    fn open_request(&self, method: http::Method, path: &str, body: &[u8]) -> std::net::TcpStream {
+        use std::io::Write;
+        let headers = self
+            .signer()
+            .sign_now(&method, &path.parse().unwrap(), body, None)
+            .unwrap();
+        let mut socket = std::net::TcpStream::connect(self._backend.address).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let mut request=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",body.len());
+        for (k, v) in &headers {
+            if k != http::header::CONTENT_LENGTH {
+                request.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap()));
+            }
+        }
+        request.push_str("\r\n");
+        socket.write_all(request.as_bytes()).unwrap();
+        socket
+    }
+
+    fn assert_all_slots_available(&mut self) {
+        use tasks_cli::server::transport::MAX_OPERATIONS;
+        let admitted = |db: &mut Client| {
+            db.query_one("SELECT count(*) FROM replay_nonces", &[])
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        let before = admitted(&mut self.schema.0);
+        let pending = (0..MAX_OPERATIONS)
+            .map(|_| {
+                self.open_request(
+                    http::Method::POST,
+                    &format!("/v1/projects/{FIRST}/query"),
+                    br#"{"op":"rules"}"#,
+                )
+            })
+            .collect::<Vec<_>>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while admitted(&mut self.schema.0) - before < MAX_OPERATIONS as i64 {
+            assert!(std::time::Instant::now()<deadline,"all {MAX_OPERATIONS} operation slots must recover with stalled sockets still open; got {}",admitted(&mut self.schema.0)-before);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        drop(pending);
+    }
+
     fn readers(&mut self) -> i64 {
         self.schema.0.query_one("SELECT count(*) FROM pg_stat_activity
             WHERE datname=current_database() AND usename=current_user AND application_name='tasks-export'",&[])
@@ -1667,7 +1718,7 @@ fn pg19_export() {
     let mut f = Hosted::new(|db| {
         db.batch_execute("INSERT INTO tasks SELECT project_id,i,CASE i WHEN 20 THEN 'before-edit' ELSE 'Task '||i END,
            CASE i WHEN 1 THEN decode('6100620d0a','hex') ELSE convert_to(repeat('x',550000),'UTF8') END,
-           'todo',1,i,i,'P2' FROM project,generate_series(1,20) i WHERE project_key='ALP';
+           CASE WHEN i=2 THEN 'done' ELSE 'todo' END,1,i,i,'P2' FROM project,generate_series(1,20) i WHERE project_key='ALP';
            UPDATE project SET next_task_number=21, rules_markdown=decode('720075','hex') WHERE project_key='ALP';
            INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;
            INSERT INTO dependencies SELECT project_id,20,1 FROM project WHERE project_key='ALP';
@@ -1721,6 +1772,9 @@ fn pg19_export() {
     assert!(!markdown.contains("old.txt"));
     assert!(markdown.contains("### ALP-020 before-edit\nStatus: todo\nVersion: 1\nDepends on: ALP-001\nLabels: last\nPriority: P2\nBody:\n"));
     assert!(!markdown.contains("after-edit"));
+    assert!(
+        markdown.find("### ALP-020 ").unwrap() < markdown.find("## done\n\n### ALP-002 ").unwrap()
+    );
     f.wait_for_reader_close();
     let mut held = [f.export(), f.export()];
     for paused in &mut held {
@@ -1739,4 +1793,29 @@ fn pg19_export() {
         f.wait_for_reader_close();
     }
     assert_eq!(f.exec(&["show", "20"])["title"], "after-edit");
+
+    // A client keeps TCP open without draining the response. Waiting for
+    // the sender's queue alone cannot release bytes held by a blocked socket.
+    let path = format!("/v1/projects/{FIRST}/export");
+    let stalled = (0..2)
+        .map(|_| {
+            let mut socket = BufReader::new(f.open_request(http::Method::GET, &path, b""));
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+            socket.read_exact(&mut [0u8; 1000]).unwrap();
+            socket
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(f.readers(), 2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+    while f.readers() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stalled reader never expired"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    f.assert_all_slots_available();
+    drop(stalled);
 }

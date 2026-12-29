@@ -28,7 +28,7 @@ titles, and attachment downloads query PostgreSQL directly.
 
 On each start, the server initializes a private, disposable working directory
 under `--data-root` and materializes lean per-project SQLite working copies on
-demand for the established FTS5, export, validation and snapshot code. Cold and
+demand for task mutation validation. Cold and
 append-only tables (attachment envelopes, imports, historical events, and
 mutation receipts) stay in PostgreSQL rather than duplicating into ephemeral
 storage, and idle project working copies are evicted LRU when total working-copy
@@ -41,8 +41,14 @@ while the service runs.
 Changed rows and the request receipt commit in one synchronous PostgreSQL
 transaction before publication in the local working copy. A lost session or
 uncertain commit requires a fresh process. Recover an interrupted request with
-its existing ID. A singleton connection serializes PostgreSQL work. Deploy one
-server instance.
+its existing ID. Deploy one server instance.
+
+Allow three database connections for the server. One holds the authority lease
+and serializes writes. Each active Markdown export opens a read-only connection,
+imports a snapshot from the writer and fetches up to eight tasks at a time.
+Writers can commit while the client reads. Exports share two transfer slots
+with attachment uploads and downloads. A stalled stream closes after 15 seconds
+without progress. The whole export has a five-minute deadline.
 
 ## First installation
 

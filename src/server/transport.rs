@@ -80,7 +80,7 @@ impl ConnectionControl {
         if self.0.cancelled.load(Ordering::Acquire) {
             Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "attachment transfer expired",
+                "transfer expired",
             ))
         } else {
             Ok(())
@@ -542,11 +542,7 @@ async fn dispatch(
                 let timeout = Duration::from_secs(600)
                     .saturating_sub(started.elapsed())
                     .min(Duration::from_secs(15));
-                let data = axum::body::Bytes::from_owner(TransferBytes {
-                    bytes: chunk.to_vec(),
-                    permit: Some(transfer.clone()),
-                    released: released.clone(),
-                });
+                let data = TransferBytes::frame(chunk.to_vec(), &transfer, &released);
                 if !matches!(
                     tokio::time::timeout(timeout, sender.send_data(data)).await,
                     Ok(Ok(()))
@@ -635,6 +631,13 @@ async fn dispatch(
     }
     let server = state.server.clone();
     if parts.method == axum::http::Method::GET && parts.uri.path().ends_with("/export") {
+        let Some(connection) = connection else {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "transport",
+                "exports require cancellable transport",
+            );
+        };
         // A slow export retains an operation permit. Cap its dedicated
         // read-only sessions at the existing transfer budget so it cannot
         // consume every operation slot. Never queue while holding a permit.
@@ -670,6 +673,11 @@ async fn dispatch(
             let _transfer = transfer;
             let result =
                 super::export::ExportWriter::new(sender, permit).run(&server, project, source);
+            if result.is_err() {
+                // A full socket write queue can retain frames and operation
+                // permits after the body channel has already been aborted.
+                connection.abort();
+            }
             stream_log.export_finished(result.is_ok());
         });
         return (
@@ -729,10 +737,23 @@ struct ResponseBytes {
     bytes: Vec<u8>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
-struct TransferBytes {
+pub(super) struct TransferBytes {
     bytes: Vec<u8>,
     permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     released: Arc<tokio::sync::Notify>,
+}
+impl TransferBytes {
+    pub(super) fn frame(
+        bytes: Vec<u8>,
+        permit: &Arc<tokio::sync::OwnedSemaphorePermit>,
+        released: &Arc<tokio::sync::Notify>,
+    ) -> axum::body::Bytes {
+        axum::body::Bytes::from_owner(Self {
+            bytes,
+            permit: Some(permit.clone()),
+            released: released.clone(),
+        })
+    }
 }
 impl Drop for TransferBytes {
     fn drop(&mut self) {

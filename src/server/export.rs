@@ -26,15 +26,7 @@ pub(crate) struct ExportWriter {
     count: u64,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     buffer: Vec<u8>,
-}
-struct FrameBytes {
-    bytes: Vec<u8>,
-    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
-}
-impl AsRef<[u8]> for FrameBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
+    released: Arc<tokio::sync::Notify>,
 }
 impl ExportWriter {
     pub fn new(
@@ -49,6 +41,7 @@ impl ExportWriter {
             count: 0,
             permit: Arc::new(permit),
             buffer: Vec::with_capacity(CHUNK_BYTES),
+            released: Arc::new(tokio::sync::Notify::new()),
         }
     }
     fn flush_buffer(&mut self) -> std::io::Result<()> {
@@ -80,10 +73,12 @@ impl ExportWriter {
             .block_on(async {
                 tokio::time::timeout(
                     remaining,
-                    self.sender.send_data(Bytes::from_owner(FrameBytes {
-                        bytes,
-                        _permit: self.permit.clone(),
-                    })),
+                    self.sender
+                        .send_data(super::transport::TransferBytes::frame(
+                            bytes,
+                            &self.permit,
+                            &self.released,
+                        )),
                 )
                 .await
             })
@@ -128,6 +123,29 @@ impl ExportWriter {
         if result.is_err() {
             self.sender
                 .abort(std::io::Error::other("export stream did not complete"));
+        } else {
+            // Hyper can still hold the final frames while a socket is blocked.
+            // Close the queue and wait for them under the same deadlines.
+            drop(self.sender);
+            while Arc::strong_count(&self.permit) > 1 {
+                let remaining = Duration::from_secs(300)
+                    .saturating_sub(self.started.elapsed())
+                    .min(Duration::from_secs(15));
+                if remaining.is_zero()
+                    || self
+                        .runtime
+                        .block_on(async {
+                            tokio::time::timeout(remaining, self.released.notified()).await
+                        })
+                        .is_err()
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "export stream deadline exceeded",
+                    )
+                    .into());
+                }
+            }
         }
         result
     }
