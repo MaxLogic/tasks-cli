@@ -123,31 +123,35 @@ impl ExportWriter {
         if result.is_err() {
             self.sender
                 .abort(std::io::Error::other("export stream did not complete"));
-        } else {
-            // Hyper can still hold the final frames while a socket is blocked.
-            // Close the queue and wait for them under the same deadlines.
-            drop(self.sender);
-            while Arc::strong_count(&self.permit) > 1 {
-                let remaining = Duration::from_secs(300)
-                    .saturating_sub(self.started.elapsed())
-                    .min(Duration::from_secs(15));
-                if remaining.is_zero()
-                    || self
-                        .runtime
-                        .block_on(async {
-                            tokio::time::timeout(remaining, self.released.notified()).await
-                        })
-                        .is_err()
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "export stream deadline exceeded",
-                    )
-                    .into());
-                }
+            return result;
+        }
+        self.drain(Duration::from_secs(300))
+    }
+
+    fn drain(self, maximum: Duration) -> Result<(), AppError> {
+        // Hyper can still hold the final frames while a socket is blocked.
+        // Close the queue and wait for them under the same deadlines.
+        drop(self.sender);
+        while Arc::strong_count(&self.permit) > 1 {
+            let remaining = maximum
+                .saturating_sub(self.started.elapsed())
+                .min(Duration::from_secs(15));
+            if remaining.is_zero()
+                || self
+                    .runtime
+                    .block_on(async {
+                        tokio::time::timeout(remaining, self.released.notified()).await
+                    })
+                    .is_err()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "export stream deadline exceeded",
+                )
+                .into());
             }
         }
-        result
+        Ok(())
     }
 }
 impl Write for ExportWriter {
@@ -212,6 +216,33 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(body);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_terminal_frame_obeys_the_remaining_stream_deadline() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (sender, body) = http_body_util::channel::Channel::<Bytes, std::io::Error>::new(2);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut writer = ExportWriter::new(sender, permit);
+            writer
+                .send(ExportFrame::End {
+                    task_count: 0,
+                    byte_count: 0,
+                    sha256: crate::markdown::sha256(&[]),
+                })
+                .unwrap();
+            writer.drain(Duration::from_millis(50))
+        })
+        .await
+        .unwrap();
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("deadline exceeded"));
         assert_eq!(semaphore.available_permits(), 0);
         drop(body);
         assert_eq!(semaphore.available_permits(), 1);
