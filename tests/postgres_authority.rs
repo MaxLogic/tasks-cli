@@ -515,13 +515,31 @@ fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
     let downloaded_path = get_out["items"][0]["path"].as_str().unwrap();
     assert_eq!(std::fs::read(downloaded_path).unwrap(), payload_bytes);
 
-    // Verify history after update & attach reads full events from PostgreSQL.
+    // Verify history after update & attach reads full events from PostgreSQL,
+    // including paged history (`--after`/`--limit`) predecessor diffing.
     let hist_after = exec(&["--project", &ids[0], "history", "ALP-001"]);
     assert_eq!(hist_after["items"].as_array().unwrap().len(), 3);
     assert_eq!(
         hist_after["items"][1]["changed_fields"],
         serde_json::json!(["title"])
     );
+    let hist_page2 = exec(&[
+        "--project",
+        &ids[0],
+        "history",
+        "ALP-001",
+        "--after",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(hist_page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(hist_page2["items"][0]["event_id"], 2);
+    assert_eq!(
+        hist_page2["items"][0]["changed_fields"],
+        serde_json::json!(["title"])
+    );
+    assert_eq!(hist_page2["has_more"], true);
 
     // Verify buffered streaming export succeeds and matches content.
     let export_out = temp.path().join("export.md");
@@ -850,12 +868,24 @@ fn projection_concurrency_foreign_keys_and_eviction() {
             chunked = true;
         }
     }
-    // Read a small prefix of the body (Begin + first Chunk bytes) so ExportWriter
-    // is deterministically inside write_markdown's WAL snapshot transaction and
-    // blocked on Channel(2) + socket backpressure with ~2.5 MiB remaining.
-    let mut prefix = [0u8; 512];
-    let n_prefix = reader.read(&mut prefix).unwrap();
-    assert!(n_prefix > 0, "expected initial export stream bytes");
+    // Read body bytes until at least one `chunk` frame has arrived (proving
+    // ExportWriter is inside write_markdown's WAL snapshot transaction) while
+    // asserting `end` has not arrived yet (stream is genuinely mid-flight).
+    let mut raw_body = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = reader.read(&mut buf).unwrap();
+        assert!(n > 0, "export ended prematurely before chunk frame");
+        raw_body.extend_from_slice(&buf[..n]);
+        let preview = String::from_utf8_lossy(&raw_body);
+        if preview.contains("\"kind\":\"chunk\"") {
+            assert!(
+                !preview.contains("\"kind\":\"end\""),
+                "export already finished before concurrent write test"
+            );
+            break;
+        }
+    }
 
     // Concurrent mutation on the SAME project must commit promptly without waiting for the export!
     let updated = exec(&[
@@ -871,7 +901,6 @@ fn projection_concurrency_foreign_keys_and_eviction() {
     assert_eq!(updated["version"], 3);
 
     // Now drain the paused export stream and confirm it finished cleanly with the pre-update snapshot.
-    let mut raw_body = prefix[..n_prefix].to_vec();
     reader.read_to_end(&mut raw_body).unwrap();
     let body = if chunked {
         decode_chunked(&raw_body)

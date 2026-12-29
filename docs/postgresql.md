@@ -87,6 +87,16 @@ the service and run `admin revoke CREDENTIAL_UUID` with the same configuration.
    PostgreSQL dump first and reconcile differences before changing authority.
    Never fall back to a stale copy automatically.
 
+### Upgrading an existing PostgreSQL authority
+
+Fresh imports create `task_events` automatically. When upgrading an existing
+PostgreSQL authority database to a release that queries task history directly
+from PostgreSQL, add the index online in the authority's schema:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS task_events ON events(project_id,task_id,event_id);
+```
+
 ## Testing
 
 Use an isolated development login with schema creation rights. Point

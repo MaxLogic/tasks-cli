@@ -239,21 +239,32 @@ impl OwnedSlotLock {
         }
     }
 
-    fn write_owned(self: &Arc<Self>) -> OwnedWriteGuard {
+    fn acquire_for_materialize(
+        self: &Arc<Self>,
+        materialized: &AtomicBool,
+    ) -> std::result::Result<OwnedWriteGuard, OwnedReadGuard> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *state != 0 {
+        loop {
+            if materialized.load(Ordering::Acquire) && *state >= 0 {
+                *state += 1;
+                return Err(OwnedReadGuard {
+                    lock: Arc::clone(self),
+                });
+            }
+            if *state == 0 {
+                *state = -1;
+                return Ok(OwnedWriteGuard {
+                    lock: Arc::clone(self),
+                    active: true,
+                });
+            }
             state = self
                 .cv
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        *state = -1;
-        OwnedWriteGuard {
-            lock: Arc::clone(self),
-            active: true,
         }
     }
 
@@ -585,7 +596,10 @@ impl Authority {
                 return Ok(ProjectReadGuard { _guard: guard });
             }
         }
-        let excl = slot.lifecycle.write_owned();
+        let excl = match slot.lifecycle.acquire_for_materialize(&slot.materialized) {
+            Ok(excl) => excl,
+            Err(guard) => return Ok(ProjectReadGuard { _guard: guard }),
+        };
         let materialized_now = if !slot.materialized.load(Ordering::Acquire) {
             let bytes = self.materialize_project(project, false)?;
             slot.bytes.store(bytes, Ordering::Relaxed);
@@ -622,7 +636,16 @@ impl Authority {
                 });
             }
         }
-        let excl = slot.lifecycle.write_owned();
+        let excl = match slot.lifecycle.acquire_for_materialize(&slot.materialized) {
+            Ok(excl) => excl,
+            Err(life) => {
+                return Ok(ProjectWriteGuard {
+                    slot,
+                    _life: life,
+                    _write: write,
+                })
+            }
+        };
         let materialized_now = if !slot.materialized.load(Ordering::Acquire) {
             let bytes = self.materialize_project(project, create_if_missing)?;
             slot.bytes.store(bytes, Ordering::Relaxed);
@@ -2421,12 +2444,13 @@ mod tests {
     #[test]
     fn projection_cache_evicts_lru_idle_and_skips_pinned_slots() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = ProjectionCache::with_max_bytes(200);
+        let cache = ProjectionCache::with_max_bytes(300);
         let p1 = Uuid::new_v4();
         let p2 = Uuid::new_v4();
         let p3 = Uuid::new_v4();
+        let p4 = Uuid::new_v4();
 
-        for (id, bytes) in [(p1, 100u64), (p2, 100), (p3, 100)] {
+        for (id, bytes) in [(p1, 100u64), (p2, 100), (p3, 100), (p4, 100)] {
             let pdir = dir.path().join("projects").join(id.to_string());
             std::fs::create_dir_all(&pdir).unwrap();
             std::fs::write(pdir.join("TASKS.sqlite"), b"dummy").unwrap();
@@ -2435,32 +2459,46 @@ mod tests {
             slot.materialized.store(true, Ordering::Release);
         }
 
-        // Pin oldest project p1 with a read guard (e.g., streaming export).
+        // Order by last_used: p1 (oldest, pinned) < p2 (oldest idle) < p3 (newer idle) < p4 (keep).
         let s1 = cache.slot(p1).unwrap();
         let _pinned = s1.lifecycle.read_owned();
-        // Touch p1 again? No, re-set p1 last_used to oldest so p1 is LRU candidate.
-        s1.last_used.store(0, Ordering::Relaxed);
+        s1.last_used.store(1, Ordering::Relaxed);
+        let s2 = cache.slot(p2).unwrap();
+        s2.last_used.store(2, Ordering::Relaxed);
+        let s3 = cache.slot(p3).unwrap();
+        s3.last_used.store(3, Ordering::Relaxed);
+        let s4 = cache.slot(p4).unwrap();
+        s4.last_used.store(4, Ordering::Relaxed);
 
-        // Evicting with keep=p3 must skip pinned p1 and evict idle p2 instead.
-        cache.evict_if_needed(dir.path(), p3);
+        // Total is 400 > 300; evicting with keep=p4 must skip pinned p1,
+        // evict older idle p2, and retain newer idle p3 and kept p4.
+        cache.evict_if_needed(dir.path(), p4);
         assert!(
             s1.materialized.load(Ordering::Acquire),
             "pinned slot must not be evicted"
         );
         assert!(dir.path().join("projects").join(p1.to_string()).exists());
 
-        let s2 = cache.slot(p2).unwrap();
         assert!(
             !s2.materialized.load(Ordering::Acquire),
-            "oldest idle slot must be evicted to satisfy budget"
+            "oldest idle slot p2 must be evicted to satisfy budget"
         );
         assert!(!dir.path().join("projects").join(p2.to_string()).exists());
 
-        // Once the reader finishes, evict_idle frees p1 and p3.
+        assert!(
+            s3.materialized.load(Ordering::Acquire),
+            "newer idle slot p3 must be retained once budget is satisfied"
+        );
+        assert!(dir.path().join("projects").join(p3.to_string()).exists());
+
+        // Once the reader finishes, evict_idle frees all remaining slots.
         drop(_pinned);
         cache.evict_idle(dir.path());
         assert!(!s1.materialized.load(Ordering::Acquire));
+        assert!(!s3.materialized.load(Ordering::Acquire));
+        assert!(!s4.materialized.load(Ordering::Acquire));
         assert!(!dir.path().join("projects").join(p1.to_string()).exists());
         assert!(!dir.path().join("projects").join(p3.to_string()).exists());
+        assert!(!dir.path().join("projects").join(p4.to_string()).exists());
     }
 }
