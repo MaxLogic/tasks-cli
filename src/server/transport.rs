@@ -635,12 +635,18 @@ async fn dispatch(
     }
     let server = state.server.clone();
     if parts.method == axum::http::Method::GET && parts.uri.path().ends_with("/export") {
+        // A slow export retains an operation permit. Cap its dedicated
+        // read-only sessions at the existing transfer budget so it cannot
+        // consume every operation slot. Never queue while holding a permit.
+        let Ok(transfer) = state.transfers.clone().try_acquire_owned() else {
+            return ServiceError::Capacity.into_response();
+        };
         let prepared = tokio::task::spawn_blocking(move || {
             let prepared = super::api::prepare_export(&server, &parts.uri);
-            (prepared, permit, server)
+            (prepared, permit, transfer, server)
         })
         .await;
-        let (prepared, permit, server) = match prepared {
+        let (prepared, permit, transfer, server) = match prepared {
             Ok(value) => value,
             Err(_) => {
                 return error(
@@ -650,8 +656,8 @@ async fn dispatch(
                 )
             }
         };
-        let (store, export_guard) = match prepared {
-            Ok(super::api::ExportPreparation::Ready(store, guard)) => (store, guard),
+        let (project, source) = match prepared {
+            Ok(super::api::ExportPreparation::Ready(project, source)) => (project, source),
             Ok(super::api::ExportPreparation::Refused(reply)) => {
                 return json_response(reply, permit)
             }
@@ -661,9 +667,9 @@ async fn dispatch(
             http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(2);
         let mut stream_log = log.handoff();
         tokio::task::spawn_blocking(move || {
-            let _server = server;
-            let _export_guard = export_guard;
-            let result = super::export::ExportWriter::new(sender, permit).run(*store);
+            let _transfer = transfer;
+            let result =
+                super::export::ExportWriter::new(sender, permit).run(&server, project, source);
             stream_log.export_finished(result.is_ok());
         });
         return (

@@ -1184,7 +1184,7 @@ pub fn handle(
 }
 
 pub(crate) enum ExportPreparation {
-    Ready(Box<Store>, Option<super::postgres::ProjectReadGuard>),
+    Ready(Uuid, super::export::Source),
     Refused(ReceiptResponse),
 }
 pub(crate) fn prepare_export(
@@ -1222,21 +1222,13 @@ pub(crate) fn prepare_export(
     if !catalogued(server, project)? {
         return Ok(refusal(404, "not_found", "unknown server project"));
     }
-    if let Some(pg) = &server.pg {
-        let guard = pg.read_project(project)?;
-        let store = Store::open_pg_projection_readonly(
+    let source = if let Some(pg) = &server.pg {
+        super::export::Source::Postgres(Box::new(pg.export_reader()?))
+    } else {
+        super::export::Source::Local(Box::new(Store::open_readonly(
             server.data_root(),
             &project.to_string(),
-            pg.snapshot_epoch(),
-            pg.project_keys(),
-        )?;
-        return Ok(ExportPreparation::Ready(Box::new(store), Some(guard)));
-    }
-    Ok(ExportPreparation::Ready(
-        Box::new(Store::open_readonly(
-            server.data_root(),
-            &project.to_string(),
-        )?),
-        None,
-    ))
+        )?))
+    };
+    Ok(ExportPreparation::Ready(project, source))
 }

@@ -13,6 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) enum Source {
+    Postgres(Box<postgres::Client>),
+    Local(Box<Store>),
+}
+
 pub(crate) struct ExportWriter {
     sender: Sender<Bytes, std::io::Error>,
     runtime: tokio::runtime::Handle,
@@ -65,6 +70,12 @@ impl ExportWriter {
         let remaining = Duration::from_secs(300)
             .saturating_sub(self.started.elapsed())
             .min(Duration::from_secs(15));
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "export stream deadline exceeded",
+            ));
+        }
         self.runtime
             .block_on(async {
                 tokio::time::timeout(
@@ -86,13 +97,25 @@ impl ExportWriter {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, "export client disconnected")
             })
     }
-    pub fn run(mut self, mut store: Store) -> Result<(), AppError> {
+    pub fn run(
+        mut self,
+        server: &super::OwnedServer,
+        project_id: uuid::Uuid,
+        source: Source,
+    ) -> Result<(), AppError> {
         let result = (|| {
             self.send(ExportFrame::Begin {
                 protocol_version: 1,
-                project_id: store.project_id,
+                project_id,
             })?;
-            let task_count = store.write_markdown(&mut self)?;
+            let task_count = match source {
+                Source::Postgres(mut db) => server
+                    .pg
+                    .as_ref()
+                    .ok_or_else(|| AppError::Database("missing export authority".into()))?
+                    .write_markdown(&mut db, server.server_id(), project_id, &mut self)?,
+                Source::Local(mut store) => store.write_markdown(&mut self)?,
+            };
             self.flush_buffer()?;
             let sha256 = crate::format_hash(&self.digest.clone().finalize());
             self.send(ExportFrame::End {

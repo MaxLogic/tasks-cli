@@ -4345,7 +4345,7 @@ impl Store {
     }
 }
 
-fn write_canonical_frame(
+pub(crate) fn write_canonical_frame(
     out: &mut impl std::io::Write,
     kind: &str,
     content: &str,

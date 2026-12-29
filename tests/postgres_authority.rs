@@ -1609,3 +1609,134 @@ fn pg19_search_backfill_and_rollback() {
         .unwrap();
     assert!(authority::open(&temp.path().join("host"), &cfg).is_err());
 }
+
+impl Hosted {
+    fn export(&self) -> reqwest::blocking::Response {
+        let tasks_cli::remote::config::Profile::Remote {
+            server_id,
+            credential_id,
+            credential_file,
+            ..
+        } = tasks_cli::remote::config::load(&self.client).unwrap()
+        else {
+            panic!("expected remote profile")
+        };
+        let signer = tasks_cli::remote::signing::SigningIdentity {
+            server_id,
+            credential_id,
+            key: tasks_cli::remote::credentials::load_key(&credential_file).unwrap(),
+        };
+        let path = format!("/v1/projects/{FIRST}/export");
+        let headers = signer
+            .sign_now(&http::Method::GET, &path.parse().unwrap(), b"", None)
+            .unwrap();
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap()
+            .get(format!("http://{}{path}", self._backend.address))
+            .headers(headers)
+            .send()
+            .unwrap()
+    }
+    fn readers(&mut self) -> i64 {
+        self.schema.0.query_one("SELECT count(*) FROM pg_stat_activity
+            WHERE datname=current_database() AND usename=current_user AND application_name='tasks-export'",&[])
+            .unwrap().get(0)
+    }
+    fn wait_for_reader_close(&mut self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.readers() != 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "export reader still active"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_export() {
+    use std::io::{BufRead, BufReader, Read};
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|db| {
+        db.batch_execute("INSERT INTO tasks SELECT project_id,i,CASE i WHEN 20 THEN 'before-edit' ELSE 'Task '||i END,
+           CASE i WHEN 1 THEN decode('6100620d0a','hex') ELSE convert_to(repeat('x',550000),'UTF8') END,
+           'todo',1,i,i,'P2' FROM project,generate_series(1,20) i WHERE project_key='ALP';
+           UPDATE project SET next_task_number=21, rules_markdown=decode('720075','hex') WHERE project_key='ALP';
+           INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;
+           INSERT INTO dependencies SELECT project_id,20,1 FROM project WHERE project_key='ALP';
+           INSERT INTO task_labels SELECT project_id,20,'last' FROM project WHERE project_key='ALP';
+           INSERT INTO attachment_blobs SELECT project_id,1,encode(sha256('NOT-EXPORTED'),'hex'),12,'raw',64,1,
+             'TASKATT1'::bytea||decode('010000000c00000000000000','hex')||sha256('NOT-EXPORTED')||'NOT-EXPORTED'::bytea
+             FROM project WHERE project_key='ALP';
+           INSERT INTO task_attachments SELECT project_id,1,1,1,'sample.txt','text','text/plain',1,1,NULL,NULL
+             FROM project WHERE project_key='ALP';
+           INSERT INTO task_attachments SELECT project_id,2,1,1,'old.txt','text','text/plain',1,1,2,2
+             FROM project WHERE project_key='ALP';").unwrap();
+    });
+    let mut stream = BufReader::new(f.export());
+    let mut start = Vec::new();
+    for _ in 0..2 {
+        assert!(stream.read_until(b'\n', &mut start).unwrap() > 0);
+    }
+    assert!(std::str::from_utf8(&start)
+        .unwrap()
+        .contains("\"kind\":\"chunk\""));
+    assert_eq!(f.readers(), 1, "the paused export must own a live snapshot");
+    f.assert_no_project_files();
+    let update = f.exec(&[
+        "update",
+        "20",
+        "--expect-version",
+        "1",
+        "--title",
+        "after-edit",
+    ]);
+    assert_eq!(update["version"], 2);
+    assert_eq!(f.readers(), 1);
+    let mut bytes = Vec::new();
+    let result = tasks_cli::remote::export::consume(
+        &mut start.as_slice().chain(stream),
+        &mut bytes,
+        FIRST.parse().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result.task_count, 20);
+    assert_eq!(result.byte_count, bytes.len() as u64);
+    assert_eq!(result.sha256, tasks_cli::markdown::sha256(&bytes));
+    let markdown = String::from_utf8(bytes).unwrap();
+    assert!(markdown.starts_with("# Task Backlog\n\n> Snapshot export"));
+    assert!(markdown.contains("PostgreSQL"));
+    assert!(markdown.contains("1 attachment(s) on 1 task(s)"));
+    assert!(markdown.contains("\nr\0u\n<!-- tasks-cli:canonical-v1:end-rules "));
+    assert!(markdown.contains("\na\0b\r\n<!-- tasks-cli:canonical-v1:end-body "));
+    assert!(markdown.contains("- A1 sample.txt (text/plain, 12 bytes, sha256 "));
+    assert!(!markdown.contains("NOT-EXPORTED"));
+    assert!(!markdown.contains("old.txt"));
+    assert!(markdown.contains("### ALP-020 before-edit\nStatus: todo\nVersion: 1\nDepends on: ALP-001\nLabels: last\nPriority: P2\nBody:\n"));
+    assert!(!markdown.contains("after-edit"));
+    f.wait_for_reader_close();
+    let mut held = [f.export(), f.export()];
+    for paused in &mut held {
+        paused.read_exact(&mut [0u8; 1000]).unwrap();
+    }
+    assert_eq!(f.readers(), 2);
+    assert_eq!(f.export().status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.exec(&["show", "20"])["version"], 2);
+    drop(held);
+    f.wait_for_reader_close();
+    for _ in 0..3 {
+        let mut cancelled = f.export();
+        cancelled.read_exact(&mut [0u8; 1000]).unwrap();
+        assert_eq!(f.readers(), 1);
+        drop(cancelled);
+        f.wait_for_reader_close();
+    }
+    assert_eq!(f.exec(&["show", "20"])["title"], "after-edit");
+}

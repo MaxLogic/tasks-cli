@@ -5,6 +5,7 @@
 //! remains small and bounded. One PostgreSQL session owns the authority lease
 //! and all commits. A lost session must never be replaced under an already
 //! materialized working copy.
+mod export;
 mod reads;
 mod schema;
 mod search;
@@ -522,6 +523,7 @@ impl ProjectionCache {
 }
 
 pub struct Authority {
+    export_config: zeroize::Zeroizing<String>,
     conn: Mutex<PgConn>,
     cache: tempfile::TempDir,
     snapshot_epoch: String,
@@ -972,7 +974,15 @@ fn project_dir_bytes(root: &Path, project: Uuid) -> u64 {
 
 fn connect(file: &Path) -> Result<Client> {
     let config = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
-    let mut db = Client::connect(config.trim(), NoTls)?;
+    leased_session(&config)
+}
+
+fn session(config: &str) -> Result<Client> {
+    let mut settings = config.trim().parse::<postgres::Config>()?;
+    if settings.get_connect_timeout().is_none() {
+        settings.connect_timeout(std::time::Duration::from_secs(5));
+    }
+    let mut db = settings.connect(NoTls)?;
     db.batch_execute(
         "SET synchronous_commit=on; SET lock_timeout='10s'; SET statement_timeout='120s'",
     )?;
@@ -997,6 +1007,11 @@ fn connect(file: &Path) -> Result<Client> {
     if schema.is_none() {
         return Err(bad("no accessible PostgreSQL authority schema"));
     }
+    Ok(db)
+}
+
+fn leased_session(config: &str) -> Result<Client> {
+    let mut db = session(config)?;
     if !db
         .query_one("SELECT pg_try_advisory_lock(784182719031)", &[])?
         .get::<_, bool>(0)
@@ -1320,7 +1335,8 @@ fn fresh_cache(
 }
 
 pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
-    let mut db = connect(file)?;
+    let export_config = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
+    let mut db = leased_session(&export_config)?;
     schema::check(&mut db)?;
     let (cache, lease) = fresh_cache(root, &mut db)?;
     let dir = cache.path();
@@ -1393,6 +1409,7 @@ pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, Servic
     let pg_conn = PgConn::new(db)?;
     let mut server = OwnedServer::open(dir)?;
     server.pg = Some(Authority {
+        export_config,
         conn: Mutex::new(pg_conn),
         cache,
         snapshot_epoch,
