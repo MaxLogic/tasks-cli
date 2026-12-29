@@ -5,6 +5,7 @@
 //! remains small and bounded. One PostgreSQL session owns the authority lease
 //! and all commits. A lost session must never be replaced under an already
 //! materialized working copy.
+mod schema;
 use super::{
     attachments::Download,
     maintenance,
@@ -30,6 +31,7 @@ use postgres::{
     Client, NoTls, Statement, Transaction,
 };
 use rusqlite::{params, params_from_iter, types::Value, Connection};
+pub use schema::{initialize, migrate};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -974,12 +976,24 @@ fn connect(file: &Path) -> Result<Client> {
     )?;
     if !db
         .query_one(
-            "SELECT current_setting('server_version_num')::integer >= 180000",
+            "SELECT current_setting('server_version_num')::integer >= 190000",
             &[],
         )?
         .get::<_, bool>(0)
     {
-        return Err(bad("PostgreSQL 18 or later is required"));
+        return Err(bad("PostgreSQL 19 or later is required"));
+    }
+    // Pin resolution to the configured authority schema. A missing table must
+    // never fall through to an unrelated schema on the login's search path.
+    let schema: Option<String> = db
+        .query_one(
+            "SELECT CASE WHEN current_schema() IS NOT NULL THEN
+                    set_config('search_path',quote_ident(current_schema()),false) END",
+            &[],
+        )?
+        .get(0);
+    if schema.is_none() {
+        return Err(bad("no accessible PostgreSQL authority schema"));
     }
     if !db
         .query_one("SELECT pg_try_advisory_lock(784182719031)", &[])?
@@ -1246,6 +1260,7 @@ pub fn import(root: &Path, file: &Path) -> std::result::Result<serde_json::Value
         }
     }
     let published = Table::describe(&mut tx, "projects")?.import(&mut tx, &auth, None)?;
+    schema::upgrade(&mut tx)?;
     tx.commit().map_err(AppError::from)?;
     let mut report =
         serde_json::json!({"published":published,"server_id":source.server_id(),"verified":true});
@@ -1304,6 +1319,7 @@ fn fresh_cache(
 
 pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
     let mut db = connect(file)?;
+    schema::check(&mut db)?;
     let (cache, lease) = fresh_cache(root, &mut db)?;
     let dir = cache.path();
     let mut auth = Connection::open(dir.join("server.sqlite"))?;

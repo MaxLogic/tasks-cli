@@ -79,12 +79,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(file) = &config {
                 if matches!(command, Admin::Init) {
-                    let temporary = tempfile::tempdir()?;
-                    let server = OwnedServer::initialize(temporary.path())?;
-                    let id = server.server_id();
-                    drop(server);
-                    tasks_cli::server::postgres::import(temporary.path(), file)?;
+                    let id = tasks_cli::server::postgres::initialize(file)?;
                     println!("{}", serde_json::json!({"server_id":id}));
+                    return Ok(());
+                }
+                if matches!(command, Admin::Migrate) {
+                    let report = tasks_cli::server::postgres::migrate(file)?;
+                    println!("{report}");
                     return Ok(());
                 }
                 if !matches!(

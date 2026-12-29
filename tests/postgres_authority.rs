@@ -20,8 +20,114 @@ impl Drop for Schema {
     }
 }
 
+fn test_schema(root: &std::path::Path) -> (Schema, std::path::PathBuf) {
+    let config =
+        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
+            .unwrap();
+    let mut db = Client::connect(config.trim(), NoTls).unwrap();
+    let name = format!("tasks_test_{}", Uuid::new_v4().simple());
+    db.batch_execute(&format!("CREATE SCHEMA {name}; SET search_path = {name}"))
+        .unwrap();
+    let cfg = root.join("pg");
+    std::fs::write(
+        &cfg,
+        format!("{} options=-csearch_path={name}", config.trim()),
+    )
+    .unwrap();
+    (Schema(db, name), cfg)
+}
+
 #[test]
-#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_admin() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = support::temp::TempDir::new();
+    let (mut schema, cfg) = test_schema(temp.path());
+    let unused = temp.path().join("no-local-storage");
+    let admin = |name| {
+        support::process::command(env!("CARGO_BIN_EXE_tasks-server"))
+            .env("TASKS_PG_CONFIG", &cfg)
+            .env("TASKS_NO_SENTRY", "1")
+            .arg("--data-root")
+            .arg(&unused)
+            .args(["admin", name])
+            .output()
+            .unwrap()
+    };
+    let init = admin("init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let id = serde_json::from_slice::<serde_json::Value>(&init.stdout).unwrap()["server_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!Uuid::parse_str(&id).unwrap().is_nil());
+    assert!(
+        schema
+            .0
+            .query_one("SELECT to_regclass('tasks_schema') IS NOT NULL", &[])
+            .unwrap()
+            .get::<_, bool>(0),
+        "native setup must install the schema marker"
+    );
+    assert!(!admin("init").status.success());
+    assert!(!unused.exists());
+    schema
+        .0
+        .batch_execute("ALTER TABLE events DISABLE TRIGGER immutable")
+        .unwrap();
+    assert!(!admin("info").status.success());
+    assert!(!admin("migrate").status.success());
+    schema.0.batch_execute("ALTER TABLE events ENABLE TRIGGER immutable;
+        DROP TABLE tasks_schema; DROP INDEX task_events;
+        INSERT INTO credentials VALUES ('10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'actor','A','20000000-0000-4000-8000-000000000001','I',1)").unwrap();
+    for _ in 0..2 {
+        let out = admin("migrate");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["server_id"],
+            id
+        );
+    }
+    let row = schema.0.query_one("SELECT server_id, (SELECT count(*) FROM admin_events WHERE operation='initialize'), (SELECT count(*) FROM credentials WHERE revoked=1), to_regclass('task_events') IS NOT NULL FROM server_identity", &[]).unwrap();
+    assert_eq!(row.get::<_, String>(0), id);
+    assert_eq!(
+        (
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, bool>(3)
+        ),
+        (1, 1, true)
+    );
+    assert!(schema.0.execute("DELETE FROM admin_events", &[]).is_err());
+    schema
+        .0
+        .execute("UPDATE tasks_schema SET version=999999", &[])
+        .unwrap();
+    assert!(!admin("migrate").status.success());
+    assert!(!admin("info").status.success());
+    assert_eq!(
+        schema
+            .0
+            .query_one("SELECT version FROM tasks_schema", &[])
+            .unwrap()
+            .get::<_, i32>(0),
+        999999
+    );
+    assert!(!unused.exists());
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
 fn migrate_serve_restart_and_reconcile() {
     let _serial = PG_TEST_LOCK
         .lock()
@@ -342,7 +448,7 @@ fn migrate_serve_restart_and_reconcile() {
 }
 
 #[test]
-#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
+#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
 fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
     let _serial = PG_TEST_LOCK
         .lock()
@@ -625,7 +731,7 @@ fn decode_chunked(mut raw: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 18 development database"]
+#[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
 fn projection_concurrency_foreign_keys_and_eviction() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;

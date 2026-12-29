@@ -1,4 +1,4 @@
-# Hosted tasks on PostgreSQL 18
+# Hosted tasks on PostgreSQL 19
 
 A release client needs an enrolled HTTPS profile. A release server needs
 PostgreSQL. Debug builds and isolated test fixtures retain the old SQLite
@@ -17,7 +17,7 @@ service account. It contains a PostgreSQL connection string, for example
 `host=db dbname=tasks user=tasks password=REPLACE_ME connect_timeout=5`.
 Keep it out of images, command lines and client profiles. Use a supervisor
 that restarts the server after a database outage. Only one authority may
-hold the session advisory lock. The server requires PostgreSQL 18 or later.
+hold the session advisory lock. The server requires PostgreSQL 19 or later.
 
 PostgreSQL owns the project catalogue, tasks, dependencies, labels, history,
 imports, attachments, request receipts, client credentials, replay protection
@@ -89,9 +89,22 @@ the service and run `admin revoke CREDENTIAL_UUID` with the same configuration.
 
 ### Upgrading an existing PostgreSQL authority
 
-Fresh imports create `task_events` automatically. When upgrading an existing
-PostgreSQL authority database to a release that queries task history directly
-from PostgreSQL, add the index online in the authority's schema:
+Stop the service and take a verified PostgreSQL dump. Use the same login,
+database and schema as the service. Run the new binary offline before starting it.
+
+```text
+tasks-server --data-root /work admin migrate
+```
+
+This command acquires the service lease, checks the authority identity and
+immutable ledgers, installs missing schema revisions in a transaction and
+reports the server UUID and schema version. Confirm the UUID matches the
+original. Repeating the command is safe. A server with a missing or newer
+schema version refuses startup. Never initialize over an existing authority.
+
+The first upgrade builds the task history index if needed. To shorten downtime
+on large installations, the owner can build it ahead of time in the authority
+schema, outside a transaction, and check that the resulting index is valid.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS task_events ON events(project_id,task_id,event_id);
