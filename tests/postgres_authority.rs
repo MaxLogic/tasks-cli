@@ -1422,6 +1422,49 @@ fn pg19_lost_reader_fails_one_request_and_returns_capacity() {
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_idle_reader_is_replaced_before_the_next_request() {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    let mut f = Hosted::new(|db| {
+        // Expire only the connection that reads this fixture's history.
+        db.batch_execute(
+            "CREATE OR REPLACE FUNCTION task_history_changes(prior_text text, current_text text)
+             RETURNS text[] LANGUAGE plpgsql STRICT AS $$
+             BEGIN
+               PERFORM set_config('idle_session_timeout','1500ms',false);
+               RETURN ARRAY['title']::text[];
+             END $$",
+        )
+        .unwrap();
+    });
+    let body = f.root.path().join("body.md");
+    std::fs::write(&body, "body").unwrap();
+    f.exec(&[
+        "create",
+        "--title",
+        "original",
+        "--body-file",
+        body.to_str().unwrap(),
+    ]);
+    f.exec(&["update", "1", "--expect-version", "1", "--title", "second"]);
+    assert_eq!(
+        f.exec(&["history", "1"])["items"][1]["changed_fields"],
+        json!(["title"])
+    );
+    let readers = "SELECT count(*) FROM pg_stat_activity WHERE usename=current_user
+        AND datname=current_database() AND application_name='tasks-reader'";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.scalar(readers) != 0 {
+        assert!(Instant::now() < deadline, "reader did not expire");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let response = send(f.query(json!({"operation":"list","open":true})), 200);
+    assert_eq!(response["output"]["data"]["items"][0]["title"], "second");
+    assert_eq!(f.scalar(readers), 1);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_history_upgrade_and_sql_comparison() {
     let temp = support::temp::TempDir::new();
     let mut schema = Schema::new(temp.path());

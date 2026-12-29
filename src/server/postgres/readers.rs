@@ -8,10 +8,15 @@ use postgres::{
     Client, IsolationLevel, Row, Transaction,
 };
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+struct Idle {
+    client: Client,
+    since: Instant,
+}
 
 pub(super) struct Readers {
-    idle: Mutex<Vec<Option<Client>>>,
+    idle: Mutex<Vec<Option<Idle>>>,
     available: Condvar,
 }
 
@@ -35,13 +40,25 @@ impl Readers {
             .available
             .wait_timeout_while(idle, Duration::from_secs(10), |slots| slots.is_empty())
             .map_err(|_| bad("reader lock failed"))?;
-        let client = idle
+        let previous = idle
             .pop()
             .ok_or_else(|| AppError::Busy("PostgreSQL readers are busy".into()))?;
-        Ok(Reader {
+        drop(idle);
+        let mut slot = Reader {
             readers: self.clone(),
-            client,
-        })
+            client: None,
+        };
+        if let Some(Idle { mut client, since }) = previous {
+            // The synchronous driver may not see an idle disconnect until
+            // the next round trip. Probe before any request work, outside the
+            // pool lock. Keep hot reads free of an extra network round trip.
+            if !client.is_closed()
+                && (since.elapsed() < Duration::from_secs(1) || client.check_connection().is_ok())
+            {
+                slot.client = Some(client);
+            }
+        }
+        Ok(slot)
     }
 }
 
@@ -55,7 +72,10 @@ pub(in crate::server) struct Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         if let Ok(mut idle) = self.readers.idle.lock() {
-            idle.push(self.client.take());
+            idle.push(self.client.take().map(|client| Idle {
+                client,
+                since: Instant::now(),
+            }));
             self.readers.available.notify_one();
         }
     }
@@ -104,7 +124,7 @@ impl Authority {
 
     pub(in crate::server) fn reader(&self) -> Result<Reader> {
         let mut slot = self.readers.take()?;
-        if slot.client.as_ref().is_none_or(Client::is_closed) {
+        if slot.client.is_none() {
             slot.client = Some(self.new_reader()?);
         }
         Ok(slot)
