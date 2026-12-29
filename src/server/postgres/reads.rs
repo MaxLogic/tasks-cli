@@ -35,13 +35,11 @@ const RUNNABLE: &str = "t.status IN ('todo','in-progress')
     AND NOT EXISTS(SELECT FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
         WHERE d.project_id=t.project_id AND d.task_id=t.id AND p.status NOT IN ('done','to-verify'))";
 
-// The PostgreSQL escape representation quotes NUL, high bytes and backslashes
-// with digits/backslashes. Translate just ASCII letters, then undo the quoting.
-// This preserves even legacy embedded NULs and treats LIKE metacharacters literally.
-pub(super) const SUBSTRING: &str = "(position($2::bytea in convert_to(translate(t.title,
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'UTF8'))>0 OR
-    position($2::bytea in decode(translate(encode(t.body,'escape'),
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'escape'))>0)";
+// "C" folds only ASCII letters. Escape represents NUL, high bytes and
+// backslashes with digits/backslashes. Undo it before matching, so punctuation
+// and literal escape sequences (including after a NUL) retain their meaning.
+pub(super) const SUBSTRING: &str = r#"(position($2::bytea in convert_to(lower(t.title COLLATE "C"),'UTF8'))>0 OR
+    position($2::bytea in decode(lower(encode(t.body,'escape') COLLATE "C"),'escape'))>0)"#;
 
 pub(super) fn integer(n: u64) -> Result<i64> {
     i64::try_from(n)
@@ -580,7 +578,7 @@ fn viewer_page(
         TaskSort::Priority => format!("t.priority {dir},t.id"),
         TaskSort::Status => format!("CASE t.status WHEN 'draft' THEN 0 WHEN 'todo' THEN 1 WHEN 'in-progress' THEN 2
              WHEN 'to-verify' THEN 3 WHEN 'blocked' THEN 4 WHEN 'done' THEN 5 WHEN 'cancelled' THEN 6 ELSE 7 END {dir},t.id"),
-        TaskSort::Title => format!(r#"translate(t.title,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz') COLLATE "C" {dir},t.title COLLATE "C" {dir},t.id"#),
+        TaskSort::Title => format!(r#"lower(t.title COLLATE "C") {dir},t.title COLLATE "C" {dir},t.id"#),
         TaskSort::Created => format!("t.created_ms {dir},t.id"),
         TaskSort::Updated => format!("t.updated_ms {dir},t.id"),
     };

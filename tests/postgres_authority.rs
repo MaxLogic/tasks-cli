@@ -1338,3 +1338,91 @@ fn pg19_reads() {
     assert_eq!(stale.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&stale.stderr).contains("stale_snapshot"));
 }
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_filters_and_limits() {
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = Hosted::new(|db| {
+        db.batch_execute(
+            r"INSERT INTO tasks SELECT project_id,i,CASE i WHEN 1 THEN 'tItLe' ELSE 'other' END,
+           CASE i WHEN 1 THEN decode('6100','hex')||convert_to('bOdY Świt %_\','utf8')
+             WHEN 2 THEN 'ABC'::bytea ELSE convert_to(repeat('x',1000000),'utf8') END,
+           CASE i WHEN 1 THEN 'done' WHEN 2 THEN 'blocked' ELSE 'todo' END,
+           1,8-i,i,CASE i WHEN 2 THEN 'P0' ELSE 'P2' END
+           FROM project,generate_series(1,7) i;
+           INSERT INTO task_labels SELECT project_id,3,'match' FROM project;
+           UPDATE project SET next_task_number=8;",
+        )
+        .unwrap();
+    });
+    let ids = |page: serde_json::Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let viewer_ids = |request| ids(ok(f.viewer(request))["data"].take());
+    for term in ["TiTlE", "BODY", "Świt", "%", "_", r"\"] {
+        assert_eq!(
+            viewer_ids(json!({"scope":"all","query":term})),
+            [1],
+            "{term}"
+        );
+    }
+    for term in ["świt", "missing"] {
+        assert!(
+            viewer_ids(json!({"scope":"all","query":term})).is_empty(),
+            "{term}"
+        );
+    }
+    assert_eq!(viewer_ids(json!({"statuses":["blocked"]})), [2]);
+    assert_eq!(viewer_ids(json!({"priorities":["P2"],"limit":2})), [3, 4]);
+    assert_eq!(
+        viewer_ids(json!({"scope":"all","sort":"status","direction":"desc","limit":3})),
+        [1, 2, 3]
+    );
+    assert_eq!(viewer_ids(json!({"sort":"created","limit":2})), [7, 6]);
+    assert_eq!(viewer_ids(json!({"sort":"updated","limit":2})), [2, 3]);
+    assert_eq!(ids(f.exec(&["list", "--open"])), [2, 3, 4, 5, 6, 7]);
+    assert_eq!(ids(f.exec(&["list", "--status", "done"])), [1]);
+    assert_eq!(ids(f.exec(&["list", "--label", "Match"])), [3]);
+    let too_large = f.call(&["show", "3", "4", "5", "6", "7"]);
+    assert_eq!(too_large.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&too_large.stderr).contains("response_limit"));
+    let smaller = f.exec(&["show", "3", "4"]);
+    assert_eq!(ids(smaller.clone()), [3, 4]);
+    assert_eq!(smaller["items"][1]["body"].as_str().unwrap().len(), 1000000);
+    f.assert_no_project_files();
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_reads_upgrade_from_v1() {
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = support::temp::TempDir::new();
+    let (mut schema, cfg) = test_schema(tmp.path());
+    schema
+        .0
+        .batch_execute(include_str!("../src/server/postgres.sql"))
+        .unwrap();
+    schema.0.batch_execute("INSERT INTO server_identity VALUES (1,'10000000-0000-4000-8000-000000000001');
+       CREATE TABLE tasks_schema(singleton boolean PRIMARY KEY CHECK(singleton), version integer NOT NULL);
+       INSERT INTO tasks_schema VALUES(true,1);
+       INSERT INTO project VALUES ('40000000-0000-4000-8000-000000000001','',1,2,'OLD');
+       INSERT INTO tasks SELECT project_id,1,'original','retained','todo',1,1,1,'P2' FROM project;").unwrap();
+    authority::migrate(&cfg).unwrap();
+    let row=schema.0.query_one("SELECT convert_from(body,'UTF8'), (SELECT count(*) FROM pg_index
+       WHERE indisvalid AND indexrelid IN ('task_priority_page'::regclass,'task_status_page'::regclass,
+         'dependency_children'::regclass,'label_tasks'::regclass,'attachment_page'::regclass))
+       FROM tasks WHERE id=1",&[]).unwrap();
+    assert_eq!(row.get::<_, String>(0), "retained");
+    assert_eq!(row.get::<_, i64>(1), 5);
+}
