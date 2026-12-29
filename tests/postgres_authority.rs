@@ -76,6 +76,12 @@ fn pg19_admin() {
         "native setup must install the schema marker"
     );
     assert!(!admin("init").status.success());
+    let migrated = admin("migrate");
+    assert!(migrated.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&migrated.stdout).unwrap()["server_id"],
+        id
+    );
     assert!(!unused.exists());
     schema
         .0
@@ -136,8 +142,7 @@ fn pg19_admin_upgrade_populated() {
             &[&id.to_string()],
         )
         .unwrap();
-    schema.0.batch_execute("DROP INDEX task_events;
-        INSERT INTO credentials VALUES ('10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'actor','A','20000000-0000-4000-8000-000000000001','I',1);
+    schema.0.batch_execute("INSERT INTO credentials VALUES ('10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'actor','A','20000000-0000-4000-8000-000000000001','I',1);
         INSERT INTO replay_nonces SELECT credential_id,'abc',123 FROM credentials;
         INSERT INTO admin_events VALUES (1,'initialize',NULL,'os',NULL,'2026-01-01');
         INSERT INTO project VALUES ('40000000-0000-4000-8000-000000000001','rules',1,3,'OLD');
@@ -163,7 +168,7 @@ fn pg19_admin_upgrade_populated() {
     assert!(!root.exists());
     schema
         .0
-        .batch_execute("CREATE INDEX task_events ON events(task_id)")
+        .batch_execute("DROP INDEX task_events; CREATE INDEX task_events ON events(task_id)")
         .unwrap();
     assert!(
         authority::migrate(&cfg).is_err(),
