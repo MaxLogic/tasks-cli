@@ -1348,7 +1348,7 @@ fn pg19_reads_filters_and_limits() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = Hosted::new(|db| {
         db.batch_execute(
-            r"INSERT INTO tasks SELECT project_id,i,CASE i WHEN 1 THEN 'tItLe' ELSE 'other' END,
+            r"INSERT INTO tasks SELECT project_id,i,CASE i WHEN 1 THEN 'tItLe' WHEN 2 THEN 'a' WHEN 3 THEN 'B' WHEN 4 THEN 'A' ELSE 'other' END,
            CASE i WHEN 1 THEN decode('6100','hex')||convert_to('bOdY Świt %_\','utf8')
              WHEN 2 THEN 'ABC'::bytea ELSE convert_to(repeat('x',1000000),'utf8') END,
            CASE i WHEN 1 THEN 'done' WHEN 2 THEN 'blocked' ELSE 'todo' END,
@@ -1392,6 +1392,11 @@ fn pg19_reads_filters_and_limits() {
     assert_eq!(ids(f.exec(&["list", "--open"])), [2, 3, 4, 5, 6, 7]);
     assert_eq!(ids(f.exec(&["list", "--status", "done"])), [1]);
     assert_eq!(ids(f.exec(&["list", "--label", "Match"])), [3]);
+    assert_eq!(
+        viewer_ids(json!({"sort":"title","limit":3})),
+        [4, 2, 3],
+        "fold ASCII first, then compare the original title"
+    );
     let too_large = f.call(&["show", "3", "4", "5", "6", "7"]);
     assert_eq!(too_large.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&too_large.stderr).contains("response_limit"));
