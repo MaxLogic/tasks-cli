@@ -1,6 +1,6 @@
 use super::{bad, check_version, integer, Result, Write};
 use crate::{
-    attachment::db::references,
+    attachment::prepare::references,
     labels,
     model::{AttachmentSummary, TaskStatus, TaskSummary, TaskUpdate, MAX_DEPENDENCIES},
     output::CommandPayload,
@@ -42,7 +42,7 @@ fn dependencies(mut ids: Vec<u64>, id: u64, name: &str) -> Result<Vec<u64>> {
 }
 
 fn validate_text(who: &str, title: &str, body: &str) -> Result<()> {
-    crate::store::validate_title_body(who, title, body)?;
+    crate::server::postgres::validation::validate_title_body(who, title, body)?;
     if title.contains('\0') {
         return Err(AppError::validation("task title cannot contain NUL"));
     }

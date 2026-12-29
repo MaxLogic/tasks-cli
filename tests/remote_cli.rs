@@ -6,6 +6,7 @@ use support::remote_fixture::{command, ok, run, Fixture};
 use tasks_cli::remote::pending::PendingStore;
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn malformed_receipt_never_echoes_private_payload_in_errors_or_diagnostics() {
     use support::https::{Reply, TlsFixture};
     use tasks_cli::remote::{client::RemoteClient, config::Profile, pending::PendingWrite};
@@ -19,10 +20,7 @@ fn malformed_receipt_never_echoes_private_payload_in_errors_or_diagnostics() {
         credential_id,
         private_ca,
         ..
-    } = &mut profile
-    else {
-        panic!("fixture must configure a remote profile");
-    };
+    } = &mut profile;
     let request = PendingWrite::new(
         *server_id,
         *credential_id,
@@ -80,6 +78,7 @@ fn malformed_receipt_never_echoes_private_payload_in_errors_or_diagnostics() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn intermediary_json_error_after_commit_keeps_the_original_recovery_request() {
     let f = Fixture::new();
     let project = f.project();
@@ -125,6 +124,7 @@ fn intermediary_json_error_after_commit_keeps_the_original_recovery_request() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn two_clients_share_state_versions_errors_and_registered_attribution() {
     let f = Fixture::new();
     let project = f.project();
@@ -186,7 +186,7 @@ fn two_clients_share_state_versions_errors_and_registered_attribution() {
         run(&local, &["--project", &id, "show", "FIX-001"])
             .status
             .code(),
-        Some(3)
+        Some(2)
     );
     assert_eq!(f.gateway.requests(), before);
     ok(run(
@@ -282,6 +282,7 @@ fn two_clients_share_state_versions_errors_and_registered_attribution() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn committed_response_loss_retains_one_request_and_reconciliation_never_rebases() {
     let f = Fixture::new();
     let project = f.project();
@@ -322,26 +323,16 @@ fn committed_response_loss_retains_one_request_and_reconciliation_never_rebases(
     );
     let recovered = ok(run(&f.clients[0], &["remote", "reconcile", receipt]));
     assert_eq!(recovered["data"]["id"], 1);
-    let database =
-        tasks_cli::store::Store::open_readonly(&f.root.path().join("server"), &id).unwrap();
-    assert_eq!(
-        database
-            .conn
-            .query_row("SELECT count(*) FROM tasks", [], |row| row.get::<_, u64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        database
-            .conn
-            .query_row(
-                "SELECT count(*) FROM events WHERE entity_type='task'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )
-            .unwrap(),
-        1
-    );
+    let mut database = f.schema.connect();
+    for query in [
+        "SELECT count(*) FROM tasks WHERE project_id=$1",
+        "SELECT count(*) FROM events WHERE entity_type='task' AND project_id=$1",
+    ] {
+        assert_eq!(
+            database.query_one(query, &[&id]).unwrap().get::<_, i64>(0),
+            1
+        );
+    }
     assert!(PendingStore::new(&f.clients[0])
         .unwrap()
         .list()
@@ -385,14 +376,15 @@ fn committed_response_loss_retains_one_request_and_reconciliation_never_rebases(
 }
 
 #[test]
-fn outage_and_unsupported_maintenance_never_open_poisoned_local_sqlite() {
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn outage_and_retired_maintenance_never_touch_leftover_files() {
     let f = Fixture::new();
     let project = f.project();
     let id = project.to_string();
     let poison = f.clients[0].join("projects").join(&id);
     std::fs::create_dir_all(&poison).unwrap();
     let path = poison.join("TASKS.sqlite");
-    std::fs::write(&path, b"poisoned leftover; never SQLite").unwrap();
+    std::fs::write(&path, b"poisoned leftover").unwrap();
     let unsupported = run(
         &f.clients[0],
         &[
@@ -405,12 +397,10 @@ fn outage_and_unsupported_maintenance_never_open_poisoned_local_sqlite() {
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&unsupported.stderr).unwrap()["error"]["code"],
-        "unsupported_remote_operation"
+        "usage"
     );
     let mut profile = tasks_cli::remote::config::load(&f.clients[0]).unwrap();
-    let tasks_cli::remote::config::Profile::Remote { server_url, .. } = &mut profile else {
-        panic!()
-    };
+    let tasks_cli::remote::config::Profile::Remote { server_url, .. } = &mut profile;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -422,14 +412,12 @@ fn outage_and_unsupported_maintenance_never_open_poisoned_local_sqlite() {
         serde_json::from_slice::<Value>(&unavailable.stderr).unwrap()["error"]["code"],
         "service_unavailable"
     );
-    assert_eq!(
-        std::fs::read(path).unwrap(),
-        b"poisoned leftover; never SQLite"
-    );
+    assert_eq!(std::fs::read(path).unwrap(), b"poisoned leftover");
     assert_eq!(std::fs::read_dir(poison).unwrap().count(), 1);
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn complete_export_publishes_once_and_interrupted_export_publishes_nothing() {
     let f = Fixture::new();
     let project = f.project();
@@ -491,6 +479,7 @@ fn complete_export_publishes_once_and_interrupted_export_publishes_nothing() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn export_refuses_a_directory_where_another_user_can_replace_entries() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
@@ -509,6 +498,7 @@ fn export_refuses_a_directory_where_another_user_can_replace_entries() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn enrichment_uses_batched_remote_titles_and_preserves_local_text_rules() {
     let f = Fixture::new();
     let project = f.project();
@@ -581,6 +571,7 @@ fn enrichment_uses_batched_remote_titles_and_preserves_local_text_rules() {
 /// Sentry TASKS-CLI-1: a remote `show` whose stdout reader already closed
 /// the pipe must end quietly instead of panicking in `print!`.
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn remote_show_ends_quietly_when_the_reader_closed_stdout() {
     let f = Fixture::new();
     let id = f.project().to_string();

@@ -447,8 +447,7 @@ void main() {
             .where((call) => call.arguments.contains('detach'))
             .toList();
         expect(writes, hasLength(1));
-        final args = writes.single.arguments;
-        expect(args.sublist(args.indexOf('attachment')), [
+        expect(rig.acknowledgedCommand, [
           'attachment',
           'detach',
           '42',

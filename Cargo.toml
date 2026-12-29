@@ -8,13 +8,14 @@ autobins = false
 [features]
 default = ["remote", "telemetry"]
 telemetry = ["dep:sentry"]
-test-hooks = ["dep:image"]
+test-hooks = ["dep:image", "dep:rcgen", "dep:rustls"]
 remote = ["dep:http", "dep:ed25519-dalek", "dep:base64", "dep:getrandom", "dep:zeroize", "dep:reqwest", "dep:webpki-root-certs", "dep:toml"]
 server = ["remote", "telemetry", "dep:axum", "dep:tokio", "dep:http-body-util", "dep:sfv", "dep:postgres"]
 
 [[bin]]
 name = "tasks"
 path = "src/main.rs"
+required-features = ["remote"]
 
 [[bin]]
 name = "tasks-server"
@@ -22,32 +23,29 @@ path = "src/bin/tasks-server.rs"
 required-features = ["server"]
 
 [[bin]]
-name = "tasks-test-writer"
-path = "src/bin/tasks-test-writer.rs"
-required-features = ["test-hooks"]
-
-[[bin]]
 name = "tasks-test-fixture"
 path = "src/bin/tasks-test-fixture.rs"
-required-features = ["test-hooks"]
+required-features = ["server", "test-hooks"]
 
 [[bin]]
 name = "tasks-perf-fixture"
 path = "src/bin/tasks-perf-fixture.rs"
-required-features = ["test-hooks"]
+required-features = ["server", "test-hooks"]
 
 [dependencies]
+rcgen = { version = "0.14.10", optional = true }
+rustls = { version = "0.23.35", default-features = false, features = ["std", "aws_lc_rs", "tls12"], optional = true }
 clap = { version = "4.5.4", features = ["derive"] }
 file-id = "0.2.3"
 same-file = "1.0.6"
 fs2 = "0.4.3"
 liblzma = { version = "0.4.9", default-features = false, features = ["static", "parallel"] }
 regex = "1.11.1"
-rusqlite = { version = "0.44.0", default-features = false, features = ["cache", "bundled", "backup", "trace", "fallible_uint"] }
 serde = { version = "1.0.211", features = ["derive"] }
 serde_json = "1.0.128"
 sha2 = "0.11.0"
 thiserror = "1.0.64"
+time = "0.3.55"
 uuid = { version = "1.10.0", features = ["v4", "serde"] }
 whoami = { version = "2.1.3", default-features = false, features = ["std"] }
 tempfile = "3.12.0"
@@ -82,7 +80,4 @@ rustix = { version = "1.1.4", default-features = false, features = ["std", "proc
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
 rcgen = "0.14.10"
-rustls = { version = "0.23.35", default-features = false, features = ["std", "ring", "tls12"] }
-
-[package.metadata.cargo-machete]
-ignored = ["trace"]
+rustls = { version = "0.23.35", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }

@@ -1,57 +1,86 @@
 #![cfg(feature = "server")]
 mod support;
-use postgres::{Client, NoTls};
+use postgres::Client;
+use support::pg::{test_schema, Schema};
 use support::{
     https::{HttpBackend, Reply, TlsFixture},
     remote_fixture::{ok, run},
 };
-use tasks_cli::server::{maintenance, postgres as authority, transport::ServiceState, OwnedServer};
-use tasks_cli::{model::TaskStatus, store};
+use tasks_cli::server::{postgres as authority, transport::ServiceState};
 use uuid::Uuid;
 
-static PG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct Schema(Client, String);
-impl Drop for Schema {
-    fn drop(&mut self) {
-        self.0
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.1))
-            .expect("remove this test's schema");
-    }
-}
-
-fn test_schema(root: &std::path::Path) -> (Schema, std::path::PathBuf) {
-    let config =
-        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
-            .unwrap();
-    let mut db = Client::connect(config.trim(), NoTls).unwrap();
-    let name = format!("tasks_test_{}", Uuid::new_v4().simple());
-    db.batch_execute(&format!("CREATE SCHEMA {name}; SET search_path = {name}"))
+fn seed_signed_projects(
+    schema: &Schema,
+    client: &std::path::Path,
+    keys: [&str; 2],
+    title: &str,
+    body: &str,
+) -> (Uuid, Uuid, [String; 2]) {
+    std::fs::create_dir(client).unwrap();
+    let key_dir = client.join("key");
+    let reg = ok(run(
+        client,
+        &["remote", "keygen", "--directory", key_dir.to_str().unwrap()],
+    ));
+    let server = schema.open();
+    let id = server.server_id();
+    let credential = server
+        .register(&serde_json::from_value(reg).unwrap())
         .unwrap();
-    let cfg = root.join("pg");
-    std::fs::write(
-        &cfg,
-        format!("{} options=-csearch_path={name}", config.trim()),
+    let backend = HttpBackend::new(ServiceState::new(server));
+    let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
+    tasks_cli::remote::config::save(
+        client,
+        &tasks_cli::remote::config::Profile::Remote {
+            server_url: gateway.url(),
+            server_id: id,
+            credential_id: credential,
+            credential_file: key_dir.join("signing-key.pem"),
+            private_ca: gateway.options().private_ca,
+            connect_timeout_seconds: 5,
+            request_timeout_seconds: 30,
+        },
     )
     .unwrap();
-    (Schema(db, name), cfg)
+    let file = client.join("body.txt");
+    std::fs::write(&file, body).unwrap();
+    let ids = keys.map(|key| {
+        let path = client.join(format!("{key} name"));
+        std::fs::create_dir(&path).unwrap();
+        let response = ok(run(
+            client,
+            &["init", "--root", path.to_str().unwrap(), "--key", key],
+        ));
+        let project = response["project_id"].as_str().unwrap();
+        ok(run(
+            client,
+            &[
+                "--project",
+                project,
+                "create",
+                "--title",
+                title,
+                "--status",
+                "todo",
+                "--body-file",
+                file.to_str().unwrap(),
+            ],
+        ));
+        project.to_owned()
+    });
+    (id, credential, ids)
 }
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_admin() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = support::temp::TempDir::new();
     let (mut schema, cfg) = test_schema(temp.path());
-    let unused = temp.path().join("no-local-storage");
     let admin = |name| {
         support::process::command(env!("CARGO_BIN_EXE_tasks-server"))
             .env("TASKS_PG_CONFIG", &cfg)
             .env("TASKS_NO_SENTRY", "1")
-            .arg("--data-root")
-            .arg(&unused)
+            .current_dir(temp.path())
             .args(["admin", name])
             .output()
             .unwrap()
@@ -82,7 +111,7 @@ fn pg19_admin() {
         serde_json::from_slice::<serde_json::Value>(&migrated.stdout).unwrap()["server_id"],
         id
     );
-    assert!(!unused.exists());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     schema
         .0
         .batch_execute("ALTER TABLE events DISABLE TRIGGER immutable")
@@ -108,7 +137,7 @@ fn pg19_admin() {
             .get::<_, i32>(0),
         999999
     );
-    assert!(!unused.exists());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
 fn authority_rows(db: &mut Client) -> Vec<Vec<String>> {
@@ -125,9 +154,6 @@ fn authority_rows(db: &mut Client) -> Vec<Vec<String>> {
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_admin_upgrade_populated() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = support::temp::TempDir::new();
     let (mut schema, cfg) = test_schema(temp.path());
     let id = Uuid::new_v4();
@@ -162,7 +188,7 @@ fn pg19_admin_upgrade_populated() {
     let before = authority_rows(&mut schema.0);
     let root = temp.path().join("server");
     assert!(
-        authority::open(&root, &cfg).is_err(),
+        authority::open(&cfg).is_err(),
         "missing version must refuse startup"
     );
     assert!(!root.exists());
@@ -187,7 +213,7 @@ fn pg19_admin_upgrade_populated() {
         );
         assert_eq!(before, authority_rows(&mut schema.0));
     }
-    assert_eq!(authority::open(&root, &cfg).unwrap().server_id(), id);
+    assert_eq!(authority::open(&cfg).unwrap().server_id(), id);
     assert_eq!(
         schema
             .0
@@ -201,9 +227,6 @@ fn pg19_admin_upgrade_populated() {
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_admin_quoted_schema() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = support::temp::TempDir::new();
     let (mut schema, cfg) = test_schema(temp.path());
     let quoted = format!("\"Mixed{}\"", Uuid::new_v4().simple());
@@ -225,80 +248,33 @@ fn pg19_admin_quoted_schema() {
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
-fn migrate_serve_restart_and_reconcile() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let config =
-        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
-            .unwrap();
-    let mut db = Client::connect(config.trim(), NoTls).unwrap();
-    let name = format!("tasks_test_{}", Uuid::new_v4().simple());
-    db.batch_execute(&format!("CREATE SCHEMA {name}")).unwrap();
-    let mut schema = Schema(db, name);
+fn serve_restart_and_reconcile() {
     let temp = support::temp::TempDir::new();
-    let cfg = temp.path().join("pg");
-    std::fs::write(
-        &cfg,
-        format!("{} options=-csearch_path={}", config.trim(), schema.1),
-    )
-    .unwrap();
+    let mut schema = Schema::new(temp.path());
+    let cfg = &schema.2;
     let client = temp.path().join("client");
-    std::fs::create_dir(&client).unwrap();
     let keys = client.join("key");
-    let reg = ok(run(
+    let (id, credential, ids) = seed_signed_projects(
+        &schema,
         &client,
-        &["remote", "keygen", "--directory", keys.to_str().unwrap()],
-    ));
-    let src = temp.path().join("original");
-    let old = OwnedServer::initialize(&src).unwrap();
-    let id = old.server_id();
-    let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
+        ["FIX", "WEB"],
+        "original",
+        "Long body \0\u{03a9}",
+    );
+    let old = schema.open();
     let extra = old.register(&old.credential(credential).unwrap()).unwrap();
     for token in [credential, extra] {
         for nonce in ["z", "A", "_", "Z", "-"] {
             old.consume_nonce(token, nonce, 1120, 1000).unwrap();
         }
     }
-    let mut ids = vec![];
-    for key in ["FIX", "WEB"] {
-        let source = temp.path().join("seeds");
-        let project = Uuid::new_v4();
-        store::create_project_db_with_key(&source, &project, Some(key)).unwrap();
-        let mut s = store::Store::open_rw(&source, &project.to_string()).unwrap();
-        s.create_task(
-            "original",
-            "Long body \0\u{03a9}",
-            TaskStatus::Ready,
-            vec![],
-        )
-        .unwrap();
-        drop(s);
-        maintenance::import_project(
-            &old,
-            &store::data_root_project_path(&source, &project.to_string()),
-            &format!("{key} name"),
-        )
-        .unwrap();
-        ids.push(project.to_string());
-    }
     drop(old);
-    authority::import(&src, &cfg).unwrap();
-    assert!(authority::import(&src, &cfg).is_err());
-    let cache = temp.path().join("cache");
-    let orphan = format!("projection-{id}-stale");
-    let stale_dir = cache.join(&orphan);
-    let sibling = cache.join(format!("projection-{id}-unowned"));
-    std::fs::create_dir_all(&stale_dir).unwrap();
-    std::fs::create_dir(&sibling).unwrap();
-    std::fs::write(stale_dir.join(".tasks-owned-projection"), orphan).unwrap();
+    authority::migrate(cfg).unwrap();
     let mut lost = String::new();
     for round in 0..2 {
-        let server = authority::open(&temp.path().join("cache"), &cfg).unwrap();
+        let server = authority::open(cfg).unwrap();
         assert_eq!(server.server_id(), id);
-        assert!(sibling.is_dir());
-        assert!(!stale_dir.exists());
-        assert!(authority::open(&temp.path().join("different"), &cfg).is_err());
+        assert!(authority::open(cfg).is_err());
         let state = ServiceState::new(server);
         let backend = HttpBackend::new(state.clone());
         let loss = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -481,7 +457,7 @@ fn migrate_serve_restart_and_reconcile() {
         drop(backend);
         drop(state);
     }
-    let after = authority::open(&temp.path().join("cache"), &cfg).unwrap();
+    let after = authority::open(cfg).unwrap();
     let reg = after.credential(credential).unwrap();
     let extra = after.register(&reg).unwrap();
     after.revoke(extra).unwrap();
@@ -516,100 +492,18 @@ fn migrate_serve_restart_and_reconcile() {
             .get::<_, i64>(0),
         4
     );
-    let name = format!("tasks_fresh_{}", Uuid::new_v4().simple());
-    schema
-        .0
-        .batch_execute(&format!("CREATE SCHEMA {name}"))
-        .unwrap();
-    let fresh = Schema(Client::connect(config.trim(), NoTls).unwrap(), name);
-    std::fs::write(
-        &cfg,
-        format!("{} options=-csearch_path={}", config.trim(), fresh.1),
-    )
-    .unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_tasks-server"))
-        .env("TASKS_PG_CONFIG", &cfg)
-        .arg("--data-root")
-        .arg(&cache)
-        .args(["admin", "init"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let init: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    let server = authority::open(&cache, &cfg).unwrap();
-    assert_eq!(init, serde_json::json!({"server_id":server.server_id()}));
 }
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
 fn direct_pg_reads_writes_and_nonce_lifecycle() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let config =
-        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
-            .unwrap();
-    let mut db = Client::connect(config.trim(), NoTls).unwrap();
-    let name = format!("tasks_lean_{}", Uuid::new_v4().simple());
-    db.batch_execute(&format!("CREATE SCHEMA {name}")).unwrap();
-    let schema = Schema(db, name);
     let temp = support::temp::TempDir::new();
-    let cfg = temp.path().join("pg");
-    std::fs::write(
-        &cfg,
-        format!("{} options=-csearch_path={}", config.trim(), schema.1),
-    )
-    .unwrap();
+    let schema = Schema::new(temp.path());
     let client = temp.path().join("client");
-    std::fs::create_dir(&client).unwrap();
     let keys = client.join("key");
-    let reg = ok(run(
-        &client,
-        &["remote", "keygen", "--directory", keys.to_str().unwrap()],
-    ));
-    let src = temp.path().join("original");
-    let old = OwnedServer::initialize(&src).unwrap();
-    let id = old.server_id();
-    let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
-    let mut ids = vec![];
-    for key in ["ALP", "BET"] {
-        let source = temp.path().join("seeds");
-        let project = Uuid::new_v4();
-        store::create_project_db_with_key(&source, &project, Some(key)).unwrap();
-        let mut s = store::Store::open_rw(&source, &project.to_string()).unwrap();
-        s.create_task("alpha title", "body text", TaskStatus::Ready, vec![])
-            .unwrap();
-        drop(s);
-        maintenance::import_project(
-            &old,
-            &store::data_root_project_path(&source, &project.to_string()),
-            &format!("{key} project"),
-        )
-        .unwrap();
-        ids.push(project.to_string());
-    }
-    drop(old);
-    authority::import(&src, &cfg).unwrap();
-
-    let cache = temp.path().join("cache");
-    let server = authority::open(&cache, &cfg).unwrap();
-
-    // 1. Lazy startup: no project SQLite files materialized on boot.
-    let projection_root = std::fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_string_lossy().starts_with("projection-"))
-        .expect("projection dir")
-        .path();
-    assert!(
-        !projection_root.join("projects").exists(),
-        "lazy startup must not materialize project SQLite files eagerly"
-    );
-
+    let (id, credential, ids) =
+        seed_signed_projects(&schema, &client, ["ALP", "BET"], "alpha title", "body text");
+    let server = schema.open();
     // 2. Atomic consume_nonce CTE: fresh, replay, expired reuse, and revocation.
     server
         .consume_nonce(credential, "n_fresh", 1120, 1000)
@@ -649,7 +543,6 @@ fn direct_pg_reads_writes_and_nonce_lifecycle() {
     let exec = |args: &[&str]| ok(run(&client, args))["data"].clone();
 
     // 3. Direct PG reads (projects, viewer projects, history, project-history, enrich/titles)
-    //    must work without materializing project SQLite files.
     assert_eq!(exec(&["projects"])["items"].as_array().unwrap().len(), 2);
     let vp_req = temp.path().join("vp.json");
     std::fs::write(&vp_req, r#"{"state":"all","limit":50}"#).unwrap();
@@ -682,10 +575,6 @@ fn direct_pg_reads_writes_and_nonce_lifecycle() {
     let enriched_text = String::from_utf8(enriched.stdout).unwrap();
     assert!(enriched_text.contains("ALP-001 (alpha title)"));
     assert!(enriched_text.contains("BET-001 (alpha title)"));
-    assert!(
-        !projection_root.join("projects").exists(),
-        "direct PG reads must not materialize project SQLite files"
-    );
 
     // 4. Write + upload + download + export on project 0: verify native storage.
     exec(&[
@@ -757,10 +646,6 @@ fn direct_pg_reads_writes_and_nonce_lifecycle() {
     assert!(exported.contains("updated alpha"));
     assert!(exported.contains("sample.txt"));
 
-    assert!(
-        !projection_root.join("projects").exists(),
-        "no project working copy after mutations"
-    );
     drop(gateway);
     drop(backend);
     drop(state);
@@ -792,72 +677,39 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
 
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let config =
-        std::fs::read_to_string(std::env::var_os("TASKS_TEST_PG_CONFIG").expect("test config"))
-            .unwrap();
-    let mut db = Client::connect(config.trim(), NoTls).unwrap();
-    let name = format!("tasks_r123_{}", Uuid::new_v4().simple());
-    db.batch_execute(&format!("CREATE SCHEMA {name}")).unwrap();
-    let schema = Schema(db, name);
     let temp = support::temp::TempDir::new();
-    let cfg = temp.path().join("pg");
-    std::fs::write(
-        &cfg,
-        format!("{} options=-csearch_path={}", config.trim(), schema.1),
-    )
-    .unwrap();
+    let mut schema = Schema::new(temp.path());
     let client = temp.path().join("client");
-    std::fs::create_dir(&client).unwrap();
     let keys = client.join("key");
-    let reg = ok(run(
+    let (id, credential, ids) = seed_signed_projects(
+        &schema,
         &client,
-        &["remote", "keygen", "--directory", keys.to_str().unwrap()],
-    ));
-    let src = temp.path().join("original");
-    let old = OwnedServer::initialize(&src).unwrap();
-    let id = old.server_id();
-    let credential = old.register(&serde_json::from_value(reg).unwrap()).unwrap();
-    let mut ids = vec![];
-    for (idx, key) in ["ALP", "BET"].iter().enumerate() {
-        let source = temp.path().join("seeds");
-        let project = Uuid::new_v4();
-        store::create_project_db_with_key(&source, &project, Some(key)).unwrap();
-        let mut s = store::Store::open_rw(&source, &project.to_string()).unwrap();
-        s.create_task("original title", "first body", TaskStatus::Ready, vec![])
-            .unwrap();
-        if idx == 0 {
-            // Seed ~2.5 MiB of markdown in ALP so a paused HTTP export fills
-            // Channel(2) + socket buffers and stays blocked mid-stream.
-            let big_body =
-                "Export payload line for WAL snapshot concurrency verification.\n".repeat(1000);
-            for n in 2..=42 {
-                s.create_task(&format!("bulk {n}"), &big_body, TaskStatus::Ready, vec![])
-                    .unwrap();
-            }
-        }
-        drop(s);
-        maintenance::import_project(
-            &old,
-            &store::data_root_project_path(&source, &project.to_string()),
-            &format!("{key} project"),
+        ["ALP", "BET"],
+        "original title",
+        "first body",
+    );
+    // Fill the export channel and socket buffers before the concurrent update.
+    schema
+        .0
+        .execute(
+            "INSERT INTO tasks SELECT $1,n,'bulk '||n,$2,'todo',1,n,n,'P2'
+        FROM generate_series(2,42) n",
+            &[
+                &ids[0],
+                &"Export snapshot concurrency verification payload line.\n"
+                    .repeat(1200)
+                    .as_bytes(),
+            ],
         )
         .unwrap();
-        ids.push(project.to_string());
-    }
-    drop(old);
-    authority::import(&src, &cfg).unwrap();
-
-    let cache = temp.path().join("cache");
-    let server = authority::open(&cache, &cfg).unwrap();
-    let projection_root = std::fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_string_lossy().starts_with("projection-"))
-        .expect("projection dir")
-        .path();
+    schema
+        .0
+        .execute(
+            "UPDATE project SET next_task_number=43 WHERE project_id=$1",
+            &[&ids[0]],
+        )
+        .unwrap();
+    let server = schema.open();
     let state = ServiceState::new(server);
     let backend = HttpBackend::new(state.clone());
     let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
@@ -873,8 +725,7 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     tasks_cli::remote::config::save(&client, &profile).unwrap();
     let exec = |args: &[&str]| ok(run(&client, args))["data"].clone();
 
-    // --- R2: foreign project keys resolve owner even when owner is unmaterialized ---
-    assert!(!projection_root.join("projects").join(&ids[1]).exists());
+    // --- R2: foreign project keys resolve owner ---
     let foreign_show = run(&client, &["--project", &ids[0], "show", "BET-001"]);
     assert_eq!(foreign_show.status.code(), Some(3));
     let show_err = String::from_utf8(foreign_show.stderr).unwrap();
@@ -903,7 +754,6 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     );
     // A rename must affect subsequent foreign-key lookups immediately.
     exec(&["--project", &ids[1], "project-key", "--set", "GAM"]);
-    assert!(!projection_root.join("projects").join(&ids[1]).exists());
     let renamed_show = run(&client, &["--project", &ids[0], "show", "GAM-001"]);
     assert_eq!(renamed_show.status.code(), Some(3));
     let renamed_err = String::from_utf8(renamed_show.stderr).unwrap();
@@ -932,7 +782,6 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     ]);
     let snap = p1["snapshot"].as_str().unwrap().to_string();
     assert_eq!(p1["has_more"], true);
-    assert!(!projection_root.join("projects").join(&ids[0]).exists());
 
     exec(&["--project", &ids[1], "project-key", "--set", "DEL"]);
     let page2_req = temp.path().join("vt_p2.json");
@@ -1002,8 +851,8 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     stream.write_all(req_buf.as_bytes()).unwrap();
     stream.flush().unwrap();
 
-    // Read ONLY HTTP status line and headers so ExportWriter stalls with its
-    // ProjectReadGuard + SQLite WAL read transaction still open.
+    // Leave the body unread so the export stalls with a PostgreSQL snapshot
+    // open while another request commits a newer task version.
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line).unwrap();
@@ -1089,7 +938,7 @@ fn pg_concurrency_foreign_keys_and_pagination() {
     );
     assert!(
         exported_md.contains("before-export-title"),
-        "export must preserve its original WAL snapshot"
+        "export must preserve its original PostgreSQL snapshot"
     );
     assert!(
         !exported_md.contains("committed-during-export"),
@@ -1143,7 +992,7 @@ impl Hosted {
             &client,
             &["remote", "keygen", "--directory", keys.to_str().unwrap()],
         ));
-        let server = authority::open(&root.path().join("host"), &cfg).unwrap();
+        let server = authority::open(&cfg).unwrap();
         let credential_id = server
             .register(&serde_json::from_value(reg).unwrap())
             .unwrap();
@@ -1189,12 +1038,13 @@ impl Hosted {
     }
 
     fn assert_no_project_files(&self) {
-        let root = self.root.path().join("host");
-        if root.exists() {
-            for entry in std::fs::read_dir(root).unwrap() {
-                assert!(
-                    !entry.unwrap().path().join("projects").exists(),
-                    "hosted operations must not materialize working copies"
+        for entry in std::fs::read_dir(self.root.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_eq!(
+                    path.file_name().unwrap(),
+                    "client",
+                    "unexpected server working directory"
                 );
             }
         }
@@ -1205,9 +1055,6 @@ impl Hosted {
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_reads() {
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|db| {
         db.batch_execute("INSERT INTO tasks SELECT project_id,i,project_key||' title '||i,decode('610062','hex'),
           CASE i WHEN 1 THEN 'to-verify' WHEN 3 THEN 'cancelled' ELSE 'todo' END,1,i,i,'P2'
@@ -1296,9 +1143,6 @@ fn pg19_reads() {
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_reads_filters_and_limits() {
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = Hosted::new(|db| {
         db.batch_execute(
             r"INSERT INTO tasks SELECT project_id,i,CASE i WHEN 1 THEN 'tItLe' WHEN 2 THEN 'a' WHEN 3 THEN 'B' WHEN 4 THEN 'A' ELSE 'other' END,
@@ -1362,9 +1206,6 @@ fn pg19_reads_filters_and_limits() {
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_reads_upgrade_from_v1() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = support::temp::TempDir::new();
     let (mut schema, cfg) = test_schema(tmp.path());
     schema
@@ -1389,9 +1230,6 @@ fn pg19_reads_upgrade_from_v1() {
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_search() {
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|db| {
         db.batch_execute(r"INSERT INTO tasks SELECT project_id,i,
               CASE i WHEN 2 THEN 'Cache Latency' WHEN 3 THEN 'Cache Latency' WHEN 4 THEN 'Cache' ELSE 'Other' END,
@@ -1508,9 +1346,6 @@ fn pg19_search() {
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_search_backfill_and_rollback() {
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = support::temp::TempDir::new();
     let (mut schema, cfg) = test_schema(temp.path());
     schema
@@ -1553,14 +1388,14 @@ fn pg19_search_backfill_and_rollback() {
         .0
         .batch_execute("ALTER TABLE tasks DISABLE TRIGGER update_search")
         .unwrap();
-    assert!(authority::open(&temp.path().join("host"), &cfg).is_err());
+    assert!(authority::open(&cfg).is_err());
     schema
         .0
         .batch_execute(
             "ALTER TABLE tasks ENABLE TRIGGER update_search; DROP INDEX task_search_terms",
         )
         .unwrap();
-    assert!(authority::open(&temp.path().join("host"), &cfg).is_err());
+    assert!(authority::open(&cfg).is_err());
 }
 
 impl Hosted {
@@ -1570,10 +1405,7 @@ impl Hosted {
             credential_id,
             credential_file,
             ..
-        } = tasks_cli::remote::config::load(&self.client).unwrap()
-        else {
-            panic!("expected remote profile")
-        };
+        } = tasks_cli::remote::config::load(&self.client).unwrap();
         tasks_cli::remote::signing::SigningIdentity {
             server_id,
             credential_id,
@@ -1665,9 +1497,6 @@ impl Hosted {
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_export() {
     use std::io::{BufRead, BufReader, Read};
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|db| {
         db.batch_execute("INSERT INTO tasks SELECT project_id,i,CASE i WHEN 20 THEN 'before-edit' ELSE 'Task '||i END,
            CASE i WHEN 1 THEN decode('6100620d0a','hex') ELSE convert_to(repeat('x',550000),'UTF8') END,
@@ -1844,9 +1673,6 @@ fn race(requests: [reqwest::blocking::RequestBuilder; 2]) -> [reqwest::blocking:
 fn pg19_writes() {
     use http::Method;
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|_| {});
     let path = format!("/v1/projects/{FIRST}/tasks");
     let create = json!({"title":"first","body":"a\0b","status":"to-verify","labels":["FOO","foo"]});
@@ -2009,9 +1835,6 @@ fn pg19_writes() {
 fn pg19_writes_project() {
     use http::Method;
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|_| {});
     let project = Uuid::new_v4();
     let route = format!("/v1/projects/{project}");
@@ -2168,9 +1991,6 @@ fn pg19_writes_attachments() {
         frame::{upload, UploadItem, UploadMetadata},
         Limits,
     };
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|_| {});
     let path = format!("/v1/projects/{FIRST}/tasks");
     send(
@@ -2292,9 +2112,6 @@ fn pg19_writes_attachments() {
 fn pg19_writes_atomic() {
     use http::Method;
     use serde_json::json;
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut f = Hosted::new(|db| {
         db.batch_execute("CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN RAISE EXCEPTION 'injected terminal storage failure'; END $$;
@@ -2388,9 +2205,6 @@ fn pg19_writes_atomic() {
 #[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn pg19_writes_detached_quota() {
     use tasks_cli::attachment::{envelope, Limits};
-    let _serial = PG_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let bytes = b"deduplicated content";
     let size = envelope::encode(&bytes[..], "a.txt", &Limits::PRODUCTION)
         .unwrap()
@@ -2466,4 +2280,169 @@ fn pg19_writes_detached_quota() {
     assert_eq!(hit["version"], 4);
     assert_eq!(f.scalar("SELECT count(*) FROM attachment_blobs"), 1);
     assert_eq!(f.scalar("SELECT count(*) FROM events"), 4);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_charge_each_reference_at_the_original_stored_size() {
+    use http::Method;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use tasks_cli::attachment::{
+        envelope,
+        frame::{upload, UploadItem, UploadMetadata},
+        Limits,
+    };
+    let mut f = Hosted::new(|_| {});
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    for name in ["one", "two"] {
+        send(
+            f.mutation(
+                Method::POST,
+                &path,
+                &json!({"title":name,"body":""}),
+                Uuid::new_v4(),
+            ),
+            200,
+        );
+    }
+    let encode = |byte: u8| {
+        let data = vec![byte; 2 * 1024 * 1024];
+        let mut raw = b"TASKATT1\x01\x00\x00\x00".to_vec();
+        raw.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&Sha256::digest(&data));
+        raw.extend_from_slice(&data);
+        let packed = envelope::encode(&data[..], "packed.txt", &Limits::PRODUCTION).unwrap();
+        assert_eq!(packed.codec(), envelope::Codec::Xz);
+        (raw, packed)
+    };
+    let add = |id: u64,
+               version: u64,
+               count: usize,
+               item: &envelope::ValidatedEnvelope,
+               bytes: &[u8],
+               code: u16| {
+        let items = (0..count)
+            .map(|i| UploadItem {
+                name: format!("file-{i}.txt"),
+                original_size: item.original_size(),
+                original_sha256: item.sha256().to_owned(),
+                stored_size: bytes.len() as u64,
+            })
+            .collect();
+        let body = upload(
+            &UploadMetadata {
+                format: 1,
+                task_ref: format!("ALP-{id}"),
+                expect_version: version,
+                items,
+                attribution: Default::default(),
+            },
+            &vec![bytes; count],
+        )
+        .unwrap();
+        send(
+            f.signed(
+                Method::POST,
+                &format!("{path}/{id}/attachments"),
+                body,
+                Uuid::new_v4(),
+                "application/octet-stream",
+            ),
+            code,
+        )
+    };
+    let (raw, packed) = encode(b'x');
+    add(1, 1, 1, &packed, &raw, 200);
+    // 25 retained references to the original 2 MiB raw blob plus its headers exceed 50 MiB.
+    let refused = add(1, 2, 24, &packed, packed.bytes(), 400);
+    assert_eq!(refused["error"]["code"], "task_attachment_limit");
+    let stored = add(1, 2, 1, &packed, packed.bytes(), 200);
+    let item = &stored["output"]["data"]["attachments"][0];
+    assert_eq!(item["deduplicated"], true);
+    assert_eq!(item["stored_size"], raw.len());
+    let (other, compressed) = encode(b'y');
+    add(2, 1, 1, &compressed, compressed.bytes(), 200);
+    let reversed = add(2, 2, 1, &compressed, &other, 200);
+    let item = &reversed["output"]["data"]["attachments"][0];
+    assert_eq!(item["deduplicated"], true);
+    assert_eq!(item["stored_size"], compressed.bytes().len());
+    assert_eq!(f.scalar("SELECT count(*) FROM attachment_blobs"), 2);
+    assert_eq!(f.scalar("SELECT count(*) FROM task_attachments"), 4);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 6);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_failed_attachment_receipt_reverts_blob_and_event() {
+    use http::Method;
+    use serde_json::json;
+    use tasks_cli::attachment::{
+        envelope,
+        frame::{upload, UploadItem, UploadMetadata},
+        Limits,
+    };
+    let mut f = Hosted::new(|_| {});
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    send(
+        f.mutation(
+            Method::POST,
+            &path,
+            &json!({"title":"one","body":""}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    f.schema.0.batch_execute("CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'injected terminal storage failure'; END $$;
+          CREATE TRIGGER injected BEFORE INSERT ON mutation_receipts FOR EACH ROW EXECUTE FUNCTION fail_receipt();").unwrap();
+    let item = envelope::encode(&b"abc"[..], "a.txt", &Limits::PRODUCTION).unwrap();
+    let body = upload(
+        &UploadMetadata {
+            format: 1,
+            task_ref: "1".into(),
+            expect_version: 1,
+            items: vec![UploadItem {
+                name: "a.txt".into(),
+                original_size: item.original_size(),
+                original_sha256: item.sha256().into(),
+                stored_size: item.bytes().len() as u64,
+            }],
+            attribution: Default::default(),
+        },
+        &[item.bytes()],
+    )
+    .unwrap();
+    let id = Uuid::new_v4();
+    let reply = send(
+        f.signed(
+            Method::POST,
+            &format!("{path}/1/attachments"),
+            body.clone(),
+            id,
+            "application/octet-stream",
+        ),
+        500,
+    );
+    assert!(reply.get("receipt").is_none());
+    assert_eq!(f.scalar("SELECT count(*) FROM attachment_blobs"), 0);
+    assert_eq!(f.scalar("SELECT count(*) FROM task_attachments"), 0);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 1);
+    assert_eq!(f.scalar("SELECT version FROM tasks"), 1);
+    assert_eq!(f.scalar("SELECT count(*) FROM mutation_receipts"), 1);
+    f.schema
+        .0
+        .batch_execute("DROP TRIGGER injected ON mutation_receipts")
+        .unwrap();
+    let retry = send(
+        f.signed(
+            Method::POST,
+            &format!("{path}/1/attachments"),
+            body,
+            id,
+            "application/octet-stream",
+        ),
+        200,
+    );
+    assert_eq!(retry["output"]["data"]["attachments"][0]["id"], 1);
 }

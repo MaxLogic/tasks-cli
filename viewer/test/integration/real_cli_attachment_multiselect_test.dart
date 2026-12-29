@@ -75,8 +75,12 @@ void main() {
         ...ids,
         '--expect-version',
         '2',
+        '--request-id',
+        matches(RegExp(r'^[0-9a-f-]{36}$')),
       ]);
-      expect(calls, hasLength(1));
+      expect(calls, hasLength(2));
+      expect(calls.last, contains('acknowledge'));
+      expect(calls.last.last, args.last);
       expect(
         calls.where((args) => args.contains('show') || args.contains('tasks')),
         isEmpty,

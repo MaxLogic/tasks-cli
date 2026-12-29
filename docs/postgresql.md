@@ -1,8 +1,8 @@
 # Hosted tasks on PostgreSQL 19
 
-A release client needs an enrolled HTTPS profile. A release server needs
-PostgreSQL. Debug builds and isolated test fixtures retain the old SQLite
-execution path for regression tests and offline conversion.
+The server stores all projects in one PostgreSQL database. The CLI and the
+Windows viewer need an enrolled HTTPS profile, including in debug builds.
+There is no offline task database or import command.
 
 ## Storage and service boundaries
 
@@ -19,29 +19,26 @@ Keep it out of images, command lines and client profiles. Use a supervisor
 that restarts the server after a database outage. Only one authority may
 hold the session advisory lock. The server requires PostgreSQL 19 or later.
 
-PostgreSQL owns the project catalogue, tasks, dependencies, labels, history,
-imports, attachments, request receipts, client credentials, replay protection
-and cross-project links. Each project retains its UUID and task numbering.
-Markdown bodies and rules use UTF-8 bytes because historical text can contain
-NUL. The directory, report, relationships, project listings, history, cross-project
-titles, and attachment downloads query PostgreSQL directly.
+The container runs as UID 10001 and can use a read-only root filesystem.
+Mount the connection file read-only. Keep the server port on the private
+proxy network. No `/data` volume or tmpfs is required. The CLI's
+`--data-root` selects the client directory containing its profile, workspace
+bindings and pending requests. Use a separate client directory and signing key
+for each Windows, WSL or Linux installation.
 
-On each start, the server initializes a private, disposable working directory
-under `--data-root` and materializes lean per-project SQLite working copies on
-demand for task mutation validation. Cold and
-append-only tables (attachment envelopes, imports, historical events, and
-mutation receipts) stay in PostgreSQL rather than duplicating into ephemeral
-storage, and idle project working copies are evicted LRU when total working-copy
-size exceeds `TASKS_PROJECTION_MAX_MIB` (default 64 MiB). Use empty ephemeral
-storage with space for active projects, indexes, temporary files and concurrent
-operations. This is separate from the migration source. Never share this
-directory or restore it as the authority. Do not edit the PostgreSQL tables
-while the service runs.
+PostgreSQL holds the server identity, credentials, replay protection, project
+catalogue, task IDs, dependencies, labels, history, attachments, search index,
+mutation receipts and cross-project links. Markdown and rules use UTF-8 bytes
+to preserve embedded NULs. Leave the schema and data under server control.
 
-Changed rows and the request receipt commit in one synchronous PostgreSQL
-transaction before publication in the local working copy. A lost session or
-uncertain commit requires a fresh process. Recover an interrupted request with
-its existing ID. Deploy one server instance.
+The server checks versions and commits task changes, history and the request
+receipt in one transaction. It retains terminal refusals too. If the session
+closes or the commit result is unknown, the process must restart. Before
+resending anything, run `tasks remote pending` and
+`tasks remote reconcile REQUEST_UUID` from the original client directory.
+In the viewer use **Check pending change**. Keep the pending files and the
+original signing key until the outcome is confirmed. Never repeat an uncertain
+write with a fresh ID.
 
 Allow three database connections for the server. One holds the authority lease
 and serializes writes. Each active Markdown export opens a read-only connection,
@@ -58,69 +55,85 @@ Set the configuration file for each server command below. Run the following
 only against an empty database. Keep admin commands offline.
 
 ```text
-tasks-server --data-root /work admin init
+tasks-server admin init
 tasks remote keygen --directory /private/client
-tasks-server --data-root /work admin register --registration-file /private/public-registration.json
-tasks-server --data-root /work serve --listen 0.0.0.0:8080
+tasks-server admin register --registration-file /private/public-registration.json
+tasks-server serve --listen 0.0.0.0:8080
 tasks remote configure --server-url https://tasks.example.org --server-id UUID --credential-id UUID --credential-file /private/client/signing-key.pem
 tasks projects
 ```
 
-Save only the public keygen JSON as the registration file. Keep the signing
-key on its client. Use the actual server and credential UUIDs from the admin
-output. Repeat enrollment per installation. To remove an installation, stop
-the service and run `admin revoke CREDENTIAL_UUID` with the same configuration.
+Run `tasks remote keygen` on the client. Give the administrator only its
+public JSON output as the registration file. Check the actor and installation
+fields before registering it. Run the server commands on the service host.
+Once HTTPS is available, use the actual server and credential UUIDs from the
+registration output in `tasks remote configure`. For a private CA, add
+`--private-ca /absolute/path/to/ca.pem`. Keep the signing key on its client.
+Repeat enrollment per installation. To remove an installation, stop the
+service and run `tasks-server admin revoke CREDENTIAL_UUID`.
 
-## Existing server
+## Upgrade an existing PostgreSQL authority
 
-1. Rehearse on an isolated copy of a verified full backup and a fresh database.
-   Check server identity, credentials, project counts, attachment reads,
-   history, signed operations, duplicate requests and available working space.
-2. Quiesce the service and its scheduled maintenance. Keep the original root
-   unchanged, including WAL files. Copy it to a new offline staging directory.
-3. Run `tasks-server --data-root /staging admin import-postgres`. It expects a
-   schema 2 authority and schema 9 projects. The process checks database
-   integrity and foreign keys, copies typed rows, and verifies row counts and
-   length-delimited SHA-256 digests before committing. A second import refuses
-   an existing schema. Search indexes are derived. Never import a live root.
-4. Start the new image with a fresh work directory, the same HTTPS routes
-   and the PostgreSQL configuration. Check signed reads before resuming writes.
-   Existing clients retain their original profiles. Deploy new clients after
-   the server. Replace file-based backup jobs with PostgreSQL dumps and test
-   restore into an isolated cluster. Preserve pre-cutover SQLite backups.
-5. Before any new writes, rollback can restore the old image, config and
-   untouched files after stopping the candidate. Once writes resume, take a
-   PostgreSQL dump first and reconcile differences before changing authority.
-   Never fall back to a stale copy automatically.
+1. Rehearse on an isolated restore first. Check disk space for the dump, the
+   search index and PostgreSQL write-ahead logs. Record the current server UUID.
+2. Pause clients, resolve pending writes and stop the old service. Take a final
+   verified backup. Keep the previous image and configuration available.
+3. Set `TASKS_PG_CONFIG` to the same database, login and schema. Run
+   `tasks-server admin migrate` offline. **Never run `admin init` on an
+   existing authority.** Migration takes the service lease, validates the
+   identity and immutable ledgers, then installs missing schema revisions in a
+   transaction. It builds indexes and backfills search documents for existing
+   tasks. Repeating the command is safe.
+4. Compare the reported UUID with the recorded value. Confirm it with
+   `tasks-server admin info`. The server refuses a missing or incompatible
+   schema version. Resolve any error before starting the new service.
+5. Start one instance and verify a signed read from an enrolled client. Check
+   history, attachments and search before allowing writes. Existing client
+   profiles continue to use their original server and credential IDs.
 
-### Upgrading an existing PostgreSQL authority
-
-Stop the service and take a verified PostgreSQL dump. Use the same login,
-database and schema as the service. Run the new binary offline before starting it.
-
-```text
-tasks-server --data-root /work admin migrate
-```
-
-This command acquires the service lease, checks the authority identity and
-immutable ledgers, installs missing schema revisions in a transaction and
-reports the server UUID and schema version. Confirm the UUID matches the
-original. Repeating the command is safe. A server with a missing or newer
-schema version refuses startup. Never initialize over an existing authority.
-
-The first upgrade builds the task history index if needed. To shorten downtime
-on large installations, the owner can build it ahead of time in the authority
-schema, outside a transaction, and check that the resulting index is valid.
+The owner may prebuild the task history index in the authority schema to
+reduce downtime. Run this outside a transaction and confirm the index is valid.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS task_events ON events(project_id,task_id,event_id);
 ```
 
+## Backup and recovery
+
+Use PostgreSQL 19 tools and restricted credentials. The example uses separate
+libpq services for the source and an empty, isolated restore database. These
+are administrator connection settings independent of `TASKS_PG_CONFIG`.
+
+```text
+pg_dump --format=custom --file=tasks.dump --dbname=service=tasks_backup
+pg_restore --exit-on-error --single-transaction --no-owner --no-acl --dbname=service=tasks_restore tasks.dump
+```
+
+Restore as the intended schema owner. Protect the dump, recreate restricted
+role grants, and configure a separate server for verification. A restore
+retains the original identity, so isolate it from live clients. Verify the
+server UUID, project counts, task versions, history, attachment contents and
+receipts using a synthetic rehearsal or authorized checks. Test restores
+regularly and use PostgreSQL continuous archiving when the recovery point
+requires it.
+
+Before new writes, rollback can use the pre-upgrade backup and matching
+server. After writes resume, preserve the current database and reconcile
+any later changes before switching authorities. Never serve a stale copy.
+
 ## Testing
 
-Use an isolated development login with schema creation rights. Point
-`TASKS_TEST_PG_CONFIG` at a private test connection file, then run
-`cargo test --locked --features server --test postgres_authority -- --ignored`.
-The test creates a unique disposable schema, migrates synthetic projects,
-uses the real HTTPS client and signed server, restarts, reconciles a lost
-response, and removes only that schema.
+For a disposable cluster, use the [release test helper](../release/with-postgres.py)
+on Windows or a Linux host with local Docker. Use a separate Cargo target
+directory for hook builds.
+
+```text
+python release/with-postgres.py cargo test --locked --features server --test postgres_authority -- --ignored
+```
+
+To use an existing dedicated test database, set `TASKS_TEST_PG_CONFIG` to
+its private connection file instead and run the Cargo command directly.
+Give the test login schema creation rights only in that database.
+Each test uses a unique schema. The suite covers upgrades, signed HTTPS
+operations, restarts, lost responses and cleanup. Never use a production
+database for these checks.

@@ -61,6 +61,7 @@ fn assert_attachment_operations(value: &Value, expected: bool) {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn configure_checks_supported_range_instead_of_latest_advertised_version() {
     use tasks_cli::remote::config::{self, Profile};
     let f = Fixture::new();
@@ -76,10 +77,7 @@ fn configure_checks_supported_range_instead_of_latest_advertised_version() {
         credential_id,
         credential_file,
         ..
-    } = config::load(&f.clients[0]).unwrap()
-    else {
-        unreachable!()
-    };
+    } = config::load(&f.clients[0]).unwrap();
     for (version, range, expected) in [
         (3, Some((2, 3)), None),
         (3, Some((3, 3)), Some("client_upgrade_required")),
@@ -128,6 +126,7 @@ fn configure_checks_supported_range_instead_of_latest_advertised_version() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn server_and_remote_viewer_attachment_advertisements_agree_with_capability_hook() {
     const CASE: &str = "TASKS_TEST_VIEWER_CAPABILITY_CASE";
     let case = std::env::var(CASE).ok();
@@ -139,6 +138,7 @@ fn server_and_remote_viewer_attachment_advertisements_agree_with_capability_hook
             child
                 .args([
                     "--exact",
+                    "--ignored",
                     "server_and_remote_viewer_attachment_advertisements_agree_with_capability_hook",
                     "--nocapture",
                 ])
@@ -149,7 +149,8 @@ fn server_and_remote_viewer_attachment_advertisements_agree_with_capability_hook
             }
             let output = child.output().unwrap();
             assert!(
-                output.status.success(),
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "case={enabled}\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
@@ -183,6 +184,7 @@ fn server_and_remote_viewer_attachment_advertisements_agree_with_capability_hook
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn remote_viewer_catalog_paging_selection_history_and_attribution_keep_json_contracts() {
     let f = Fixture::new();
     let id = f.project().to_string();
@@ -244,6 +246,7 @@ fn remote_viewer_catalog_paging_selection_history_and_attribution_keep_json_cont
     assert!(history["data"]["items"][0]["attribution"]["session_id"].is_null());
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn receipt_survives_lost_cli_ack_and_replay_precedes_a_later_external_edit() {
     let f = Fixture::new();
     let id = f.project().to_string();
@@ -302,6 +305,7 @@ fn receipt_survives_lost_cli_ack_and_replay_precedes_a_later_external_edit() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn viewer_save_status_and_done_return_committed_state_in_one_signed_request() {
     let f = Fixture::new_binary();
     let project = f.project().to_string();
@@ -348,6 +352,7 @@ fn viewer_save_status_and_done_return_committed_state_in_one_signed_request() {
     }
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn blocked_completion_remains_refused_after_prerequisite_changes_and_archive_is_shared() {
     let f = Fixture::new();
     let id = f.project().to_string();
@@ -428,6 +433,7 @@ fn blocked_completion_remains_refused_after_prerequisite_changes_and_archive_is_
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn remote_pages_reject_stale_tokens_and_bound_client_roots_are_searchable() {
     let f = Fixture::new();
     let id = f.project().to_string();
@@ -469,6 +475,7 @@ fn remote_pages_reject_stale_tokens_and_bound_client_roots_are_searchable() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn offline_reads_never_fall_back_and_pending_ack_requires_matching_confirmation() {
     let f = Fixture::new();
     let id = f.project().to_string();

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_BYTES: u64 = super::https::MAX_REQUEST_BYTES as u64;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,9 +96,18 @@ impl PendingWrite {
             || self
                 .task_id
                 .is_some_and(|id| Some(id) != attachment_task_id(&self.method, &self.target))
-            || self.bytes()?.len() > MAX_BYTES as usize
         {
             return Err(invalid());
+        }
+        let size = self.bytes()?.len();
+        if size > super::https::MAX_REQUEST_BYTES {
+            return Err(AppError::validation(
+                super::https::ClientError::RequestLimit {
+                    size,
+                    limit: super::https::MAX_REQUEST_BYTES,
+                }
+                .to_string(),
+            ));
         }
         match (&self.body, self.format_version) {
             (None, 1) => (),

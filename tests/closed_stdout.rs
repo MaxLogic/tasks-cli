@@ -1,9 +1,9 @@
+#![cfg(feature = "server")]
 //! A reader that closes stdout early (`tasks show 1 | head`) ends the command
 //! quietly: exit 0, nothing on stderr, no panic (Sentry TASKS-CLI-1).
 
 mod support;
 use std::{fs, path::Path, process::Output};
-use tasks_cli::store::create_project_db;
 use uuid::Uuid;
 
 /// Runs the CLI with stdout connected to a pipe whose read end is already
@@ -34,6 +34,7 @@ fn assert_quiet_success(output: &Output, args: &[&str]) {
 }
 
 struct Fixture {
+    _host: support::hosted::Host,
     root: tempfile::TempDir,
     id: Uuid,
 }
@@ -42,9 +43,13 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        create_project_db(root.path(), &id).unwrap();
+        let host = support::hosted::Host::new(root.path(), id);
         fs::write(root.path().join("body.md"), "body text").unwrap();
-        Self { root, id }
+        Self {
+            _host: host,
+            root,
+            id,
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -57,6 +62,7 @@ impl Fixture {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn reads_end_quietly_when_the_reader_closed_stdout() {
     let f = Fixture::new();
     let body = f.body();
@@ -72,6 +78,7 @@ fn reads_end_quietly_when_the_reader_closed_stdout() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn a_mutation_still_commits_when_the_reader_closed_stdout() {
     let f = Fixture::new();
     let body = f.body();
@@ -109,6 +116,7 @@ fn a_mutation_still_commits_when_the_reader_closed_stdout() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn help_ends_quietly_when_the_reader_closed_stdout() {
     let f = Fixture::new();
     assert_quiet_success(&f.run(&["--help"]), &["--help"]);

@@ -1,6 +1,6 @@
 # Project identity files
 
-Routing starts at the current directory (or the translated WSL route directory)
+Routing starts at the current directory
 and walks ancestors until the first `.tasks.json`. Git roots do not stop the
 walk. A monorepo can give each subproject its own UUID, with the root identity
 serving directories without a nearer identity. Invalid or dangling nearer

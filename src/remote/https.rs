@@ -6,10 +6,14 @@ use std::{io::Read, path::PathBuf, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error(
+        "encoded request is {size} bytes, above the {limit} byte limit. Send a smaller request"
+    )]
+    RequestLimit { size: usize, limit: usize },
     #[error("invalid remote configuration: {0}")]
     Configuration(&'static str),
     #[error("HTTPS connection failed; check server availability, hostname, certificate trust and UTC clock")]
@@ -172,7 +176,13 @@ impl HttpsClient {
         max_request: usize,
         timeout: Duration,
     ) -> Result<reqwest::blocking::Response, ClientError> {
-        if !target.starts_with("/v1/") || target.contains('#') || body.len() > max_request {
+        if body.len() > max_request {
+            return Err(ClientError::RequestLimit {
+                size: body.len(),
+                limit: max_request,
+            });
+        }
+        if !target.starts_with("/v1/") || target.contains('#') {
             return Err(ClientError::Configuration(
                 "expected a bounded /v1/ request target",
             ));

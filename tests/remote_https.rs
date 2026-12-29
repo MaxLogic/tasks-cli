@@ -114,10 +114,12 @@ fn request_timeout_does_not_resend_an_admitted_write() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn signed_https_round_trip_preserves_encoded_components_and_registered_destination() {
-    use tasks_cli::server::{OwnedServer, Registration};
+    use tasks_cli::server::Registration;
     let root = tempfile::tempdir().unwrap();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+    let schema = support::pg::Schema::new(root.path());
+    let server = schema.open();
     let mut signer = identity();
     signer.server_id = server.server_id();
     signer.credential_id = server
@@ -149,10 +151,12 @@ fn signed_https_round_trip_preserves_encoded_components_and_registered_destinati
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn tls_gateway_forwards_signatures_to_the_actual_private_rust_listener() {
-    use tasks_cli::server::{transport::ServiceState, OwnedServer, Registration};
+    use tasks_cli::server::{transport::ServiceState, Registration};
     let root = support::temp::TempDir::new();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+    let schema = support::pg::Schema::new(root.path());
+    let server = schema.open();
     let mut signer = identity();
     signer.server_id = server.server_id();
     signer.credential_id = server
@@ -187,21 +191,12 @@ fn tls_gateway_forwards_signatures_to_the_actual_private_rust_listener() {
     // unsupported query parameters. 401 would expose forwarding damage.
     assert_eq!(write.status, 400);
 
-    // A legitimate SQLite wait may exceed the gateway fixture's old three-second
-    // read timeout. It must reach the client under the production five-second
-    // busy bound rather than being converted into a lost transport response.
+    // A lock wait longer than the old proxy timeout must reach the client.
     let previous_log = std::fs::read_to_string(&log_path).unwrap();
-    let path = root.path().join("server.sqlite");
-    let connection = rusqlite::Connection::open(path).expect("open fixture lock connection");
+    let mut connection = schema.connect();
     connection
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .expect("set production busy bound on fixture lock connection");
-    // Acquire on this thread: a legitimate SQLite wait may itself exceed one
-    // second. No separate readiness deadline can race successful acquisition,
-    // and setup failures retain their actual SQLite error in the test output.
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("acquire fixture write lock within the five-second busy bound");
+        .batch_execute("BEGIN; LOCK TABLE replay_nonces IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
     let previous_requests = gateway.requests();
     let (observed, released, waited) = std::thread::scope(|scope| {
         let request = scope.spawn(|| {
@@ -217,11 +212,11 @@ fn tls_gateway_forwards_signatures_to_the_actual_private_rust_listener() {
         let observed = gateway.requests() == previous_requests + 1;
         if observed {
             // Arrival only coordinates release; the server log below proves the
-            // actual SQLite wait, excluding client signing and transmission.
+            // actual PostgreSQL wait, excluding client signing and transmission.
             std::thread::sleep(std::time::Duration::from_millis(3500));
         }
-        let released = connection.execute_batch("ROLLBACK");
-        // Release and join even on an observation/SQLite error, before asserting.
+        let released = connection.batch_execute("ROLLBACK");
+        // Release and join even on an observation or lock error, before asserting.
         (observed, released, request.join())
     });
     released.expect("release fixture write lock");
@@ -247,26 +242,22 @@ fn tls_gateway_forwards_signatures_to_the_actual_private_rust_listener() {
     assert_eq!(record["operation"], "info");
     assert_eq!(record["actor_id"], "owner");
     assert_eq!(record["outcome"], "http_200");
-    assert_eq!(record["nonce_path"], "retained");
-    assert!(
-        record["nonce_sql_ms"].as_f64().unwrap() > 3000.0,
-        "{record}"
-    );
-    assert!(record["duration_ms"].as_u64().unwrap() < 5000, "{record}");
+    assert!(record["nonce_ms"].as_f64().unwrap() > 3000.0, "{record}");
+    assert!(record["duration_ms"].as_u64().unwrap() < 10000, "{record}");
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn complete_large_export_streams_through_tls_without_a_whole_response_buffer() {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use tasks_cli::{
-        model::TaskStatus,
         remote::https::RemoteExportResponse,
-        server::{api, transport::ServiceState, OwnedServer, Registration},
-        store::Store,
+        server::{api, transport::ServiceState, Registration},
     };
     let root = tempfile::tempdir().unwrap();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+    let schema = support::pg::Schema::new(root.path());
+    let server = schema.open();
     let mut signer = identity();
     signer.server_id = server.server_id();
     signer.credential_id = server
@@ -299,18 +290,17 @@ fn complete_large_export_streams_through_tls_without_a_whole_response_buffer() {
             .status,
         200
     );
-    let mut store = Store::open_rw(root.path(), &project.to_string()).unwrap();
-    store.rules_set("exact rules Ω\r\n", 1).unwrap();
-    for index in 0..20 {
-        store
-            .create_task(
-                &format!("large {index}"),
-                &"x".repeat(1024 * 1024),
-                TaskStatus::Ready,
-                vec![],
-            )
-            .unwrap();
-    }
+    let rules = "exact rules Ω\r\n";
+    let body = "x".repeat(1024 * 1024);
+    let mut db = schema.connect();
+    db.execute("UPDATE project SET rules_markdown=$2,rules_version=2,next_task_number=21 WHERE project_id=$1",
+        &[&project.to_string(),&rules.as_bytes()]).unwrap();
+    db.execute(
+        "INSERT INTO tasks SELECT $1,n,'large '||(n-1),$2,'todo',1,1,1,'P2'
+        FROM generate_series(1,20) n",
+        &[&project.to_string(), &body.as_bytes()],
+    )
+    .unwrap();
     struct Probe {
         digest: Sha256,
         bytes: u64,
@@ -332,8 +322,38 @@ fn complete_large_export_streams_through_tls_without_a_whole_response_buffer() {
         bytes: 0,
         largest_write: 0,
     };
-    assert_eq!(store.write_markdown(&mut expected).unwrap(), 20);
-    drop(store);
+    // Build an independent, incremental digest of the wire format.
+    fn frame(out: &mut Probe, kind: &str, text: &str) {
+        let sha = tasks_cli::markdown::sha256(text.as_bytes());
+        writeln!(
+            out,
+            "<!-- tasks-cli:canonical-v1:{kind} bytes={} sha256={sha} -->",
+            text.len()
+        )
+        .unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+        if !text.ends_with('\n') {
+            out.write_all(b"\n").unwrap();
+        }
+        writeln!(
+            out,
+            "<!-- tasks-cli:canonical-v1:end-{kind} sha256={sha} -->"
+        )
+        .unwrap();
+    }
+    write!(&mut expected, "# Task Backlog\n\n> Snapshot export. Recover the ledger from a PostgreSQL backup.\n> Snapshot export omits attachment bytes; 0 attachment(s) on 0 task(s) are listed as metadata.\n\nTask schema: 1\n\nProject: {project}\n\n## Rules\n\n").unwrap();
+    frame(&mut expected, "rules", rules);
+    write!(&mut expected, "\n\n## todo\n\n").unwrap();
+    for n in 1..=20 {
+        write!(
+            &mut expected,
+            "### T-{n:03} large {}\nStatus: todo\nVersion: 1\nDepends on: \nPriority: P2\nBody:\n",
+            n - 1
+        )
+        .unwrap();
+        frame(&mut expected, "body", &body);
+        writeln!(&mut expected).unwrap();
+    }
     let backend = HttpBackend::new(ServiceState::new(server));
     let gateway = TlsFixture::new("localhost", false, Reply::Proxy(backend.address));
     let client = HttpsClient::new(&gateway.url(), gateway.options(), signer).unwrap();

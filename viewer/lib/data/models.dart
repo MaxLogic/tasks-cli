@@ -694,8 +694,8 @@ final class ViewerInfo {
     required this.priorities,
     required this.editableFields,
     required this.editableFieldLimits,
-    this.backend = 'local',
-    this.receiptRecovery = false,
+    this.backend = 'remote',
+    this.receiptRecovery = true,
     this.attachmentLimits = const {},
   });
 
@@ -740,12 +740,8 @@ final class ViewerInfo {
         ),
         path: '$path.editable_field_limits',
       ),
-      backend: json['backend'] == null
-          ? 'local'
-          : _requireString(json, 'backend', path),
-      receiptRecovery: json['receipt_recovery'] == null
-          ? false
-          : _requireBool(json, 'receipt_recovery', path),
+      backend: _requireString(json, 'backend', path),
+      receiptRecovery: _requireBool(json, 'receipt_recovery', path),
     );
   }
 }

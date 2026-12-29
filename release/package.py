@@ -56,7 +56,6 @@ def rust_notices():
     sections = ["Rust dependency notices\n\n"
                 "This includes the locked default-feature dependency graph.\n"
                 "Dependencies retain the licenses stated below.\n\n"
-                "SQLite is in the public domain: https://sqlite.org/copyright.html\n\n"
                 "Rust standard library, MIT license option:\n"
                 "https://github.com/rust-lang/rust/blob/1.100.1/LICENSE-MIT\n\n" + rust_license]
     for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
@@ -98,7 +97,10 @@ def smoke(cli, commit):
                                  f"got {result.returncode}: {result.stderr}")
 
             return result
-        run("viewer", "info", "--format", "json")
+        probe = run("viewer", "info", "--format", "json", code=2)
+        if "enrolled server profile" not in probe.stderr:
+            raise ValueError(f"Unenrolled viewer probe returned an unexpected error: {probe.stderr}")
+        run("context-setup", "--harness", "codex")
         run("projects", "--help")
         run("report", "--help")
         refusal = run("init", "--root", str(project), "--key", "DEMO", code=2)

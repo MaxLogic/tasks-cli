@@ -22,6 +22,7 @@ pub fn transport_error(error: ClientError) -> AppError {
     let code = match error {
         ClientError::Configuration(_) => "remote_configuration",
         ClientError::Transport => "service_unavailable",
+        ClientError::RequestLimit { .. } => return AppError::validation(error.to_string()),
         ClientError::Redirect => "remote_redirect",
         ClientError::ResponseLimit => "remote_response_limit",
         ClientError::Export => "remote_export",
@@ -138,10 +139,7 @@ impl RemoteClient {
             private_ca,
             connect_timeout_seconds,
             request_timeout_seconds,
-        } = profile
-        else {
-            return Err(invalid_reply());
-        };
+        } = profile;
         profile.validate()?;
         let key = credentials::load_key(credential_file).map_err(credential_error)?;
         let identity = SigningIdentity {

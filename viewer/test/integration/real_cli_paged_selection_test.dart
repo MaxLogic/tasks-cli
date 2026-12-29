@@ -152,9 +152,11 @@ void main() {
             model.detail?.detail?.title == 'Real CLI saved before End',
       );
       expect(
-        h.launcher.calls.skip(before),
-        hasLength(2),
-        reason: 'One update plus one fresh list read; no detail read',
+        h.launcher.calls
+            .skip(before)
+            .map((args) => args[args.indexOf('viewer') + 1]),
+        ['update', 'acknowledge', 'tasks'],
+        reason: 'One edit, the receipt acknowledgement and one fresh list read',
       );
       list.focusRegion();
       await tester.pumpAndSettle();

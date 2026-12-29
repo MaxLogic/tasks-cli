@@ -298,7 +298,10 @@ impl Write<'_, '_> {
     }
 
     fn set_rules(&mut self, v: SetRules) -> Result<u64> {
-        crate::store::validate_rules(&format!("rules set in project {}", self.pid), &v.body)?;
+        crate::server::postgres::validation::validate_rules(
+            &format!("rules set in project {}", self.pid),
+            &v.body,
+        )?;
         let sql = "SELECT rules_version,rules_markdown=$2 FROM project WHERE project_id=$1";
         let row = self.db.query_typed_one(
             sql,

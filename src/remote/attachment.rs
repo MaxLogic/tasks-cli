@@ -1,4 +1,4 @@
-//! Signed binary transfers, with the shared local/remote publication path.
+//! Signed binary transfers and verified publication to the client filesystem.
 use super::{
     client::{api_output, parse_reply, transport_error, RemoteClient},
     protocol::{ApiOutput, DetachAttachments, ReadRequest},
@@ -177,7 +177,7 @@ fn publish(
     }
     let mut ids = requested
         .iter()
-        .map(|s| crate::attachment::command::parse_id(s))
+        .map(|s| attachment_id(s))
         .collect::<Result<Vec<_>, _>>()?;
     ids.sort_unstable();
     ids.dedup();
@@ -282,6 +282,11 @@ fn query(
 }
 pub fn attachment_id(text: &str) -> Result<u64, AppError> {
     let text = text.strip_prefix(['A', 'a']).unwrap_or(text);
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(AppError::validation(
+            "attachment ID must be A<n> or a positive number",
+        ));
+    }
     text.parse::<u64>()
         .ok()
         .filter(|id| *id > 0 && *id <= i64::MAX as u64)
@@ -294,6 +299,41 @@ fn quota() -> AppError {
         message: "attachment batch exceeds 32 items or 512 MiB of originals".into(),
     }
 }
+fn open_source(path: &Path) -> Result<File, AppError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO can block on open before handle-based validation runs.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| AppError::io_path("open attachment", path, error))?;
+    if !file.metadata()?.is_file() {
+        return Err(AppError::io_path(
+            "read attachment",
+            path,
+            std::io::Error::other("expected a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+fn image_name_at(time: time::OffsetDateTime) -> String {
+    let now = time.to_offset(time::UtcOffset::UTC);
+    format!(
+        "clipboard-{:04}{:02}{:02}T{:02}{:02}{:02}Z.png",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
 /// Check every opened source before reading any of them; encode from those same handles.
 pub fn encode_files(
     files: &[std::path::PathBuf],
@@ -304,7 +344,7 @@ pub fn encode_files(
         return Err(quota());
     }
     if display_name.is_some() && files.len() != 1 {
-        return Err(AppError::validation("--name requires one file"));
+        return Err(AppError::usage("--name requires one file"));
     }
     let mut total = 0u64;
     let mut sources = Vec::new();
@@ -316,20 +356,13 @@ pub fn encode_files(
         name::validate(&display, &limits)?;
         if path == Path::new("-") {
             if display_name.is_none() || files.len() != 1 {
-                return Err(AppError::validation(
-                    "stdin requires one --file - and --name",
-                ));
+                return Err(AppError::usage("stdin requires one --file - and --name"));
             }
             sources.push((display, None));
             continue;
         }
-        let file = File::open(path)?;
+        let file = open_source(path)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(AppError::validation(
-                "attachment source must be a regular file",
-            ));
-        }
         if metadata.len() > limits.original_bytes {
             return Err(AttachmentError::OriginalTooLarge {
                 measured: metadata.len(),
@@ -343,17 +376,57 @@ pub fn encode_files(
         }
         sources.push((display, Some(file)));
     }
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(sources.len());
+    let mut remaining = limits.batch_original_bytes;
+    let mut transport = frame::MAX_UPLOAD_BYTES;
     for (name, file) in sources {
+        #[cfg(feature = "test-hooks")]
+        if let Some(path) = std::env::var_os("TASKS_TEST_ENCODE_LOG") {
+            use std::io::Write;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?,
+                "encode"
+            )?;
+        }
         let reader: Box<dyn Read> = match file {
             Some(file) => Box::new(file),
             None => Box::new(std::io::stdin()),
         };
-        let encoded = envelope::encode(reader, &name, &limits)?;
+        let encoded = encode_with_budget(reader, &name, &limits, remaining)?;
+        remaining -= encoded.original_size();
+        transport = transport
+            .checked_sub(encoded.bytes().len())
+            .ok_or_else(frame::upload_size_error)?;
         results.push((name, encoded));
     }
-    crate::attachment::db::preflight(results.iter().map(|(_, v)| v.bytes()), &limits)?;
+    crate::attachment::prepare::preflight(results.iter().map(|(_, v)| v.bytes()), &limits)?;
     Ok(results)
+}
+// Only one byte beyond the remaining budget can be consumed even when
+// a source grows after its size check or comes from stdin.
+fn encode_with_budget(
+    source: impl Read,
+    name: &str,
+    limits: &Limits,
+    remaining: u64,
+) -> Result<envelope::ValidatedEnvelope, AppError> {
+    let effective = Limits {
+        original_bytes: remaining.min(limits.original_bytes),
+        ..*limits
+    };
+    match envelope::encode(
+        source.take(effective.original_bytes.saturating_add(1)),
+        name,
+        &effective,
+    ) {
+        Err(AttachmentError::OriginalTooLarge { .. }) if remaining < limits.original_bytes => {
+            Err(quota())
+        }
+        other => Ok(other?),
+    }
 }
 pub fn add(
     client: &RemoteClient,
@@ -437,10 +510,9 @@ pub fn execute(
                         .map_err(clipboard_error)?;
                 }
                 if let Some(image) = capture.image {
-                    vec![(
-                        "clipboard.png".into(),
-                        envelope::encode(image.as_slice(), "clipboard.png", &Limits::PRODUCTION)?,
-                    )]
+                    let name = image_name_at(time::OffsetDateTime::now_utc());
+                    let encoded = envelope::encode(image.as_slice(), &name, &Limits::PRODUCTION)?;
+                    vec![(name, encoded)]
                 } else {
                     encode_files(&capture.files, None)?
                 }
@@ -543,7 +615,7 @@ pub fn execute(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| AppError::validation("clipboard filename must be UTF-8"))?;
-                let mut file = File::open(path)?;
+                let mut file = open_source(path)?;
                 let length = file.metadata()?.len();
                 let mut prefix = Vec::new();
                 Read::by_ref(&mut file)
@@ -576,5 +648,30 @@ pub fn execute(
                 catalog_name: None,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipboard_names_use_utc_calendar_dates() {
+        assert_eq!(
+            image_name_at(time::OffsetDateTime::UNIX_EPOCH),
+            "clipboard-19700101T000000Z.png"
+        );
+        assert_eq!(
+            image_name_at(time::OffsetDateTime::from_unix_timestamp(1_709_251_199).unwrap()),
+            "clipboard-20240229T235959Z.png"
+        );
+    }
+    #[test]
+    fn running_budget_stops_one_byte_after_the_limit() {
+        let mut input = std::io::Cursor::new([42; 128]);
+        let error = encode_with_budget(&mut input, "growing.bin", &Limits::PRODUCTION, 8)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "attachment_batch_too_large");
+        assert_eq!(input.position(), 9);
     }
 }

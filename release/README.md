@@ -20,10 +20,13 @@ For each release:
    the extracted viewer and its native project and Settings controls.
 
    ```powershell
-   cargo build --locked --release --features test-hooks --bin tasks --target-dir target/release-fixture
-   pwsh -NoProfile -File release/verify-viewer.ps1 -BundleRoot <extracted-viewer-directory> -FixtureCli target/release-fixture/release/tasks.exe
+   cargo build --locked --release --features server,test-hooks --bin tasks --bin tasks-test-fixture --target-dir target/release-fixture
+   python release/with-postgres.py pwsh -NoProfile -File release/verify-viewer.ps1 -BundleRoot <extracted-viewer-directory> -FixtureCli target/release-fixture/release/tasks.exe
    ```
 
+   The helper starts a temporary PostgreSQL 19 cluster on loopback. On
+   Windows it verifies the checksum of the portable EDB distribution.
+   Linux CI uses the PostgreSQL 19 Alpine image on local Docker.
    The probe verifies the shipped files and records the separate fixture CLI
    hash. The viewer uses that CLI for synthetic data. Never ship this helper.
    Keep its JSON and log with the release evidence.
@@ -38,12 +41,13 @@ and upload the missing assets before publishing. Do not replace public assets
 or move an existing release tag.
 
 The archive tool uses Python 3.15's standard library. It includes MIT and Rust
-dependency notices, checks the embedded commit, exercises a synthetic task
-through a stale update and verification handoff, then repeats the CLI check
-after extraction. Linux archives preserve executable permissions. The viewer
+dependency notices, checks the embedded commit and confirms that unenrolled
+clients refuse backlog access. It repeats that check after extraction. The
+hosted integration suite exercises version conflicts and receipt recovery
+against an isolated PostgreSQL 19 database. Linux archives preserve executable permissions. The viewer
 archive also includes Flutter notices, audio provenance, the full runtime and
 its matching CLI. `viewer/tool/package.ps1` checks clip hashes and runs packaged
-startup/argument checks; `verify-windows.ps1` adds real-store widget and UIA checks.
+startup/argument checks; `verify-windows.ps1` adds signed-client widget and UIA checks.
 CI does not prove audible playback or NVDA speech on a user's machine.
 
 The hosted Server 2022 runtime returns a bare `FLUTTERVIEW` object instead of

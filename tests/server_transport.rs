@@ -2,13 +2,15 @@
 mod support;
 use axum::http::{HeaderValue, Method, Uri};
 use ed25519_dalek::SigningKey;
+use support::pg::Schema;
+use tasks_cli::server::postgres as authority;
 use tasks_cli::server::signatures::SigningIdentity;
 use tasks_cli::server::{OwnedServer, Registration, ServiceError};
 use uuid::Uuid;
 
-fn signed_fixture() -> (support::temp::TempDir, OwnedServer, SigningIdentity) {
-    let root = support::temp::TempDir::new();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+fn signed_fixture() -> (support::Database, OwnedServer, SigningIdentity) {
+    let root = support::Database::new();
+    let server = root.schema.open();
     let credential = server.register(&registration()).unwrap();
     let signer = SigningIdentity {
         credential_id: credential,
@@ -92,10 +94,12 @@ fn download_uri() -> Uri {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn download_unsigned_zero_length_survives_proxy_header_changes() {
     check_download_header_changes(false);
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn legacy_download_signed_zero_length_survives_proxy_header_changes() {
     check_download_header_changes(true);
 }
@@ -120,6 +124,7 @@ fn check_download_header_changes(signed: bool) {
     }
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn download_nonzero_length_is_refused_even_with_a_valid_signature() {
     let (_root, server, signer) = signed_fixture();
     let headers = signer
@@ -139,6 +144,7 @@ fn download_nonzero_length_is_refused_even_with_a_valid_signature() {
     ));
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn download_invalid_lengths_and_tampering_do_not_consume_nonce() {
     for length in ["1", "00", "-1", "invalid"] {
         let (_root, server, signer) = signed_fixture();
@@ -214,15 +220,15 @@ fn empty_get_signature_matches_an_independently_written_rfc_base() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn invalid_registration_errors_do_not_echo_supplied_values() {
     let root = tempfile::tempdir().unwrap();
-    drop(OwnedServer::initialize(root.path()).unwrap());
+    let schema = Schema::new(root.path());
     let input = root.path().join("bad.json");
     std::fs::write(&input, br#"{"public_key":"PRIVATE_VALUE_MUST_NOT_APPEAR"}"#).unwrap();
     let result = support::process::command(env!("CARGO_BIN_EXE_tasks-server"))
+        .env("TASKS_PG_CONFIG", &schema.2)
         .args([
-            "--data-root",
-            root.path().to_str().unwrap(),
             "admin",
             "register",
             "--registration-file",
@@ -236,6 +242,7 @@ fn invalid_registration_errors_do_not_echo_supplied_values() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn signatures_bind_exact_encoded_path_query_body_and_registered_identity() {
     let (_root, server, signer) = signed_fixture();
     let uri: Uri = "/v1/projects/abc/tasks?a=%2F&b=2".parse().unwrap();
@@ -279,6 +286,7 @@ fn signatures_bind_exact_encoded_path_query_body_and_registered_identity() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn tampered_metadata_and_invalid_signatures_cannot_consume_replay_capacity() {
     let (root, server, signer) = signed_fixture();
     let uri: Uri = "/v1/info?encoded=%2F".parse().unwrap();
@@ -365,10 +373,11 @@ fn tampered_metadata_and_invalid_signatures_cannot_consume_replay_capacity() {
             "{fault}"
         );
     }
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
+    let mut connection = root.schema.connect();
     let count: i64 = connection
-        .query_row("SELECT count(*) FROM replay_nonces", [], |r| r.get(0))
-        .unwrap();
+        .query_one("SELECT count(*) FROM replay_nonces", &[])
+        .unwrap()
+        .get(0);
     assert_eq!(count, 0);
     server
         .authenticate(&Method::GET, &uri, &headers, 1000)
@@ -376,6 +385,7 @@ fn tampered_metadata_and_invalid_signatures_cannot_consume_replay_capacity() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn clock_window_revocation_and_fresh_signatures_preserve_reconciliation_identity() {
     let (_root, server, signer) = signed_fixture();
     let uri: Uri = "/v1/projects/example/tasks".parse().unwrap();
@@ -416,51 +426,46 @@ struct HttpFixture {
     address: std::net::SocketAddr,
     signer: SigningIdentity,
     state: tasks_cli::server::transport::ServiceState,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    // Joining the worker is insufficient while state still retains the server.
-    root: support::temp::TempDir,
+    _backend: support::https::HttpBackend,
+    root: support::Database,
+    project: Uuid,
 }
 impl HttpFixture {
     fn new() -> Self {
         Self::with_log_file(None)
     }
     fn with_log_file(log: Option<std::fs::File>) -> Self {
-        let (root, server, signer) = signed_fixture();
+        let mut root = support::Database::new();
+        let project = Uuid::new_v4();
+        let id = project.to_string();
+        let db = &mut root.schema.0;
+        db.execute("INSERT INTO project VALUES ($1,'',1,2,NULL)", &[&id])
+            .unwrap();
+        db.execute("INSERT INTO projects VALUES ($1,'fixture')", &[&id])
+            .unwrap();
+        db.execute(
+            "INSERT INTO tasks VALUES ($1,1,'fixture','PRIVATE_STORED_BODY','todo',1,1,1,'P2')",
+            &[&id],
+        )
+        .unwrap();
+        let server = root.schema.open();
+        let signer = SigningIdentity {
+            credential_id: server.register(&registration()).unwrap(),
+            server_id: server.server_id(),
+            key: SigningKey::from_bytes(&[7; 32]),
+        };
         let mut state = tasks_cli::server::transport::ServiceState::new(server);
         if let Some(file) = log {
             state = state.with_log_file(file);
         }
-        let app = state.router();
-        let (send, receive) = std::sync::mpsc::channel();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let thread = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(8)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    send.send(listener.local_addr().unwrap()).unwrap();
-                    axum::serve(listener, app)
-                        .with_graceful_shutdown(async {
-                            let _ = stopped.await;
-                        })
-                        .await
-                        .unwrap();
-                });
-        });
+        let backend = support::https::HttpBackend::new(state.clone());
         Self {
-            root,
-            address: receive
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
+            address: backend.address,
             signer,
             state,
-            stop: Some(stop),
-            thread: Some(thread),
+            _backend: backend,
+            root,
+            project,
         }
     }
     fn headers(
@@ -508,12 +513,13 @@ impl HttpFixture {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn request_logs_include_registered_actor_and_refusals_without_private_request_content() {
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("requests.jsonl");
     let fixture = HttpFixture::with_log_file(Some(std::fs::File::create(&path).unwrap()));
-    let project = Uuid::new_v4();
+    let project = fixture.project;
     let target = format!("/v1/projects/{project}/tasks?session_title=PRIVATE_QUERY");
     let body = b"PRIVATE_BODY_AND_PROMPT";
     let mut headers = fixture.headers(&Method::POST, &target, body, 125);
@@ -529,26 +535,6 @@ fn request_logs_include_registered_actor_and_refusals_without_private_request_co
         0
     ))
     .starts_with("HTTP/1.1 401"));
-    tasks_cli::store::create_project_db(fixture.root.path(), &project).unwrap();
-    let mut store =
-        tasks_cli::store::Store::open_rw(fixture.root.path(), &project.to_string()).unwrap();
-    store
-        .create_task(
-            "fixture",
-            "PRIVATE_STORED_BODY",
-            tasks_cli::model::TaskStatus::Ready,
-            vec![],
-        )
-        .unwrap();
-    drop(store);
-    let catalog = rusqlite::Connection::open(fixture.root.path().join("server.sqlite")).unwrap();
-    catalog
-        .execute(
-            "INSERT INTO projects(project_id,name) VALUES (?1,'fixture')",
-            [project.to_string()],
-        )
-        .unwrap();
-    drop(catalog);
     let target = format!("/v1/projects/{project}/query");
     let body = br#"{"operation":"attachments","id":"1","all":false,"limit":100}"#;
     let headers = fixture.headers(&Method::POST, &target, body, 126);
@@ -576,15 +562,8 @@ fn request_logs_include_registered_actor_and_refusals_without_private_request_co
             "credential_ms",
             "signature_ms",
             "nonce_ms",
-            "nonce_open_ms",
-            "nonce_sql_ms",
-            "nonce_commit_ms",
-            "nonce_close_ms",
-            "open_ms",
-            "schema_ms",
             "handler_ms",
             "catalog_ms",
-            "close_ms",
             "query_ms",
             "encode_ms",
             "queue_ms",
@@ -598,7 +577,6 @@ fn request_logs_include_registered_actor_and_refusals_without_private_request_co
                 "operation",
                 "duration_ms",
                 "outcome",
-                "nonce_path",
             ])
             .collect::<std::collections::BTreeSet<_>>();
         if index == 2 {
@@ -627,49 +605,33 @@ fn request_logs_include_registered_actor_and_refusals_without_private_request_co
     assert_eq!(lines[0]["operation"], "task_create");
     assert_eq!(lines[0]["outcome"], "http_400");
     assert!(lines[0]["auth_ms"].as_f64().unwrap() > 0.0);
-    assert!(lines[0]["nonce_commit_ms"].as_f64().unwrap() > 0.0);
-    assert_eq!(lines[0]["nonce_path"], "retained");
+    assert!(lines[0]["nonce_ms"].as_f64().unwrap() > 0.0);
     assert!(lines[0]["encode_ms"].as_f64().unwrap() > 0.0);
     assert!(lines[1]["actor_id"].is_null());
     assert_eq!(lines[1]["outcome"], "http_401");
     assert!(lines[1]["auth_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(lines[1]["nonce_ms"], 0.0);
-    assert!(lines[1]["nonce_path"].is_null());
     assert_eq!(lines[1]["handler_ms"], 0.0);
     assert_eq!(lines[2]["operation"], "attachment_list");
-    assert_eq!(lines[2]["nonce_path"], "retained");
     assert_eq!(lines[2]["item_count"], 0);
     for field in [
         "auth_ms",
         "credential_ms",
         "signature_ms",
         "nonce_ms",
-        "open_ms",
-        "schema_ms",
         "handler_ms",
         "catalog_ms",
-        "close_ms",
         "query_ms",
         "encode_ms",
         "queue_ms",
     ] {
         assert!(lines[2][field].as_f64().unwrap() > 0.0, "{field}");
     }
-    assert!(lines[2]["handler_ms"].as_f64().unwrap() >= lines[2]["open_ms"].as_f64().unwrap());
-    assert!(lines[2]["open_ms"].as_f64().unwrap() >= lines[2]["schema_ms"].as_f64().unwrap());
-}
-impl Drop for HttpFixture {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
+    assert!(lines[2]["handler_ms"].as_f64().unwrap() >= lines[2]["query_ms"].as_f64().unwrap());
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn internal_http_requires_authentication_and_consumes_nonce_before_body_failure() {
     let fixture = HttpFixture::new();
     let unsigned =
@@ -709,6 +671,7 @@ fn internal_http_requires_authentication_and_consumes_nonce_before_body_failure(
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn http_capacity_is_bounded_and_shutdown_refuses_new_writes() {
     let fixture = HttpFixture::new();
     let mut held = Vec::new();
@@ -718,12 +681,12 @@ fn http_capacity_is_bounded_and_shutdown_refuses_new_writes() {
     }
     // Observe authentication of all eight without relying on a scheduling sleep.
     let started = std::time::Instant::now();
+    let mut connection = fixture.root.schema.connect();
     loop {
-        let connection =
-            rusqlite::Connection::open(fixture.root.path().join("server.sqlite")).unwrap();
         let count: i64 = connection
-            .query_row("SELECT count(*) FROM replay_nonces", [], |r| r.get(0))
-            .unwrap();
+            .query_one("SELECT count(*) FROM replay_nonces", &[])
+            .unwrap()
+            .get(0);
         if count == 8 {
             break;
         }
@@ -754,44 +717,44 @@ fn registration() -> Registration {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn server_identity_persists_and_process_ownership_excludes_administration() {
     let root = tempfile::tempdir().unwrap();
-    assert!(OwnedServer::open(root.path()).is_err());
-    let server = OwnedServer::initialize(root.path()).unwrap();
-    let id = server.server_id();
-    assert!(matches!(
-        OwnedServer::open(root.path()),
-        Err(ServiceError::Storage(_))
-    ));
-    assert!(OwnedServer::initialize(root.path()).is_err());
+    let (schema, config) = support::pg::test_schema(root.path());
+    assert!(authority::open(&config).is_err());
+    let id = authority::initialize(&config).unwrap();
+    let server = schema.open();
+    assert!(authority::open(&config).is_err());
+    assert!(authority::initialize(&config).is_err());
+    assert!(authority::migrate(&config).is_err());
     drop(server);
-    let reopened = OwnedServer::open(root.path()).unwrap();
-    assert_eq!(reopened.server_id(), id);
-    let other = tempfile::tempdir().unwrap();
-    assert_ne!(
-        OwnedServer::initialize(other.path()).unwrap().server_id(),
-        id
-    );
+    assert_eq!(schema.open().server_id(), id);
+    drop(schema);
+    let other = Schema::new(root.path());
+    assert_ne!(other.open().server_id(), id);
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn global_replay_capacity_and_real_admin_process_exclusion_are_enforced() {
     let (root, server, signer) = signed_fixture();
     let admin = support::process::command(env!("CARGO_BIN_EXE_tasks-server"))
-        .args([
-            "--data-root",
-            root.path().to_str().unwrap(),
-            "admin",
-            "info",
-        ])
+        .env("TASKS_PG_CONFIG", &root.schema.2)
+        .args(["admin", "info"])
         .output()
         .unwrap();
     assert_eq!(admin.status.code(), Some(5));
-    assert!(String::from_utf8_lossy(&admin.stderr).contains("held by another tasks process"));
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
+    assert!(String::from_utf8_lossy(&admin.stderr).contains("holds the PostgreSQL lease"));
+    let mut connection = root.schema.connect();
     for _ in 0..16 {
         let credential = server.register(&registration()).unwrap();
-        connection.execute("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<4095) INSERT INTO replay_nonces(credential_id,nonce,expires) SELECT ?1,CAST(i AS TEXT),1120 FROM n",[credential.to_string()]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO replay_nonces(credential_id,nonce,expires)
+            SELECT $1,i::text,1120 FROM generate_series(0,4095) i",
+                &[&credential.to_string()],
+            )
+            .unwrap();
     }
     assert!(matches!(
         server.consume_nonce(signer.credential_id, "new", 1120, 1000),
@@ -807,27 +770,30 @@ fn global_replay_capacity_and_real_admin_process_exclusion_are_enforced() {
         Err(ServiceError::Unauthorized(_))
     ));
     let count: i64 = connection
-        .query_row("SELECT count(*) FROM replay_nonces", [], |r| r.get(0))
-        .unwrap();
+        .query_one("SELECT count(*) FROM replay_nonces", &[])
+        .unwrap()
+        .get(0);
     assert_eq!(count, 65536);
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn opening_damaged_auth_schema_refuses_missing_audit_protection() {
     let root = tempfile::tempdir().unwrap();
-    drop(OwnedServer::initialize(root.path()).unwrap());
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
-    connection
-        .execute_batch("DROP TRIGGER admin_events_no_delete")
+    let schema = Schema::new(root.path());
+    schema
+        .connect()
+        .batch_execute("DROP TRIGGER immutable ON admin_events")
         .unwrap();
-    drop(connection);
-    assert!(OwnedServer::open(root.path()).is_err());
+    assert!(authority::open(&schema.2).is_err());
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn credential_revocation_and_append_only_admin_audit_survive_restart() {
     let root = tempfile::tempdir().unwrap();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+    let schema = Schema::new(root.path());
+    let server = schema.open();
     let registration = registration();
     let credential = server.register(&registration).unwrap();
     assert_eq!(server.credential(credential).unwrap().actor_id, "owner");
@@ -842,31 +808,30 @@ fn credential_revocation_and_append_only_admin_audit_survive_restart() {
         server.credential(replacement).unwrap().installation_id,
         registration.installation_id
     );
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
+    let mut connection = schema.connect();
     let count: i64 = connection
-        .query_row(
+        .query_one(
             "SELECT count(*) FROM admin_events WHERE os_actor IS NOT NULL",
-            [],
-            |r| r.get(0),
+            &[],
         )
-        .unwrap();
+        .unwrap()
+        .get(0);
     assert_eq!(count, 4);
-    assert!(connection.execute("DELETE FROM admin_events", []).is_err());
+    assert!(connection.execute("DELETE FROM admin_events", &[]).is_err());
     assert!(connection
-        .execute("UPDATE admin_events SET operation='changed'", [])
+        .execute("UPDATE admin_events SET operation='changed'", &[])
         .is_err());
     drop(connection);
     drop(server);
-    assert!(OwnedServer::open(root.path())
-        .unwrap()
-        .credential(credential)
-        .is_err());
+    assert!(schema.open().credential(credential).is_err());
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn replay_consumption_is_atomic_persistent_and_never_evicts_live_entries() {
     let root = tempfile::tempdir().unwrap();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+    let schema = Schema::new(root.path());
+    let server = schema.open();
     let credential = server.register(&registration()).unwrap();
     server
         .consume_nonce(credential, "nonce", 1120, 1000)
@@ -876,22 +841,18 @@ fn replay_consumption_is_atomic_persistent_and_never_evicts_live_entries() {
         Err(ServiceError::Unauthorized(_))
     ));
     drop(server);
-    let server = OwnedServer::open(root.path()).unwrap();
+    let server = schema.open();
     assert!(server
         .consume_nonce(credential, "nonce", 1120, 1000)
         .is_err());
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
-    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let mut statement = connection
-        .prepare("INSERT INTO replay_nonces(credential_id,nonce,expires) VALUES (?1,?2,1120)")
+    schema
+        .connect()
+        .execute(
+            "INSERT INTO replay_nonces(credential_id,nonce,expires)
+        SELECT $1,'n'||i,1120 FROM generate_series(1,4095) i",
+            &[&credential.to_string()],
+        )
         .unwrap();
-    for i in 1..4096 {
-        statement
-            .execute(rusqlite::params![credential.to_string(), format!("n{i}")])
-            .unwrap();
-    }
-    drop(statement);
-    connection.execute_batch("COMMIT").unwrap();
     assert!(matches!(
         server.consume_nonce(credential, "over-capacity", 1120, 1000),
         Err(ServiceError::Capacity)

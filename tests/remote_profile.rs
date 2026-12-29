@@ -2,12 +2,16 @@
 use tasks_cli::remote::config::{load, Profile};
 
 #[test]
-fn absent_profile_is_local_and_invalid_profiles_fail_closed() {
+fn absent_and_invalid_profiles_fail_closed() {
     let root = tempfile::tempdir().unwrap();
-    assert!(matches!(load(root.path()).unwrap(), Profile::Local));
+    assert!(load(root.path())
+        .unwrap_err()
+        .to_string()
+        .contains("enrolled server profile"));
     for contents in [
         "",
         "backend='unknown'",
+        "backend='local'",
         "backend='local'\nserver_url='https://localhost'",
         "backend='remote'",
         "backend='local'\nbackend='local'",
@@ -19,7 +23,7 @@ fn absent_profile_is_local_and_invalid_profiles_fail_closed() {
 
 #[cfg(unix)]
 #[test]
-fn dangling_profile_is_invalid_instead_of_selecting_local_sqlite() {
+fn dangling_profile_is_invalid() {
     let root = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(
         root.path().join("missing-profile"),

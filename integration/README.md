@@ -39,26 +39,31 @@ to an outer project. Missing identity uses the existing registry binding only
 for backward compatibility; migrated projects keep `.tasks.json` as their
 portable identity.
 
-For WSL Windows-owned storage, pass `--windows-exe /mnt/c/.../tasks.exe` or set
-`TASKS_WINDOWS_EXE`. Keep data ownership
-and path conversion in the existing Rust CLI. A Linux-owned synthetic store is
-valid for native Linux tests; never point Linux SQLite directly at the shared
-Windows database.
+Enroll Windows and WSL as separate clients on the same HTTPS server. Keep
+each profile, signing key and pending requests on its own OS. See
+[server setup and enrollment](../docs/postgresql.md).
 
 ## Verification
 
+Build both hook-enabled executables into an isolated directory and run
+the Git worktree tests against a temporary PostgreSQL 19 cluster.
+
 ```text
-python -B -m unittest discover -s integration/tests -v
+cargo build --locked --features server,test-hooks --bins --target-dir target/identity-tests
 ```
 
-`TASKS_TEST_EXE` may select the real binary under test. The default is the
-repository's native release binary (`tasks.exe` on Windows and `tasks` on
-Linux). Set `CARGO_TARGET_DIR` when the checkout uses a separate Cargo target
-tree, such as `target/linux` for WSL verification. Tests initialize only an
-explicit unique temporary data root, commit an identity fixture, create a real
-detached Git worktree, read the same project from nested paths, and reject
-unsafe identity. They clean only their unique temporary directory and remove
-the test worktree through Git. They do not use the user's default store.
+Set `CARGO_TARGET_DIR` to `target/identity-tests` in the same terminal. Use
+`TASKS_TEST_EXE` to select a different CLI if needed. The test expects
+`tasks-test-fixture` beside the CLI.
+
+```text
+python release/with-postgres.py python -B -m unittest discover -s integration/tests -v
+```
+
+Alternatively set `TASKS_TEST_PG_CONFIG` to a dedicated test database and run
+the unittest command directly. Each case creates a new PostgreSQL schema,
+a signed client and temporary Git files. The suite checks detached worktrees,
+nested paths and invalid identities.
 
 For a first run, see [installation](../installation.md) and the
 [architect-led worktree example](architect-workflow.md). The architect owns

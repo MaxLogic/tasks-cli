@@ -1,14 +1,13 @@
+#![cfg(feature = "server")]
 mod support;
 use serde_json::{json, Value};
 use std::fs;
-use tasks_cli::{
-    model::TaskStatus,
-    store::{create_project_db, Store},
-};
+use tasks_cli::model::TaskStatus;
 use tempfile::TempDir;
 use uuid::Uuid;
 
 struct Fixture {
+    _host: support::hosted::Host,
     root: TempDir,
     id: Uuid,
 }
@@ -16,9 +15,13 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        create_project_db(root.path(), &id).unwrap();
+        let host = support::hosted::Host::new(root.path(), id);
         fs::write(root.path().join("body.md"), "body").unwrap();
-        Self { root, id }
+        Self {
+            _host: host,
+            root,
+            id,
+        }
     }
     fn run(&self, args: &[&str]) -> Value {
         let output = support::process::command(env!("CARGO_BIN_EXE_tasks"))
@@ -41,11 +44,30 @@ impl Fixture {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
     }
     fn add(&self, status: TaskStatus, deps: Vec<u64>, labels: Vec<String>) -> u64 {
-        Store::open_rw(self.root.path(), &self.id.to_string())
-            .unwrap()
-            .create_task_with_labels("task", "body", status, deps, labels)
-            .unwrap()
-            .0
+        let deps = deps
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let labels = labels.join(",");
+        let status = status.to_string();
+        let body = self.root.path().join("body.md");
+        let mut args = vec![
+            "create",
+            "--title",
+            "task",
+            "--body-file",
+            body.to_str().unwrap(),
+            "--status",
+            &status,
+        ];
+        if !deps.is_empty() {
+            args.extend(["--deps", &deps]);
+        }
+        if !labels.is_empty() {
+            args.extend(["--labels", &labels]);
+        }
+        self.run(&args)["id"].as_u64().unwrap()
     }
 }
 fn ids(data: &Value) -> Vec<u64> {
@@ -58,6 +80,7 @@ fn ids(data: &Value) -> Vec<u64> {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn default_selection_requires_done_dependencies_and_excludes_human_work() {
     let f = Fixture::new();
     f.add(TaskStatus::Backlog, vec![], vec![]); // 1
@@ -78,6 +101,7 @@ fn default_selection_requires_done_dependencies_and_excludes_human_work() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn priority_cursor_versions_history_and_markdown_preserve_priority() {
     let f = Fixture::new();
     for priority in ["P3", "P1", "P0", "P1", "P2"] {
@@ -121,21 +145,19 @@ fn priority_cursor_versions_history_and_markdown_preserve_priority() {
     assert_eq!(snapshot["priority"], "P0");
     let export = f.root.path().join("export.md");
     f.run(&["export", "--out", export.to_str().unwrap()]);
-    let other = Fixture::new();
-    let preview = other.run(&["import", "--file", export.to_str().unwrap()]);
-    assert_eq!(preview["report"]["tasks"][0]["priority"], "P0");
-    other.run(&[
-        "import",
-        "--file",
-        export.to_str().unwrap(),
-        "--apply",
-        "--expect-sha256",
-        preview["report"]["source_sha256"].as_str().unwrap(),
-    ]);
-    assert_eq!(other.run(&["show", "T-1"])["priority"], "P0");
+    let md = fs::read_to_string(export).unwrap();
+    let task = md
+        .split("### T-001 ")
+        .nth(1)
+        .unwrap()
+        .split("### ")
+        .next()
+        .unwrap();
+    assert!(task.contains("\nPriority: P0\n"), "{task}");
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn cursor_pagination_covers_default_open_needs_human_and_explicit_status_views() {
     // Interleaves todo/in-progress at the same priority so a page boundary
     // falls mid-way through the default view's UNION ALL arms (TSK-014
@@ -188,6 +210,7 @@ fn cursor_pagination_covers_default_open_needs_human_and_explicit_status_views()
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn unlocks_counts_direct_open_and_immediately_runnable_dependents() {
     let f = Fixture::new();
     f.add(TaskStatus::Backlog, vec![], vec![]); // 1

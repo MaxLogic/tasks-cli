@@ -3,26 +3,19 @@
 
 pub mod attachment;
 pub mod attribution;
-pub mod backup;
-pub mod bulk;
 pub mod cli;
 pub mod error;
-pub mod fingerprint;
 pub mod history;
-pub mod interop;
-pub mod keys;
 pub mod markdown;
 pub mod model;
 pub mod output;
 pub mod private_fs;
-pub mod problems;
 pub mod registry;
 #[cfg(feature = "remote")]
 pub mod remote;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod storage;
-pub mod store;
 pub mod telemetry;
 
 pub use error::AppError;
@@ -43,7 +36,6 @@ fn digest_hex_keeps_leading_zeroes_and_lowercase() {
     assert_eq!(format_hash(&[0x00, 0x01, 0x0a, 0xab, 0xff]), "00010aabff");
 }
 
-pub mod full_text;
 pub mod labels;
 
 pub mod clipboard;

@@ -1,6 +1,5 @@
 use crate::{
     remote::export::{ExportFrame, CHUNK_BYTES},
-    store::Store,
     AppError,
 };
 use axum::body::Bytes;
@@ -12,11 +11,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-
-pub(crate) enum Source {
-    Postgres(Box<postgres::Client>),
-    Local(Box<Store>),
-}
 
 pub(crate) struct ExportWriter {
     sender: Sender<Bytes, std::io::Error>,
@@ -96,21 +90,17 @@ impl ExportWriter {
         mut self,
         server: &super::OwnedServer,
         project_id: uuid::Uuid,
-        source: Source,
+        mut source: Box<postgres::Client>,
     ) -> Result<(), AppError> {
         let result = (|| {
             self.send(ExportFrame::Begin {
                 protocol_version: 1,
                 project_id,
             })?;
-            let task_count = match source {
-                Source::Postgres(mut db) => server
+            let task_count =
+                server
                     .pg
-                    .as_ref()
-                    .ok_or_else(|| AppError::Database("missing export authority".into()))?
-                    .write_markdown(&mut db, server.server_id(), project_id, &mut self)?,
-                Source::Local(mut store) => store.write_markdown(&mut self)?,
-            };
+                    .write_markdown(&mut source, server.server_id(), project_id, &mut self)?;
             self.flush_buffer()?;
             let sha256 = crate::format_hash(&self.digest.clone().finalize());
             self.send(ExportFrame::End {

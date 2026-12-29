@@ -4,10 +4,10 @@ mod export;
 mod reads;
 mod schema;
 mod search;
+mod validation;
 mod writes;
 use super::{
     attachments::Download,
-    maintenance,
     receipts::{ReceiptIdentity, ReceiptResponse},
     OwnedServer, Registration, ServiceError,
 };
@@ -19,20 +19,12 @@ use crate::{
     },
     output::CommandPayload,
     remote::protocol::{TitleMatch, TitlesResult},
-    store::Store,
     viewer::ProjectStats,
     AppError,
 };
-use postgres::{
-    binary_copy::BinaryCopyInWriter,
-    fallible_iterator::FallibleIterator,
-    types::{ToSql, Type},
-    Client, NoTls, Statement, Transaction,
-};
-use rusqlite::{params_from_iter, types::Value, Connection};
+use postgres::{types::Type, Client, NoTls, Statement, Transaction};
 pub use schema::{initialize, migrate};
 use serde_json::{json, Value as JsonValue};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -60,26 +52,6 @@ impl From<postgres::Error> for AppError {
     }
 }
 
-// Order is significant for foreign keys. These are the only SQL identifiers
-// used in the transfer. The schema declares the same ordered columns.
-const AUTH: &[&str] = &[
-    "server_identity",
-    "credentials",
-    "replay_nonces",
-    "admin_events",
-];
-const DATA: &[&str] = &[
-    "project",
-    "tasks",
-    "dependencies",
-    "task_labels",
-    "events",
-    "metadata_events",
-    "imports",
-    "mutation_receipts",
-    "attachment_blobs",
-    "task_attachments",
-];
 const HISTORY_FIELDS: [&str; 7] = [
     "title",
     "body",
@@ -154,9 +126,7 @@ impl PgConn {
 pub struct Authority {
     export_config: zeroize::Zeroizing<String>,
     conn: Mutex<PgConn>,
-    _cache: tempfile::TempDir,
     snapshot_epoch: String,
-    _lease: crate::storage::ExclusiveLock,
     credentials: RwLock<HashMap<Uuid, Registration>>,
     catalog: RwLock<HashSet<Uuid>>,
 }
@@ -243,370 +213,36 @@ fn leased_session(config: &str) -> Result<Client> {
     Ok(db)
 }
 
-#[derive(Clone)]
-struct Table {
-    name: &'static str,
-    scoped: bool,
-    cols: String,
-    types: Vec<Type>,
-    order: String,
-}
-impl Table {
-    fn from_statement(name: &'static str, s: &Statement) -> Result<Self> {
-        let scoped = DATA.contains(&name) && name != "project";
-        let fields = &s.columns()[usize::from(scoped)..];
-        if fields.iter().any(|c| {
-            !c.name()
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        }) {
-            return Err(bad("unexpected column in ledger schema"));
-        }
-        let cols = fields
-            .iter()
-            .map(|c| c.name())
-            .collect::<Vec<_>>()
-            .join(",");
-        let types = s.columns().iter().map(|c| c.type_().clone()).collect();
-        let collated;
-        let order = match name {
-            "dependencies" => "task_id,depends_on_id",
-            "task_labels" => "task_id,label COLLATE \"C\"",
-            "replay_nonces" => "credential_id COLLATE \"C\",nonce COLLATE \"C\"",
-            _ if fields[0].type_() == &Type::TEXT => {
-                collated = format!("{} COLLATE \"C\"", fields[0].name());
-                &collated
-            }
-            _ => fields[0].name(),
-        }
-        .to_owned();
-        Ok(Self {
-            name,
-            scoped,
-            cols,
-            types,
-            order,
-        })
-    }
-    fn describe(tx: &mut Transaction<'_>, name: &'static str) -> Result<Self> {
-        let s = tx.prepare(&format!("SELECT * FROM {name} LIMIT 0"))?;
-        Self::from_statement(name, &s)
-    }
-    fn source(
-        &self,
-        sqlite: &Connection,
-        id: &str,
-        filter: &str,
-        compute_hash: bool,
-        mut emit: impl FnMut(&[&(dyn ToSql + Sync)]) -> Result<()>,
-    ) -> Result<(u64, [u8; 32])> {
-        let mut statement = sqlite.prepare(&format!(
-            "SELECT {} FROM {} {} ORDER BY {}",
-            self.cols,
-            self.name,
-            filter,
-            self.order.replace(" COLLATE \"C\"", "")
-        ))?;
-        let mut rows = statement.query([])?;
-        let mut digest = Sha256::new();
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            let mut values: Vec<Box<dyn ToSql + Sync>> = Vec::with_capacity(self.types.len());
-            if self.scoped {
-                values.push(Box::new(id));
-            }
-            for (i, t) in self.types.iter().skip(usize::from(self.scoped)).enumerate() {
-                let v = row.get::<_, Value>(i)?;
-                if compute_hash {
-                    hash(&mut digest, &v)?;
-                }
-                values.push(match (t, &v) {
-                    (&Type::INT8, Value::Integer(n)) => Box::new(*n),
-                    (&Type::TEXT, Value::Text(s)) => Box::new(s.clone()),
-                    (&Type::BYTEA, Value::Text(s)) if matches!(self.name, "tasks" | "project") => {
-                        Box::new(s.as_bytes().to_vec())
-                    }
-                    (&Type::BYTEA, Value::Blob(b)) => Box::new(b.clone()),
-                    (&Type::INT8, Value::Null) => Box::new(None::<i64>),
-                    (&Type::TEXT, Value::Null) => Box::new(None::<String>),
-                    _ => return Err(bad("unexpected value during ledger transfer")),
-                });
-            }
-            emit(&values.iter().map(|b| b.as_ref()).collect::<Vec<_>>())?;
-            count += 1;
-        }
-        Ok((
-            count,
-            if compute_hash {
-                digest.finalize().into()
-            } else {
-                [0u8; 32]
-            },
-        ))
-    }
-    fn read(
-        &self,
-        tx: &mut Transaction<'_>,
-        id: Option<&str>,
-        sqlite: Option<&Connection>,
-        compute_hash: bool,
-    ) -> Result<(u64, [u8; 32])> {
-        let scoped = id.is_some();
-        let filter = if scoped { "WHERE project_id=$1" } else { "" };
-        let sql = format!(
-            "SELECT {} FROM {} {} ORDER BY {}",
-            self.cols, self.name, filter, self.order
-        );
-        let mut rows = tx.query_raw(&sql, id)?;
-        let mut insert = sqlite
-            .map(|s| {
-                s.prepare(&format!(
-                    "INSERT INTO {}({}) VALUES({})",
-                    self.name,
-                    self.cols,
-                    vec!["?"; self.types.len() - usize::from(self.scoped)].join(",")
-                ))
-            })
-            .transpose()?;
-        let mut digest = Sha256::new();
-        let mut count = 0;
-        while let Some(row) = rows.next()? {
-            let mut values = Vec::with_capacity(self.types.len());
-            for (i, t) in self.types.iter().skip(usize::from(self.scoped)).enumerate() {
-                let v = match *t {
-                    Type::INT8 => row.try_get::<_, Option<i64>>(i)?.map(Value::Integer),
-                    Type::TEXT => row.try_get::<_, Option<String>>(i)?.map(Value::Text),
-                    Type::BYTEA if matches!(self.name, "tasks" | "project") => Some(Value::Text(
-                        String::from_utf8(row.try_get(i)?)
-                            .map_err(|_| bad("stored markdown is not UTF-8"))?,
-                    )),
-                    Type::BYTEA => row.try_get::<_, Option<Vec<u8>>>(i)?.map(Value::Blob),
-                    _ => return Err(bad("unsupported PostgreSQL column type")),
-                }
-                .unwrap_or(Value::Null);
-                if compute_hash {
-                    hash(&mut digest, &v)?;
-                }
-                values.push(v);
-            }
-            if let Some(s) = insert.as_mut() {
-                s.execute(params_from_iter(values))?;
-            }
-            count += 1;
-        }
-        Ok((
-            count,
-            if compute_hash {
-                digest.finalize().into()
-            } else {
-                [0u8; 32]
-            },
-        ))
-    }
-    fn import(
-        &self,
-        tx: &mut Transaction<'_>,
-        source: &Connection,
-        scope: Option<&str>,
-    ) -> Result<u64> {
-        let mut copy = BinaryCopyInWriter::new(
-            tx.copy_in(&format!("COPY {} FROM STDIN BINARY", self.name))?,
-            &self.types,
-        );
-        let proof = self.source(source, scope.unwrap_or_default(), "", true, |args| {
-            Ok(copy.write(args)?)
-        })?;
-        let count = copy.finish()?;
-        if proof.0 != count || self.read(tx, scope, None, true)? != proof {
-            return Err(bad(&format!(
-                "row count or SHA-256 mismatch in {}",
-                self.name
-            )));
-        }
-        Ok(count)
-    }
-}
-fn hash(h: &mut Sha256, v: &Value) -> Result<()> {
-    let bytes = match v {
-        Value::Null => {
-            h.update([0]);
-            return Ok(());
-        }
-        Value::Integer(n) => {
-            h.update([1]);
-            h.update(n.to_be_bytes());
-            return Ok(());
-        }
-        Value::Text(s) => {
-            h.update([2]);
-            s.as_bytes()
-        }
-        Value::Blob(b) => {
-            h.update([3]);
-            b.as_slice()
-        }
-        _ => return Err(bad("unexpected numeric type")),
-    };
-    h.update((bytes.len() as u64).to_be_bytes());
-    h.update(bytes);
-    Ok(())
-}
-fn tables(tx: &mut Transaction<'_>, names: &[&'static str]) -> Result<Vec<Table>> {
-    names
-        .iter()
-        .map(|&name| Table::describe(tx, name))
-        .collect()
-}
-
-pub fn import(root: &Path, file: &Path) -> std::result::Result<serde_json::Value, ServiceError> {
-    let source = OwnedServer::open(root)?;
-    let mut db = connect(file)?;
-    let mut tx = db.transaction().map_err(AppError::from)?;
-    tx.batch_execute(include_str!("postgres.sql"))
-        .map_err(AppError::from)?;
-    let auth = source.connect()?;
-    maintenance::check_db(&auth)?;
-    for t in tables(&mut tx, AUTH)? {
-        t.import(&mut tx, &auth, None)?;
-    }
-    let data = tables(&mut tx, DATA)?;
-    let mut counts = vec![0u64; data.len()];
-    for uuid in maintenance::project_ids(root)? {
-        let id = uuid.to_string();
-        let s = Store::open_readonly(root, &id)?;
-        maintenance::check_db(&s.conn)?;
-        for (i, t) in data.iter().enumerate() {
-            counts[i] += t.import(&mut tx, &s.conn, Some(&id))?;
-        }
-    }
-    let published = Table::describe(&mut tx, "projects")?.import(&mut tx, &auth, None)?;
-    schema::upgrade(&mut tx)?;
-    tx.commit().map_err(AppError::from)?;
-    let mut report =
-        serde_json::json!({"published":published,"server_id":source.server_id(),"verified":true});
-    for (t, n) in data.iter().zip(counts) {
-        report[t.name] = n.into();
-    }
-    Ok(report)
-}
-
-// Only remove recognizable working copies owned by this exact authority.
-// The local lease also protects a process still draining after a lost PG session.
-fn fresh_cache(
-    root: &Path,
-    db: &mut Client,
-) -> Result<(tempfile::TempDir, crate::storage::ExclusiveLock)> {
-    std::fs::create_dir_all(root)?;
-    let server_id: String = db
-        .query_one(
-            "SELECT server_id FROM server_identity WHERE singleton=1",
-            &[],
-        )?
-        .get(0);
-    let id = Uuid::parse_str(&server_id).map_err(|_| bad("invalid authority UUID"))?;
-    let lease = crate::storage::acquire_exclusive_lock_for(
-        &root.join(".tasks-projection.lock"),
-        std::time::Duration::ZERO,
-    )?;
-    let prefix = format!("projection-{id}-");
-    for item in std::fs::read_dir(root)? {
-        let item = item?;
-        let name = item.file_name();
-        let Some(name) = name.to_str().filter(|n| n.starts_with(&prefix)) else {
-            continue;
-        };
-        if !item.file_type()?.is_dir() {
-            continue;
-        }
-        let marker = item.path().join(".tasks-owned-projection");
-        if marker
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == name.len() as u64)
-            && std::fs::read_to_string(marker)? == name
-        {
-            std::fs::remove_dir_all(item.path())?;
-        }
-    }
-    let dir = tempfile::Builder::new().prefix(&prefix).tempdir_in(root)?;
-    let name = dir
-        .path()
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| bad("invalid working directory name"))?;
-    std::fs::write(dir.path().join(".tasks-owned-projection"), name)?;
-    Ok((dir, lease))
-}
-
-pub fn open(root: &Path, file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
+/// Startup validates an already initialized authority. Only the identity,
+/// published UUIDs and active registrations are retained between requests.
+pub fn open(file: &Path) -> std::result::Result<OwnedServer, ServiceError> {
     let export_config = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
     let mut db = leased_session(&export_config)?;
-    schema::check(&mut db)?;
-    let (cache, lease) = fresh_cache(root, &mut db)?;
-    let dir = cache.path();
-    let mut auth = Connection::open(dir.join("server.sqlite"))?;
-    auth.execute_batch("PRAGMA synchronous=OFF; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-    auth.execute_batch(include_str!("schema.sql"))?;
-    auth.execute_batch(include_str!("catalog_schema.sql"))?;
-    auth.pragma_update(None, "user_version", 2)?;
-
+    let id = schema::check(&mut db)?;
     let mut catalog = HashSet::new();
-    let mut credentials = HashMap::new();
-    {
-        let mut tx = db.build_transaction().read_only(true).start()?;
-        let a = auth.transaction()?;
-        for name in ["server_identity", "projects"] {
-            Table::describe(&mut tx, name)?.read(&mut tx, None, Some(&a), false)?;
-        }
-        a.commit()?;
-        for row in tx.query("SELECT project_id FROM projects", &[])? {
-            let id_str: &str = row.get(0);
-            if let Ok(uuid) = Uuid::parse_str(id_str) {
-                catalog.insert(uuid);
-            }
-        }
-        for row in tx.query(
-            "SELECT credential_id,public_key,actor_id,actor_name,installation_id,installation_name
-             FROM credentials WHERE revoked=0",
-            &[],
-        )? {
-            let cid = Uuid::parse_str(row.get(0)).map_err(|_| bad("invalid credential UUID"))?;
-            let reg = Registration {
-                public_key: row
-                    .get::<_, Vec<u8>>(1)
-                    .try_into()
-                    .map_err(|_| bad("invalid credential"))?,
-                actor_id: row.get(2),
-                actor_name: row.get(3),
-                installation_id: Uuid::parse_str(row.get(4))
-                    .map_err(|_| bad("invalid installation"))?,
-                installation_name: row.get(5),
-            };
-            credentials.insert(cid, reg);
-        }
-        tx.commit().map_err(AppError::from)?;
+    for row in db.query("SELECT project_id FROM projects", &[])? {
+        let project = Uuid::parse_str(row.try_get(0)?).map_err(|_| bad("invalid project UUID"))?;
+        catalog.insert(project);
     }
-    drop(auth);
-
-    let snapshot_epoch = format!(
-        "pg-projection:{}",
-        cache
-            .path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| bad("invalid working directory name"))?
-    );
-    let pg_conn = PgConn::new(db)?;
-    let mut server = OwnedServer::open(dir)?;
-    server.pg = Some(Authority {
-        export_config,
-        conn: Mutex::new(pg_conn),
-        _cache: cache,
-        snapshot_epoch,
-        _lease: lease,
-        credentials: RwLock::new(credentials),
-        catalog: RwLock::new(catalog),
-    });
-    Ok(server)
+    let mut credentials = HashMap::new();
+    for row in db.query(
+        "SELECT public_key,actor_id,actor_name,installation_id,installation_name,credential_id FROM credentials WHERE revoked=0",
+        &[],
+    )? {
+        let credential=Uuid::parse_str(row.try_get(5)?).map_err(|_|bad("invalid credential UUID"))?;
+        credentials.insert(credential,registration(&row)?);
+    }
+    Ok(OwnedServer {
+        id,
+        pg: Authority {
+            export_config,
+            conn: Mutex::new(PgConn::new(db)?),
+            // Cursors survive ordinary requests but never an authority restart.
+            snapshot_epoch: Uuid::new_v4().to_string(),
+            credentials: RwLock::new(credentials),
+            catalog: RwLock::new(catalog),
+        },
+    })
 }
 
 impl From<postgres::Error> for ServiceError {

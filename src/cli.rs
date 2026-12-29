@@ -1,4 +1,4 @@
-use crate::model::{ListCursor, Priority, SourceSchema, TaskStatus};
+use crate::model::{ListCursor, Priority, TaskStatus};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -13,17 +13,12 @@ pub struct Cli {
     /// Client profile directory (default: per-user data directory).
     #[arg(long, global = true)]
     pub data_root: Option<PathBuf>,
-    /// Project UUID; default is the project bound to the current directory.
+    /// Project UUID. Defaults to TASKS_PROJECT, the nearest identity or a binding.
     #[arg(long, global = true)]
     pub project: Option<String>,
     /// Output format: compact text or one-line JSON.
     #[arg(long, global = true, value_enum, default_value = "text")]
     pub format: OutputFormat,
-    /// From WSL: delegate to this Windows tasks.exe for the Windows store.
-    #[arg(long, global = true)]
-    pub windows_exe: Option<PathBuf>,
-    #[arg(long, global = true, hide = true)]
-    pub route_root: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -65,7 +60,7 @@ pub enum Command {
         #[arg(long)]
         client_dir: Option<PathBuf>,
     },
-    /// Create a project database and bind a root directory to it.
+    /// Create a hosted project and bind a root directory to it.
     Init {
         /// Directory to bind; receives a .tasks.json identity file.
         #[arg(long)]
@@ -76,7 +71,7 @@ pub enum Command {
     },
     /// Print the project key, or change it with --set.
     ProjectKey {
-        /// New key (2-6 letters/digits, starting with a letter); must be unused in the data root.
+        /// New key (2-6 letters/digits, starting with a letter); must be unused on the server.
         #[arg(long, value_parser = project_key_arg)]
         set: Option<String>,
     },
@@ -236,73 +231,12 @@ pub enum Command {
     /// Read or replace the shared project rules.
     #[command(subcommand)]
     Rules(RulesCommand),
-    /// Preview a Markdown ledger import; --apply commits it to an empty project.
-    Import {
-        /// Markdown source; repeat for several files.
-        #[arg(long, required = true)]
-        file: Vec<PathBuf>,
-        /// Commit the import instead of previewing it.
-        #[arg(long, default_value_t = false)]
-        apply: bool,
-        /// Source SHA-256 from the preview, once per file.
-        #[arg(long = "expect-sha256")]
-        expect_sha256: Vec<String>,
-        /// Section-to-status map file.
-        #[arg(long = "map-file")]
-        map_file: Option<PathBuf>,
-        /// Source ledger dialect.
-        #[arg(long = "source-schema", value_enum, default_value = "canonical")]
-        source_schema: SourceSchema,
-    },
     /// Write a deterministic Markdown snapshot of the project.
     Export {
         /// Destination file; must not exist.
         #[arg(long)]
         out: PathBuf,
     },
-    /// Scan a directory tree for Markdown ledgers and migrate them (dry run by default).
-    BulkImport {
-        /// Directory tree to scan.
-        #[arg(long = "scan-root")]
-        scan_root: PathBuf,
-        /// Section-to-status map file.
-        #[arg(long = "map-file")]
-        map_file: PathBuf,
-        /// Directory for run reports.
-        #[arg(long = "report-dir")]
-        report_dir: PathBuf,
-        /// Glob to skip; repeatable.
-        #[arg(long = "exclude")]
-        exclude: Vec<String>,
-        /// Initialize projects, import and verify.
-        #[arg(long, default_value_t = false)]
-        apply: bool,
-        /// Move imported sources here after verification.
-        #[arg(long = "quarantine-dir")]
-        quarantine_dir: Option<PathBuf>,
-        /// Delete sources after quarantine.
-        #[arg(long = "delete-quarantined", default_value_t = false)]
-        delete_quarantined: bool,
-        /// Apply only the clean candidates when others have problems.
-        #[arg(long = "allow-partial", default_value_t = false)]
-        allow_partial: bool,
-        /// Source ledger dialect.
-        #[arg(long = "source-schema", value_enum, default_value = "canonical")]
-        source_schema: SourceSchema,
-        /// JSON object mapping each new project root to its key; required by --apply.
-        #[arg(long = "key-map")]
-        key_map: Option<PathBuf>,
-    },
-    /// Write a consistent SQLite backup.
-    Backup {
-        /// Destination file; must not exist.
-        #[arg(long)]
-        out: PathBuf,
-    },
-    /// Upgrade the database schema after a verified backup.
-    Migrate,
-    /// Print the database path, project ID and schema, and check integrity.
-    Doctor,
     /// Additive JSON protocol for the tasks viewer; requires --format json.
     #[command(subcommand)]
     Viewer(ViewerCommand),
@@ -382,12 +316,7 @@ impl Command {
             Self::History { .. } => "history",
             Self::ProjectHistory { .. } => "project-history",
             Self::Rules(_) => "rules",
-            Self::Import { .. } => "import",
             Self::Export { .. } => "export",
-            Self::BulkImport { .. } => "bulk-import",
-            Self::Backup { .. } => "backup",
-            Self::Migrate => "migrate",
-            Self::Doctor => "doctor",
             Self::Viewer(_) => "viewer",
         }
     }
@@ -546,7 +475,7 @@ pub enum ViewerCommand {
         /// UUID of the confirmed mutation whose local receipt may be cleared.
         request_id: uuid::Uuid,
     },
-    /// Report the protocol version, operations and editable-field limits without opening a store.
+    /// Report the hosted protocol version, operations and editable-field limits.
     Info,
     /// Page through registry projects with per-project availability and statistics.
     Projects {

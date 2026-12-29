@@ -68,14 +68,15 @@ fn identity(db: &mut impl GenericClient) -> Result<Uuid> {
         .ok_or_else(|| bad("invalid PostgreSQL authority identity"))
 }
 
-pub(super) fn check(db: &mut Client) -> Result<()> {
+pub(super) fn check(db: &mut Client) -> Result<Uuid> {
     if version(db)? != Some(CURRENT) {
         return Err(bad(
             "unsupported authority schema; back up and run admin migrate with a compatible server",
         ));
     }
     validate_layout(db)?;
-    validate_indexes(db)
+    validate_indexes(db)?;
+    identity(db)
 }
 
 fn validate_indexes(db: &mut impl GenericClient) -> Result<()> {

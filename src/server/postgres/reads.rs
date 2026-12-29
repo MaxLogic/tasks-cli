@@ -9,7 +9,7 @@ use crate::{
     },
     output::{CommandPayload, ShowPayload},
     remote::protocol::ReadRequest,
-    store::{validate_limit, MAX_SHOW_IDS},
+    server::postgres::validation::{validate_limit, MAX_SHOW_IDS},
     viewer::{
         self, Direction, Readiness, Scope, TaskItem, TaskQuery, TaskSort, ViewerShowPayload,
         ViewerTasksPayload,

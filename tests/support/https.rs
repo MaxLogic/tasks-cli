@@ -107,7 +107,7 @@ impl TlsFixture {
         let key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &issuer).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -138,6 +138,7 @@ impl TlsFixture {
                 // Accepted sockets inherit nonblocking mode on Windows. TLS
                 // fixture I/O is synchronous and bounded by socket timeouts.
                 stream.set_nonblocking(false).unwrap();
+                stream.set_nodelay(true).unwrap();
                 stream.set_read_timeout(Some(FIXTURE_IO_TIMEOUT)).unwrap();
                 stream.set_write_timeout(Some(FIXTURE_IO_TIMEOUT)).unwrap();
                 let connection = rustls::ServerConnection::new(Arc::new(config.clone())).unwrap();
@@ -206,6 +207,7 @@ impl TlsFixture {
                             headers.remove("x-tasks-protocol-version");
                         }
                         let mut upstream = std::net::TcpStream::connect(address).unwrap();
+                        upstream.set_nodelay(true).unwrap();
                         upstream.set_read_timeout(Some(FIXTURE_IO_TIMEOUT)).unwrap();
                         upstream
                             .set_write_timeout(Some(FIXTURE_IO_TIMEOUT))
@@ -292,6 +294,11 @@ impl TlsFixture {
             requests,
             worker: Some(worker),
         }
+    }
+    // The listener binds IPv4 only. Performance and viewer fixtures pin both
+    // the certificate and URL to that address to avoid an IPv6 fallback delay.
+    pub fn ipv4_url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
     }
     pub fn url(&self) -> String {
         format!("https://localhost:{}", self.port)

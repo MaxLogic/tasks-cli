@@ -4,7 +4,8 @@
 Verifies the downloaded viewer's native accessibility tree on Windows 11.
 .DESCRIPTION
 Run after checking the archive checksum and extracting its complete directory.
-Uses a unique temporary backlog and settings root. No Flutter SDK is required.
+Use the test-hooks CLI beside tasks-test-fixture.exe and set TASKS_TEST_PG_CONFIG
+for a dedicated PostgreSQL 19 test database. No Flutter SDK is required.
 Opens the candidate and Settings without keyboard, pointer or NVDA input.
 #>
 [CmdletBinding()]
@@ -33,6 +34,7 @@ $fixtureHash = Get-FileSha256 -Path $fixtureExe
 if ($fixtureHash -eq $shippedHash) { throw 'Use the separate test-hooks CLI for synthetic data.' }
 $working = [IO.Path]::GetTempPath()
 $fixtureRoot = Resolve-VerifyFixtureRoot -WorkingRoot $working -RepositoryRoot $repository
+$fixture = $null
 try {
     $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureRoot -CliExecutable $fixtureExe `
         -Seed 20260922 -AlphaTaskCount 28 -BetaTaskCount 4 -CommandTimeoutSeconds 120
@@ -61,5 +63,6 @@ try {
     Write-Output "Passed: $($proof.NodeCount) native $($proof.AccessibilityBackend) nodes and Settings. Evidence: $evidence"
 }
 finally {
+    if ($null -ne $fixture) { Close-HostedTestFixture -Fixture $fixture.Authority }
     $null = Clear-ViewerVerifyFixture -FixtureRoot $fixtureRoot -WorkingRoot $working -RepositoryRoot $repository
 }

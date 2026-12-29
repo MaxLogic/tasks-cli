@@ -205,14 +205,14 @@ class ViewerCliClient
       <String, ViewerUpdateResult>{};
   final Map<String, bool> _originalWriteExited = <String, bool>{};
   final Set<String> _timedOutWrites = <String>{};
-  Future<int>? _localWriterExit;
+  Future<int>? _writerExit;
 
   List<ViewerPendingReceipt> get pendingReceipts =>
       List<ViewerPendingReceipt>.unmodifiable(_pendingReceipts);
 
   bool get hasPendingReceipt => _pendingReceipts.isNotEmpty;
   @override
-  bool get usesRemoteReceipts => _info?.isRemote ?? false;
+  bool get usesRemoteReceipts => true;
 
   @override
   bool hasPendingTask(String projectId, int taskId) => _pendingReceipts.any(
@@ -274,14 +274,14 @@ class ViewerCliClient
     if (_probePassed && !force && cached != null) {
       return cached;
     }
-    final dataRoot = environment.dataRoot;
+    _probePassed = false;
+    _info = null;
+    final dataRoot = _requireDataRoot('checking pending changes');
     final envelope = await _runViewerCommand(
       scopeKey: 'probe',
       arguments: <String>[
-        if (dataRoot != null && dataRoot.isNotEmpty) ...<String>[
-          '--data-root',
-          dataRoot,
-        ],
+        '--data-root',
+        dataRoot,
         '--format',
         'json',
         'viewer',
@@ -291,16 +291,12 @@ class ViewerCliClient
       expectedCommands: const <String>{'viewer_info'},
     );
     final decoded = ViewerInfo.fromJson(envelope.data);
-    if (decoded.isRemote) {
-      if (!decoded.receiptRecovery) {
-        throw const ViewerMalformedResponseFailure(
-          'remote CLI does not support viewer receipt recovery',
-        );
-      }
-      await _refreshPendingReceipts();
-    } else {
-      _pendingReceipts.clear();
+    if (!decoded.isRemote || !decoded.receiptRecovery) {
+      throw const ViewerMalformedResponseFailure(
+        'Use an enrolled Tasks CLI with hosted receipt recovery.',
+      );
     }
+    await _refreshPendingReceipts();
     _info = decoded;
     _probePassed = true;
     return decoded;
@@ -322,20 +318,11 @@ class ViewerCliClient
         exitCode: 5,
       );
     }
-    final remote = mutation && (_info?.isRemote ?? false);
-    if (remote || clipboard) _requireNoPendingReceipt();
-    final requestId = remote ? _newRequestId() : null;
+    if (clipboard) _requireNoPendingReceipt();
     final operation = 'attachment_${command.first}';
-    if (requestId != null) {
-      _pendingReceipts.add(
-        ViewerPendingReceipt(
-          requestId,
-          projectId,
-          operation,
-          taskId: int.tryParse(command[1]),
-        ),
-      );
-    }
+    final requestId = mutation
+        ? _beginWrite(projectId, operation, taskId: int.tryParse(command[1]))
+        : null;
     try {
       final envelope = await _runViewerCommand(
         scopeKey: clipboard
@@ -355,8 +342,8 @@ class ViewerCliClient
         expectedCommands: {operation},
         cancellable: !mutation && !clipboard,
         originalWriteId: requestId,
-        localMutation: mutation || clipboard,
-        waitForLocalWriter: !clipboard,
+        reserveWriter: mutation || clipboard,
+        waitForWriter: !clipboard,
         timeout: command.first == 'get' ? const Duration(seconds: 120) : null,
       );
       if (!clipboard) _requireProjectEcho(envelope, projectId);
@@ -420,23 +407,7 @@ class ViewerCliClient
     if (!_probePassed) {
       throw const ViewerProbeRequiredFailure();
     }
-    final remote = _info?.isRemote ?? false;
-    if (remote) _requireNoPendingReceipt();
-    if (remote) {
-      _originalWriteExited.clear();
-      _timedOutWrites.clear();
-    }
-    final requestId = remote ? _newRequestId() : null;
-    if (requestId != null) {
-      _pendingReceipts.add(
-        ViewerPendingReceipt(
-          requestId,
-          projectId,
-          'archive',
-          archived: archived,
-        ),
-      );
-    }
+    final requestId = _beginWrite(projectId, 'archive', archived: archived);
     final ViewerEnvelope envelope;
     try {
       envelope = await _runViewerCommand(
@@ -450,33 +421,28 @@ class ViewerCliClient
           'json',
           'viewer',
           'archive',
-          if (requestId != null) ...<String>['--request-id', requestId],
+          '--request-id',
+          requestId,
           if (!archived) '--unarchive',
         ],
         request: null,
         expectedCommands: const <String>{'viewer_archive'},
         cancellable: false,
         originalWriteId: requestId,
-        localMutation: !remote,
+        reserveWriter: true,
       );
       _requireProjectEcho(envelope, projectId);
     } on ViewerCliErrorFailure catch (error) {
-      if (requestId != null) await _settleRemoteWriteError(requestId, error);
+      await _settleRemoteWriteError(requestId, error);
       rethrow;
     } on ViewerRequestTooLargeFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     } on ViewerProcessStartFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     } on ViewerExecutableNotFoundFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     }
     final value = envelope.data['archived_at_ms'];
@@ -490,7 +456,7 @@ class ViewerCliClient
         'viewer archive returned the wrong archive state',
       );
     }
-    if (requestId != null) await _acknowledge(requestId);
+    await _acknowledge(requestId);
     return value as int?;
   }
 
@@ -572,7 +538,7 @@ class ViewerCliClient
     }
     final envelope = await _runViewerCommand(
       scopeKey: scope,
-      waitForLocalWriter: true,
+      waitForWriter: true,
       arguments: <String>[
         '--data-root',
         _requireDataRoot('loading a task'),
@@ -657,32 +623,17 @@ class ViewerCliClient
     String projectId,
     ViewerUpdateRequest request,
   ) async {
-    final remote = _info?.isRemote ?? false;
-    if (remote) _requireNoPendingReceipt();
-    if (remote) _confirmedTaskResults.clear();
-    if (remote) {
-      _originalWriteExited.clear();
-      _timedOutWrites.clear();
-    }
-    final requestId = remote ? _newRequestId() : null;
-    final effectiveRequest = requestId == null
-        ? request
-        : ViewerUpdateRequest(
-            id: request.id,
-            expectVersion: request.expectVersion,
-            changes: request.changes,
-            requestId: requestId,
-          );
-    if (requestId != null) {
-      _pendingReceipts.add(
-        ViewerPendingReceipt(
-          requestId,
-          projectId,
-          'viewer_update',
-          taskId: request.id,
-        ),
-      );
-    }
+    final requestId = _beginWrite(
+      projectId,
+      'viewer_update',
+      taskId: request.id,
+    );
+    final effectiveRequest = ViewerUpdateRequest(
+      id: request.id,
+      expectVersion: request.expectVersion,
+      changes: request.changes,
+      requestId: requestId,
+    );
     try {
       final envelope = await _updateTaskEnvelope(projectId, effectiveRequest);
       _requireProjectEcho(envelope, projectId);
@@ -696,25 +647,19 @@ class ViewerCliClient
           'viewer update returned a mismatched task or version',
         );
       }
-      if (requestId != null) await _acknowledge(requestId);
+      await _acknowledge(requestId);
       return result;
     } on ViewerCliErrorFailure catch (error) {
-      if (requestId != null) await _settleRemoteWriteError(requestId, error);
+      await _settleRemoteWriteError(requestId, error);
       rethrow;
     } on ViewerRequestTooLargeFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     } on ViewerProcessStartFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     } on ViewerExecutableNotFoundFailure {
-      if (requestId != null) {
-        _pendingReceipts.removeWhere((item) => item.requestId == requestId);
-      }
+      _pendingReceipts.removeWhere((item) => item.requestId == requestId);
       rethrow;
     }
   }
@@ -744,7 +689,7 @@ class ViewerCliClient
       expectedCommands: const <String>{'viewer_update'},
       cancellable: false,
       originalWriteId: request.requestId,
-      localMutation: request.requestId == null,
+      reserveWriter: true,
     );
   }
 
@@ -837,6 +782,30 @@ class ViewerCliClient
         'the tasks CLI answered for project $echo instead of $projectId',
       );
     }
+  }
+
+  String _beginWrite(
+    String projectId,
+    String operation, {
+    int? taskId,
+    bool? archived,
+  }) {
+    if (!_probePassed) throw const ViewerProbeRequiredFailure();
+    _requireNoPendingReceipt();
+    _confirmedTaskResults.clear();
+    _originalWriteExited.clear();
+    _timedOutWrites.clear();
+    final requestId = _newRequestId();
+    _pendingReceipts.add(
+      ViewerPendingReceipt(
+        requestId,
+        projectId,
+        operation,
+        taskId: taskId,
+        archived: archived,
+      ),
+    );
+    return requestId;
   }
 
   void _requireNoPendingReceipt() {
@@ -1143,10 +1112,10 @@ class ViewerCliClient
     _activeReads[scopeKey]?.cancel();
   }
 
-  // A WAL read can still see the old version while our timed-out writer runs.
-  // Wait for its exit before reconciliation or dispatching another local write.
-  Future<void> _waitForLocalWriter(Duration timeout, _ActiveRead active) async {
-    final exit = _localWriterExit;
+  // A timed-out CLI may still commit. Keep dependent reads behind that
+  // process until it exits. Only the exact receipt resolves the write.
+  Future<void> _waitForWriter(Duration timeout, _ActiveRead active) async {
+    final exit = _writerExit;
     if (exit == null) return;
     try {
       await Future.any<int>(<Future<int>>[
@@ -1161,16 +1130,16 @@ class ViewerCliClient
       rethrow;
     } on Object catch (error) {
       throw ViewerMalformedResponseFailure(
-        'could not observe the local writer exit: $error',
+        'could not observe the CLI writer exit: $error',
       );
     }
   }
 
-  void _finishLocalWriter(Completer<int>? reservation, int code) {
+  void _finishWriter(Completer<int>? reservation, int code) {
     if (reservation == null) return;
     if (!reservation.isCompleted) reservation.complete(code);
-    if (identical(_localWriterExit, reservation.future)) {
-      _localWriterExit = null;
+    if (identical(_writerExit, reservation.future)) {
+      _writerExit = null;
     }
   }
 
@@ -1182,8 +1151,8 @@ class ViewerCliClient
     List<int>? rawStdin,
     bool cancellable = true,
     String? originalWriteId,
-    bool localMutation = false,
-    bool waitForLocalWriter = false,
+    bool reserveWriter = false,
+    bool waitForWriter = false,
     Duration? timeout,
   }) async {
     final resolution = resolveExecutable();
@@ -1218,19 +1187,19 @@ class ViewerCliClient
       return remaining.isNegative ? Duration.zero : remaining;
     }
 
-    Completer<int>? localReservation;
+    Completer<int>? writerReservation;
     try {
-      if (waitForLocalWriter || localMutation) {
-        while (_localWriterExit != null) {
-          await _waitForLocalWriter(remainingBudget(), active);
+      if (waitForWriter || reserveWriter) {
+        while (_writerExit != null) {
+          await _waitForWriter(remainingBudget(), active);
         }
       }
       if (active.cancelled) throw const ViewerCancelledFailure();
-      if (localMutation) {
+      if (reserveWriter) {
         // Reserve before process launch yields, so another mutation cannot pass
         // the exit wait while this process is still being created.
-        localReservation = Completer<int>();
-        _localWriterExit = localReservation.future;
+        writerReservation = Completer<int>();
+        _writerExit = writerReservation.future;
       }
     } on Object {
       _release(scopeKey, active);
@@ -1263,25 +1232,25 @@ class ViewerCliClient
             )
           : await launch;
     } on TimeoutException {
-      _finishLocalWriter(localReservation, -1);
+      _finishWriter(writerReservation, -1);
       _release(scopeKey, active);
       throw ViewerTimeoutFailure(readTimeout);
     } on ProcessException catch (error) {
-      _finishLocalWriter(localReservation, -1);
+      _finishWriter(writerReservation, -1);
       _release(scopeKey, active);
       throw ViewerProcessStartFailure(
         'Could not start "$executable": ${error.message}',
       );
     } on Object catch (error) {
-      _finishLocalWriter(localReservation, -1);
+      _finishWriter(writerReservation, -1);
       _release(scopeKey, active);
       throw ViewerProcessStartFailure('Could not start "$executable": $error');
     }
     active.handle = handle;
-    if (localMutation) {
+    if (reserveWriter) {
       unawaited(
         handle.exitCode.then<void>((code) {
-          _finishLocalWriter(localReservation, code);
+          _finishWriter(writerReservation, code);
         }, onError: (Object _) {}),
       );
     }

@@ -60,7 +60,7 @@ TaskDetail task() => TaskDetail(
   updatedMs: 0,
   attachments: [AttachmentSummary.fromJson(metadata)],
 );
-Map<String, Object?> info({bool remote = false, bool attachments = true}) {
+Map<String, Object?> info({bool attachments = true}) {
   final doc = jsonDecode(transport.infoDocument()) as Map<String, dynamic>;
   final data = doc['data'] as Map<String, dynamic>;
   data['operations'] = [
@@ -75,8 +75,6 @@ Map<String, Object?> info({bool remote = false, bool attachments = true}) {
       'attachment-clipboard',
     ],
   ];
-  data['backend'] = remote ? 'remote' : 'local';
-  data['receipt_recovery'] = remote;
   return doc;
 }
 
@@ -147,6 +145,22 @@ class Rig {
     }),
   );
   List<String> get args => launcher.launches.last.arguments;
+
+  List<String> get acknowledgedCommand {
+    final requestId = args.last;
+    expect(
+      requestId,
+      matches(
+        RegExp(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ),
+      ),
+    );
+    expect(args[args.length - 2], '--request-id');
+    expect(launcher.receipts.last, contains('acknowledge'));
+    expect(launcher.receipts.last.last, requestId);
+    return args.sublist(args.indexOf('attachment'), args.length - 2);
+  }
 }
 
 void main() {
@@ -173,6 +187,7 @@ void main() {
             'id': 42,
             'status': 'todo',
             'version': 8,
+            'event_id': 9,
             'attachment_state': {
               'items': [metadata],
               'has_more': !malformed,
@@ -571,7 +586,7 @@ void main() {
       rig.dialogs.files = [r'C:\a.txt', r'C:\b.txt'];
       rig.mutation('attachment_add');
       await rig.controller.addFiles();
-      expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+      expect(rig.acknowledgedCommand, [
         'attachment',
         'add',
         '42',
@@ -621,7 +636,7 @@ void main() {
       rig.mutation('attachment_add');
       return true;
     });
-    expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+    expect(rig.acknowledgedCommand, [
       'attachment',
       'add',
       '42',
@@ -738,7 +753,7 @@ void main() {
       expect(rig.launcher.launches.length, 1);
       rig.mutation('attachment_detach');
       await rig.controller.detach(task().attachments.single, () async => true);
-      expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+      expect(rig.acknowledgedCommand, [
         'attachment',
         'detach',
         '42',
@@ -819,15 +834,15 @@ void main() {
     expect(rig.controller.disabledReason, 'Save or cancel your edits first');
   });
   test(
-    'local unknown outcome refreshes and never resends malformed write',
+    'a malformed response leaves one pending receipt and never resends',
     () async {
       await rig.probe();
       rig.launcher.replyWith('{');
       await rig.controller.addFiles();
-      expect(rig.refreshes, 1);
+      expect(rig.refreshes, 0);
       expect(
         rig.controller.notice,
-        'Attachment outcome unknown; check the list before retrying',
+        contains(rig.client.pendingReceipts.single.requestId),
       );
       expect(rig.launcher.launches.length, 2);
     },
@@ -1146,98 +1161,96 @@ void main() {
     expect(rig.refreshes, 0);
     expect(rig.launcher.launches.length, 3);
   });
-  for (final remote in [false, true]) {
-    testWidgets(
-      'attachment success patches the real pane and task row without reads remote=$remote',
-      (tester) async {
-        tester.view.physicalSize = const Size(1600, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        final launcher = DetailLauncher(true, remote: remote);
-        final client = ViewerCliClient(
-          environment: rig.client.environment,
-          launcher: launcher,
-          executableExists: (_) => true,
-        );
-        final backend = support.fakeWorkspaceReads(
-          tasks: {
-            '00000000-0000-4000-8000-000000000001': [
-              support.testTaskItem(42).withAttachmentWrite(task(), 1),
-            ],
-          },
-        );
-        final announcements = AnnouncementController(
-          clipPlayer: support.RecordingClipPlayer(),
-        );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: ViewerWorkspaceHost(
-              environment: rig.client.environment,
-              readers: ViewerDataReader(
-                projects: backend,
-                tasks: backend,
-                detail: client,
-                update: client,
-                probe: client.probe,
-              ),
-              announcements: announcements,
+  testWidgets(
+    'attachment success patches the real pane and task row without extra reads',
+    (tester) async {
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final launcher = DetailLauncher(true);
+      final client = ViewerCliClient(
+        environment: rig.client.environment,
+        launcher: launcher,
+        executableExists: (_) => true,
+      );
+      final backend = support.fakeWorkspaceReads(
+        tasks: {
+          '00000000-0000-4000-8000-000000000001': [
+            support.testTaskItem(42).withAttachmentWrite(task(), 1),
+          ],
+        },
+      );
+      final announcements = AnnouncementController(
+        clipPlayer: support.RecordingClipPlayer(),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ViewerWorkspaceHost(
+            environment: rig.client.environment,
+            readers: ViewerDataReader(
+              projects: backend,
+              tasks: backend,
+              detail: client,
+              update: client,
+              probe: client.probe,
             ),
+            announcements: announcements,
           ),
-        );
-        await tester.pumpAndSettle();
-        final model = tester
-            .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
-            .model;
-        model.selectProjectIndex(0);
-        await tester.pumpAndSettle();
-        await model.openTaskIndex(0);
-        await tester.pumpAndSettle();
-        await support.pressKey(tester, LogicalKeyboardKey.f3);
-        await support.pressAlt(tester, LogicalKeyboardKey.digit3);
-        await support.pressAlt(tester, LogicalKeyboardKey.digit5);
-        final controller = tester
-            .widget<AttachmentPanel>(find.byType(AttachmentPanel))
-            .controller;
-        final reads = backend.taskRequests.length;
-        var calls = launcher.calls.length;
-        expect(
-          await controller.detachMany(
-            controller.task.attachments,
-            () async => true,
-          ),
-          isTrue,
-        );
-        await tester.pumpAndSettle();
-        expect(launcher.calls.length, calls + (remote ? 2 : 1));
-        expect(backend.taskRequests.length, reads);
-        expect(find.text('Attachments (0)'), findsOneWidget);
-        expect(model.detail!.detail!.attachments, isEmpty);
-        expect(model.tasks!.itemAt(0)!.attachmentCount, 0);
-        expect(model.tasks!.itemAt(0)!.version, 8);
-        expect(model.tasks!.itemAt(0)!.updatedMs, 1234);
-        expect(model.editor.base!.version, 8);
-        calls = launcher.calls.length;
-        await controller.paste((_) async => true);
-        await tester.pumpAndSettle();
-        // Clipboard inspect is local; the write itself is the only server request.
-        expect(launcher.calls.length, calls + (remote ? 3 : 2));
-        expect(launcher.calls[calls].last, 'clipboard');
-        expect(backend.taskRequests.length, reads);
-        expect(find.text('Attachments (1)'), findsOneWidget);
-        expect(find.textContaining('run.log, text'), findsOneWidget);
-        expect(model.detail!.detail!.version, 9);
-        expect(model.tasks!.itemAt(0)!.attachmentCount, 1);
-        expect(model.tasks!.itemAt(0)!.version, 9);
-        expect(model.tasks!.selectedTaskId, 42);
-        calls = launcher.calls.length;
-        await support.pressAlt(tester, LogicalKeyboardKey.digit3);
-        expect(launcher.calls.length, calls + 1);
-        expect(launcher.calls.last, contains('history'));
-        await tester.pumpWidget(const SizedBox());
-        announcements.dispose();
-      },
-    );
-  }
+        ),
+      );
+      await tester.pumpAndSettle();
+      final model = tester
+          .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
+          .model;
+      model.selectProjectIndex(0);
+      await tester.pumpAndSettle();
+      await model.openTaskIndex(0);
+      await tester.pumpAndSettle();
+      await support.pressKey(tester, LogicalKeyboardKey.f3);
+      await support.pressAlt(tester, LogicalKeyboardKey.digit3);
+      await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+      final controller = tester
+          .widget<AttachmentPanel>(find.byType(AttachmentPanel))
+          .controller;
+      final reads = backend.taskRequests.length;
+      var calls = launcher.calls.length;
+      expect(
+        await controller.detachMany(
+          controller.task.attachments,
+          () async => true,
+        ),
+        isTrue,
+      );
+      await tester.pumpAndSettle();
+      expect(launcher.calls.length, calls + 2);
+      expect(backend.taskRequests.length, reads);
+      expect(find.text('Attachments (0)'), findsOneWidget);
+      expect(model.detail!.detail!.attachments, isEmpty);
+      expect(model.tasks!.itemAt(0)!.attachmentCount, 0);
+      expect(model.tasks!.itemAt(0)!.version, 8);
+      expect(model.tasks!.itemAt(0)!.updatedMs, 1234);
+      expect(model.editor.base!.version, 8);
+      calls = launcher.calls.length;
+      await controller.paste((_) async => true);
+      await tester.pumpAndSettle();
+      // Clipboard inspect is local; the write itself is the only server request.
+      expect(launcher.calls.length, calls + 3);
+      expect(launcher.calls[calls].last, 'clipboard');
+      expect(backend.taskRequests.length, reads);
+      expect(find.text('Attachments (1)'), findsOneWidget);
+      expect(find.textContaining('run.log, text'), findsOneWidget);
+      expect(model.detail!.detail!.version, 9);
+      expect(model.tasks!.itemAt(0)!.attachmentCount, 1);
+      expect(model.tasks!.itemAt(0)!.version, 9);
+      expect(model.tasks!.selectedTaskId, 42);
+      calls = launcher.calls.length;
+      await support.pressAlt(tester, LogicalKeyboardKey.digit3);
+      expect(launcher.calls.length, calls + 1);
+      expect(launcher.calls.last, contains('history'));
+      await tester.pumpWidget(const SizedBox());
+      announcements.dispose();
+    },
+  );
   for (final navigation in ['history', 'task', 'project']) {
     testWidgets('paste reply updates after navigation=$navigation', (
       tester,
@@ -1626,7 +1639,7 @@ void main() {
     expect(rig.announcements.last, 'Attached 1 file to TSK-042');
   });
   test(
-    'local timeout does not kill or resend the writer and re-reads outcome',
+    'timeout preserves the receipt without killing, resending or guessing',
     () async {
       final launcher = transport.ScriptedLauncher()
         ..replyWith(jsonEncode(info()));
@@ -1653,11 +1666,8 @@ void main() {
       await c.addFiles();
       expect(launcher.launches.length, 2);
       expect(launcher.launches.last.handle.killCount, 0);
-      expect(reads, 1);
-      expect(
-        notices.last,
-        'Attachment outcome unknown; check the list before retrying',
-      );
+      expect(reads, 0);
+      expect(notices.last, contains(client.pendingReceipts.single.requestId));
       launcher.launches.last.handle.finishWithoutResponse();
       c.dispose();
     },
@@ -1675,7 +1685,7 @@ class RemoteLauncher implements ProcessLauncher {
     calls.add(args);
     String answer;
     if (args.contains('info')) {
-      answer = jsonEncode(info(remote: true));
+      answer = jsonEncode(info());
     } else if (args.contains('recovery')) {
       answer = envelope('viewer_recovery', {'items': []}, project: false);
     } else if (args.contains('add')) {
@@ -1731,8 +1741,7 @@ class GatedWorkspaceReads extends support.FakeWorkspaceReads {
 }
 
 class DetailLauncher implements ProcessLauncher {
-  DetailLauncher(this.capable, {this.remote = false});
-  final bool remote;
+  DetailLauncher(this.capable);
   bool failDetails = false;
   bool rejectUpdate = false;
   int version = 7;
@@ -1763,7 +1772,7 @@ class DetailLauncher implements ProcessLauncher {
     }
     String response;
     if (args.contains('info')) {
-      response = jsonEncode(info(attachments: capable, remote: remote));
+      response = jsonEncode(info(attachments: capable));
     } else if (args.contains('recovery')) {
       response = envelope('viewer_recovery', {'items': []}, project: false);
     } else if (args.contains('acknowledge')) {

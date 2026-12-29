@@ -3,8 +3,8 @@
 //! read-only transaction and fetch bounded batches through its portal.
 use super::{bad, reads::ACTIVE_ATTACHMENTS, session, Authority, Result};
 use crate::{
+    markdown::write_canonical_frame,
     model::{render_keyed_task_id, AttachmentSummary},
-    store::write_canonical_frame,
 };
 use postgres::{Client, IsolationLevel};
 use std::io::Write;

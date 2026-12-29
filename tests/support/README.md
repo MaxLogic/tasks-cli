@@ -4,33 +4,34 @@ Use `process::command` for synthetic subprocesses. It prevents console windows
 from taking foreground focus on Windows. Give CLI commands an explicit temporary
 `--data-root` and remove inherited routing variables when running locally.
 
-Use `temp::TempDir` for server fixture roots. It reports deletion failures as
-test failures instead of silently leaving databases behind. Declare the root
-after every field owning a file, SQLite connection or server state: Rust drops
-fields in declaration order. Stop and join server/proxy workers in `Drop`, and
-release retained `ServiceState`/`Arc` owners before removing the root. Killing a
-child process also requires waiting for it to exit before fixture cleanup.
+## Hosted fixtures
 
-Use `process::test_hooks_command(binary)` when a test needs a nested Cargo build
-with `test-hooks`. Append only the binary's arguments. This helper selects the
-package manifest, removes inherited task routing, and passes an explicit
-`--target-dir` beneath the directory containing `CARGO_BIN_EXE_tasks`:
-`<outer binary directory>/nested-test-hooks`. It works with custom target roots,
-profiles and target triples without depending on the caller's current directory.
-All nested hook builds share this cache and Cargo's build lock.
+Set `TASKS_TEST_PG_CONFIG` to a private connection file for a dedicated
+PostgreSQL 19 test database. Run these tests with `--features server` and
+`-- --ignored` on the named test executable. The [test helper](../../docs/postgresql.md#testing)
+can create a temporary cluster. Run the full hosted suite with the explicit
+exclusions in the [native workflow](../../.github/workflows/release.yml).
+Never run the manual clipboard check without separate consent.
 
-Never let a nested Cargo or rustc invocation write into the outer harness's
-binary directory. `CARGO_BIN_EXE_*` identifies a path, not an immutable executable.
-A nested build with different features can replace that executable after the
-outer test binaries have been compiled, contaminating later subprocess tests.
-The bulk-import verification-failure test checks that its nested build preserves
-the outer CLI's SHA-256 as well as preserving the source and database fixtures.
+- `pg::Schema` creates and drops one random schema. A separate advisory lock
+  serializes tests across processes in one database. Release a fixture before
+  opening another in the same test. The server acquires its own writer lease.
+- `hosted::Host` enrolls a synthetic client and starts the server behind a
+  loopback HTTPS gateway. `remote_fixture::Fixture` exercises registration
+  with independent clients. Neither uses production profiles.
+- `temp::TempDir` reports deletion failures. Declare the directory after every
+  field owning a file, connection or server. Rust drops fields in declaration
+  order. Join workers, wait for any killed processes and release retained
+  service handles before deleting the directory.
 
-Keep feature-dependent output assertions aligned with the outer harness:
-ordinary builds omit hook diagnostics, while `test-hooks` builds include them.
-The full-suite matrix covers default features, local-only
-(`--no-default-features`), `test-hooks`, `server`, and `server,test-hooks`.
-Keep each outer target directory exclusive to its gate.
+Build `tasks-test-fixture` and `tasks-perf-fixture` with
+`--features server,test-hooks` in a separate target directory. Wait for
+the readiness line on stdout. Close stdin and wait for a successful exit
+before removing the client directory. The server releases its schema on exit.
+
+Keep each target directory exclusive to its feature set. For nested hook
+builds use `process::test_hooks_command` so Cargo cannot replace an outer
+`CARGO_BIN_EXE_*` executable during a test.
 
 `enrich_base.rs` is a frozen copy of `eligible` and `enrich_using` from commit
 026a3fe (the pre-list enrichment). `tests/enrichment.rs` loads it with

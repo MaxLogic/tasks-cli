@@ -342,7 +342,7 @@ async fn dispatch(
     let (parts, body) = request.into_parts();
     let server = state.server.clone();
     // The blocking worker owns the permit. Cancellation cannot release capacity
-    // while synchronous SQLite work is still running.
+    // while synchronous PostgreSQL work is still running.
     let queued = Instant::now();
     let authenticated = tokio::task::spawn_blocking(move || {
         super::timing::capture(queued, super::timing::Phase::Auth, || {

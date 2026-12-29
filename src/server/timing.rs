@@ -5,7 +5,6 @@ use std::{cell::Cell, time::Instant};
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub(super) struct Timings {
-    pub nonce_path: Option<NoncePath>,
     #[serde(serialize_with = "milliseconds")]
     pub auth_ms: f64,
     #[serde(serialize_with = "milliseconds")]
@@ -15,36 +14,15 @@ pub(super) struct Timings {
     #[serde(serialize_with = "milliseconds")]
     pub nonce_ms: f64,
     #[serde(serialize_with = "milliseconds")]
-    pub nonce_open_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub nonce_sql_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub nonce_commit_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub nonce_close_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub open_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub schema_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
     pub handler_ms: f64,
     #[serde(serialize_with = "milliseconds")]
     pub catalog_ms: f64,
-    #[serde(serialize_with = "milliseconds")]
-    pub close_ms: f64,
     #[serde(serialize_with = "milliseconds")]
     pub query_ms: f64,
     #[serde(serialize_with = "milliseconds")]
     pub encode_ms: f64,
     #[serde(serialize_with = "milliseconds")]
     pub queue_ms: f64,
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum NoncePath {
-    Retained,
-    Fallback,
 }
 
 // Round only at serialization, after all captured worker intervals are added.
@@ -56,29 +34,13 @@ thread_local! {
     static ACTIVE: Cell<Option<Timings>> = const { Cell::new(None) };
 }
 
-pub(crate) fn nonce_path(path: NoncePath) {
-    ACTIVE.with(|active| {
-        if let Some(mut timings) = active.get() {
-            timings.nonce_path = Some(path);
-            active.set(Some(timings));
-        }
-    });
-}
-
 pub(crate) enum Phase {
     Auth,
     Credential,
     Signature,
     Nonce,
-    NonceOpen,
-    NonceSql,
-    NonceCommit,
-    NonceClose,
-    Open,
-    Schema,
     Handler,
     Catalog,
-    Close,
     Query,
     Encode,
 }
@@ -104,15 +66,8 @@ impl Drop for Timer {
                     Phase::Credential => &mut timings.credential_ms,
                     Phase::Signature => &mut timings.signature_ms,
                     Phase::Nonce => &mut timings.nonce_ms,
-                    Phase::NonceOpen => &mut timings.nonce_open_ms,
-                    Phase::NonceSql => &mut timings.nonce_sql_ms,
-                    Phase::NonceCommit => &mut timings.nonce_commit_ms,
-                    Phase::NonceClose => &mut timings.nonce_close_ms,
-                    Phase::Open => &mut timings.open_ms,
-                    Phase::Schema => &mut timings.schema_ms,
                     Phase::Handler => &mut timings.handler_ms,
                     Phase::Catalog => &mut timings.catalog_ms,
-                    Phase::Close => &mut timings.close_ms,
                     Phase::Query => &mut timings.query_ms,
                     Phase::Encode => &mut timings.encode_ms,
                 };
@@ -148,20 +103,12 @@ pub(super) fn capture<T>(queued: Instant, phase: Phase, work: impl FnOnce() -> T
 
 impl Timings {
     pub(super) fn add(&mut self, other: Self) {
-        self.nonce_path = other.nonce_path.or(self.nonce_path);
         self.auth_ms += other.auth_ms;
         self.credential_ms += other.credential_ms;
         self.signature_ms += other.signature_ms;
         self.nonce_ms += other.nonce_ms;
-        self.nonce_open_ms += other.nonce_open_ms;
-        self.nonce_sql_ms += other.nonce_sql_ms;
-        self.nonce_commit_ms += other.nonce_commit_ms;
-        self.nonce_close_ms += other.nonce_close_ms;
-        self.open_ms += other.open_ms;
-        self.schema_ms += other.schema_ms;
         self.handler_ms += other.handler_ms;
         self.catalog_ms += other.catalog_ms;
-        self.close_ms += other.close_ms;
         self.query_ms += other.query_ms;
         self.encode_ms += other.encode_ms;
         self.queue_ms += other.queue_ms;

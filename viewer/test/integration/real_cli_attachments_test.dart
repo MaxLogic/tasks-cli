@@ -1,6 +1,6 @@
 import '../support/fixture_directory.dart';
 
-// Real local CLI boundary. Every process receives an isolated data root.
+// Signed CLI and hosted authority. Every process receives an isolated data root.
 // Clipboard cases require a separate test-hooks binary and never use the desktop.
 import 'dart:async';
 import 'dart:convert';
@@ -23,6 +23,8 @@ import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
 
 import '../support/viewer_test_support.dart' as support;
+
+import 'hosted_fixture.dart';
 
 const cli = String.fromEnvironment('TASKS_VIEWER_TEST_CLI');
 const clipboardCli = String.fromEnvironment('TASKS_VIEWER_TEST_CLIPBOARD_CLI');
@@ -244,7 +246,7 @@ void main() {
       final h = (await tester.runAsync(Harness.start))!;
       final info = (await tester.runAsync(h.client.probe))!;
       expect(info.supportsAttachments, isTrue);
-      expect(info.isRemote, isFalse);
+      expect(info.isRemote, isTrue);
       expect(info.attachmentLimits['original_bytes'], 268435456);
       tester.view.physicalSize = const Size(1600, 900);
       tester.view.devicePixelRatio = 1;
@@ -665,6 +667,8 @@ class Harness {
         ? (Directory('${root.path}/clipboard')..createSync())
         : null;
     final store = '${root.path}/store';
+    final hosted = await HostedFixture.start(client: store);
+    addTearDown(hosted.close);
     final projectRoot = Directory('${root.path}/project')..createSync();
     final init = await run(executable, [
       '--data-root',

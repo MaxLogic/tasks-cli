@@ -4,8 +4,8 @@
 use super::{bad, check_route, integer, tasks::Task, Result, Write};
 use crate::{
     attachment::{
-        db::{quota_error, BorrowedPreparedItem},
         frame::UploadMetadata,
+        prepare::{quota_error, BorrowedPreparedItem},
         Limits,
     },
     model::{AddedAttachment, AttachmentRecord, AttachmentSummary, AttachmentWriteState},
@@ -183,7 +183,7 @@ impl Write<'_, '_> {
             blob_ids.push(blob_id);
         }
         let limits = Limits {
-            project_stored_bytes: crate::attachment::db::project_quota(&Limits::PRODUCTION)?,
+            project_stored_bytes: crate::attachment::prepare::project_quota(&Limits::PRODUCTION)?,
             ..Limits::PRODUCTION
         };
         check_quota(&task.retained, usage as u64, new_bytes, &limits)?;

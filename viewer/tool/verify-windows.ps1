@@ -9,7 +9,8 @@ run the Flutter gates and exercise the packaged release, keeping Flutter
 test-build evidence apart from packaged-release evidence and failing on a
 missing prerequisite.
 
-The release UIA gate opens one window against a synthetic store. It sends no
+Set TASKS_TEST_PG_CONFIG to a dedicated PostgreSQL 19 test connection file.
+The release UIA gate opens one window against a synthetic authority. It sends no
 keyboard or pointer input, does not drive NVDA, and does not access the real
 clipboard:
 
@@ -17,12 +18,12 @@ clipboard:
   2. builds the matching `tasks.exe` from the current source and hashes it.
      Every CLI build goes to `target/verify-cli`, never `target/release`,
      because the installed `tasks` command links to `target/release`;
-  3. seeds one throwaway CLI store in a unique temporary root outside the
+  3. seeds a temporary PostgreSQL schema and enrolled client in a unique temporary root outside the
      repository (two projects, every status and priority, labels, dependencies,
      Unicode text, a literal `%_` search case and one done row) and writes
      `fixture.json` beside it;
   4. runs `dart format`, `flutter analyze` and the full `flutter test` suite
-     with the fixture passed through `--dart-define`;
+     with one temporary authority at a time;
   5. runs the end-to-end viewer cases that drive the real widgets over that
      real store (`test/integration/viewer_e2e_headless_test.dart`);
   6. builds isolated test-hooks CLI/server binaries and a plain server; passes
@@ -102,6 +103,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tool-paths.ps1')
+. (Join-Path $PSScriptRoot 'hosted-fixture.ps1')
 
 function Write-VerifyMessage {
     <#
@@ -612,6 +614,32 @@ function Initialize-ViewerVerifyFixture {
         throw "The fixture root '$FixtureRoot' already exists; pass a new -FixtureRoot."
     }
 
+    $helper = Join-Path (Split-Path -Parent $CliExecutable) 'tasks-test-fixture.exe'
+    $parent = Split-Path -Parent $FixtureRoot
+    $null = New-Item -ItemType Directory -Force -Path $parent
+    $authority = Open-HostedTestFixture -Executable $helper -Arguments @('--data-root', $FixtureRoot) `
+        -WorkingDirectory $parent -TimeoutSeconds $CommandTimeoutSeconds
+    try {
+        $fixture = Initialize-ViewerProjectData @PSBoundParameters
+        $fixture | Add-Member -NotePropertyName Authority -NotePropertyValue $authority
+        return $fixture
+    }
+    catch {
+        Close-HostedTestFixture -Fixture $authority
+        throw
+    }
+}
+
+function Initialize-ViewerProjectData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FixtureRoot,
+        [Parameter(Mandatory)][string]$CliExecutable,
+        [Parameter(Mandatory)][int]$Seed,
+        [int]$AlphaTaskCount = 28,
+        [int]$BetaTaskCount = 4,
+        [Parameter(Mandatory)][int]$CommandTimeoutSeconds
+    )
     $alphaDirectory = Join-Path $FixtureRoot 'projects/alpha'
     $betaDirectory = Join-Path $FixtureRoot 'projects/beta'
     $bodyDirectory = Join-Path $FixtureRoot 'bodies'
@@ -1092,15 +1120,17 @@ function Invoke-VerifyWindows {
     $hookTargetDir = Assert-ToolOutputPath -Path "$cliTargetDir-test-hooks"
     $hookCli = Join-Path $hookTargetDir 'release/tasks.exe'
     $hookServer = Join-Path $hookTargetDir 'release/tasks-server.exe'
+    $fixtureHelper = Join-Path $hookTargetDir 'release/tasks-test-fixture.exe'
     $plainServer = Join-Path $cliTargetDir 'release/tasks-server.exe'
-    $hookBuildArgs = @('build', '--release', '--locked', '--bin', 'tasks', '--bin', 'tasks-server', '--features', 'server,test-hooks', '--target-dir', $hookTargetDir)
+    $hookBuildArgs = @('build', '--release', '--locked', '--bin', 'tasks', '--bin', 'tasks-server', '--bin', 'tasks-test-fixture', '--features', 'server,test-hooks', '--target-dir', $hookTargetDir)
     $plainBuildCommand = "cargo $($plainBuildArgs -join ' ')"
     $hookBuildCommand = "cargo $($hookBuildArgs -join ' ')"
-    $cliDefine = "TASKS_VIEWER_TEST_CLI=$hookCli"
+    $cliDefine = "TASKS_VIEWER_TEST_CLI=$CliExecutable"
     $integrationDefines = @(
         "--dart-define=TASKS_VIEWER_TEST_HOOK_CLI=$hookCli",
         "--dart-define=TASKS_VIEWER_TEST_CLIPBOARD_CLI=$hookCli",
-        "--dart-define=TASKS_VIEWER_TEST_SERVER=$hookServer",
+        "--dart-define=TASKS_VIEWER_TEST_SERVER=$plainServer",
+        "--dart-define=TASKS_VIEWER_TEST_FIXTURE=$fixtureHelper",
         "--dart-define=TASKS_VIEWER_TEST_HOOK_SERVER=$hookServer"
     )
     if ([string]::IsNullOrWhiteSpace($PackageToolPath)) {
@@ -1183,7 +1213,7 @@ function Invoke-VerifyWindows {
 
         foreach ($build in @(
                 @{ Arguments = $serverBuildArgs; Log = '01-cargo-build-server.txt'; Files = @($plainServer) }
-                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer) }
+                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer, $fixtureHelper) }
             )) {
             $command = "cargo $($build.Arguments -join ' ')"
             Write-VerifyMessage -Message "verify: $command"
@@ -1198,12 +1228,6 @@ function Invoke-VerifyWindows {
                 if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
                     throw "The integration build did not produce '$file'."
                 }
-            }
-        }
-        $hookedCliText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($hookCli))
-        foreach ($hook in @('TASKS_PRECOMMIT_READY_FILE', 'TASKS_HOLD_PRECOMMIT_MS')) {
-            if (-not $hookedCliText.Contains($hook, [System.StringComparison]::Ordinal)) {
-                throw "The test-hooks build at '$hookCli' still has no $hook string."
             }
         }
         Write-VerifyMessage -Message "verify: seeding the throwaway store in '$fixtureResolved'"
@@ -1268,14 +1292,32 @@ function Invoke-VerifyWindows {
             -Command 'flutter analyze --no-pub --fatal-infos' -Log $analyzeLog
 
         $fixtureDefine = "TASKS_VIEWER_E2E_FIXTURE=$($fixture.ManifestPath)"
+        if ($IncludeWindowedIntegration) {
+            Write-VerifyMessage -Message 'verify: windowed integration_test/viewer_test.dart -d windows (this opens a real window)'
+            $windowedResult = Invoke-FlutterCommand -Launcher $launcher `
+                -Arguments @('test', 'integration_test/viewer_test.dart', '-d', 'windows', '--reporter', 'expanded', "--dart-define=$fixtureDefine") `
+                -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
+            $windowedLog = Write-GateLog -EvidenceRoot $evidence -Name '12-windowed-integration.txt' `
+                -Text (Format-GateLog -Command "flutter test integration_test/viewer_test.dart -d windows --reporter expanded --dart-define=$fixtureDefine" -Result $windowedResult)
+            $windowedCounts = Get-FlutterTestCount -Text ($windowedResult.StdOut + "`n" + $windowedResult.StdErr)
+            if ($windowedResult.TimedOut -or $windowedResult.ExitCode -ne 0 -or $windowedCounts.Failed -gt 0 -or -not $windowedCounts.Succeeded) {
+                $windowedStatus = 'failed'
+                throw "The windowed integration run failed (+$($windowedCounts.Passed) ~$($windowedCounts.Skipped) -$($windowedCounts.Failed), exit $($windowedResult.ExitCode)); see $windowedLog"
+            }
+            $windowedStatus = 'passed'
+            Add-VerifyGate -Gates $gates -Id 'G12' -Name 'windowed integration (opt-in)' -Status 'passed' `
+                -Command "flutter test integration_test/viewer_test.dart -d windows --dart-define=$fixtureDefine" -Log $windowedLog `
+                -Detail "passed $($windowedCounts.Passed), skipped $($windowedCounts.Skipped); this gate opens a real window and is never part of the default run"
+        }
+        Close-HostedTestFixture -Fixture $fixture.Authority
         $goldenDefine = "TASKS_VIEWER_GOLDEN_BASELINE=$GoldenBaseline"
         $fullJsonReport = Join-Path $evidence '05-flutter-test-events.json'
-        Write-VerifyMessage -Message 'verify: flutter test (full suite against isolated fixture binaries)'
+        Write-VerifyMessage -Message 'verify: flutter test (unit and integration suites, with the seeded viewer cases in G08)'
         $fullResult = Invoke-FlutterCommand -Launcher $launcher `
-            -Arguments (@('test', '--reporter', 'expanded', '--file-reporter', "json:$fullJsonReport", "--dart-define=$fixtureDefine", "--dart-define=$cliDefine", "--dart-define=$goldenDefine") + $integrationDefines) `
+            -Arguments (@('test', '--concurrency=1', '--exclude-tags=seededViewer', '--reporter', 'expanded', '--file-reporter', "json:$fullJsonReport", "--dart-define=$cliDefine", "--dart-define=$goldenDefine") + $integrationDefines) `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
         $fullLog = Write-GateLog -EvidenceRoot $evidence -Name '05-flutter-test-full.txt' `
-            -Text (Format-GateLog -Command "flutter test --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$fixtureDefine --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Result $fullResult)
+            -Text (Format-GateLog -Command "flutter test --concurrency=1 --exclude-tags=seededViewer --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Result $fullResult)
         $fullCounts = Get-FlutterTestCount -Text ($fullResult.StdOut + "`n" + $fullResult.StdErr)
         if ($fullResult.TimedOut) {
             throw "The full Flutter suite did not finish within $GateTimeoutSeconds s; see $fullLog"
@@ -1286,8 +1328,8 @@ function Invoke-VerifyWindows {
         $consoleWindowProof = Assert-FlutterSkippedTest -ReportPath $fullJsonReport `
             -SkippedCount $fullCounts.Skipped -HasConsoleWindow $hasConsoleWindow
         $fullDetail = "passed $($fullCounts.Passed); skipped $($fullCounts.Skipped); named skip report: $fullJsonReport"
-        Add-VerifyGate -Gates $gates -Id 'G05' -Name 'flutter test (full suite)' -Status 'passed' `
-            -Command "flutter test --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$fixtureDefine --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Log $fullLog `
+        Add-VerifyGate -Gates $gates -Id 'G05' -Name 'flutter test (seeded viewer cases run separately in G08)' -Status 'passed' `
+            -Command "flutter test --concurrency=1 --exclude-tags=seededViewer --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Log $fullLog `
             -Detail "$fullDetail; golden_baseline: $GoldenBaseline; console_window_proof: $consoleWindowProof"
 
         Write-VerifyMessage -Message 'verify: the acknowledgement-loss case with the test-hooks CLI'
@@ -1339,6 +1381,7 @@ function Invoke-VerifyWindows {
             -Command "flutter test test/integration/viewer_e2e_headless_test.dart --dart-define=$e2eDefine" -Log $e2eLog `
             -Detail "passed $($e2eCounts.Passed), skipped 0, on a freshly seeded store"
 
+        Close-HostedTestFixture -Fixture $e2eFixture.Authority
         Write-VerifyMessage -Message 'verify: flutter build windows --release'
         $windowsBuild = Invoke-FlutterCommand -Launcher $launcher -Arguments @('build', 'windows', '--release') `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
@@ -1474,26 +1517,16 @@ function Invoke-VerifyWindows {
                 -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes; project region and Settings exposed; app.so sha256 $($uiaProof.AppSha256)"
         }
 
-        if ($IncludeWindowedIntegration) {
-            Write-VerifyMessage -Message 'verify: windowed integration_test/viewer_test.dart -d windows (this opens a real window)'
-            $windowedResult = Invoke-FlutterCommand -Launcher $launcher `
-                -Arguments @('test', 'integration_test/viewer_test.dart', '-d', 'windows', '--reporter', 'expanded', "--dart-define=$fixtureDefine") `
-                -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
-            $windowedLog = Write-GateLog -EvidenceRoot $evidence -Name '12-windowed-integration.txt' `
-                -Text (Format-GateLog -Command "flutter test integration_test/viewer_test.dart -d windows --reporter expanded --dart-define=$fixtureDefine" -Result $windowedResult)
-            $windowedCounts = Get-FlutterTestCount -Text ($windowedResult.StdOut + "`n" + $windowedResult.StdErr)
-            if ($windowedResult.TimedOut -or $windowedResult.ExitCode -ne 0 -or $windowedCounts.Failed -gt 0 -or -not $windowedCounts.Succeeded) {
-                $windowedStatus = 'failed'
-                throw "The windowed integration run failed (+$($windowedCounts.Passed) ~$($windowedCounts.Skipped) -$($windowedCounts.Failed), exit $($windowedResult.ExitCode)); see $windowedLog"
-            }
-            $windowedStatus = 'passed'
-            Add-VerifyGate -Gates $gates -Id 'G12' -Name 'windowed integration (opt-in)' -Status 'passed' `
-                -Command "flutter test integration_test/viewer_test.dart -d windows --dart-define=$fixtureDefine" -Log $windowedLog `
-                -Detail "passed $($windowedCounts.Passed), skipped $($windowedCounts.Skipped); this gate opens a real window and is never part of the default run"
-        }
     }
     catch {
         $failure = $_.Exception.Message
+    }
+
+    foreach ($seeded in @($fixture, $e2eFixture, $uiaFixture)) {
+        if ($null -ne $seeded) {
+            try { Close-HostedTestFixture -Fixture $seeded.Authority }
+            catch { $findings.Add("PostgreSQL fixture shutdown failed. $($_.Exception.Message)") }
+        }
     }
 
     foreach ($rootEntry in @(

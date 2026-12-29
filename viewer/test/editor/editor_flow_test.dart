@@ -1402,7 +1402,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.text('Change the task store and lose the changes to this task?'),
+        find.text('Switch client profiles and lose the changes to this task?'),
         findsOneWidget,
       );
 

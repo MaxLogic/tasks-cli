@@ -1,12 +1,13 @@
+#![cfg(feature = "server")]
 mod support;
+use support::remote_fixture::{ok, run};
 use tasks_cli::model::Attribution;
-use tasks_cli::store::{create_project_db, Store};
 use uuid::Uuid;
 
 fn mutation(viewer: bool) -> Attribution {
     let root = tempfile::tempdir().unwrap();
     let project = Uuid::new_v4();
-    create_project_db(root.path(), &project).unwrap();
+    let _host = support::hosted::Host::new(root.path(), project);
     let body = root.path().join("body.md");
     std::fs::write(&body, "audit body").unwrap();
     let mut command = support::process::command(env!("CARGO_BIN_EXE_tasks"));
@@ -16,6 +17,8 @@ fn mutation(viewer: bool) -> Attribution {
             root.path().to_str().unwrap(),
             "--project",
             &project.to_string(),
+            "--format",
+            "json",
             "create",
             "--title",
             "automatic",
@@ -42,15 +45,16 @@ fn mutation(viewer: bool) -> Attribution {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut store = Store::open_readonly(root.path(), &project.to_string()).unwrap();
-    store
-        .history(1, None, 10, None)
-        .unwrap()
-        .0
-        .items
-        .remove(0)
-        .attribution
-        .unwrap()
+    attribution(root.path(), project, output)
+}
+
+fn attribution(root: &std::path::Path, project: Uuid, output: std::process::Output) -> Attribution {
+    let task = ok(output)["data"]["id"].as_u64().unwrap().to_string();
+    let history = ok(run(
+        root,
+        &["--project", &project.to_string(), "history", &task],
+    ));
+    serde_json::from_value(history["data"]["items"][0]["attribution"].clone()).unwrap()
 }
 
 fn context_mutation(
@@ -68,6 +72,8 @@ fn context_mutation(
             root.to_str().unwrap(),
             "--project",
             &project.to_string(),
+            "--format",
+            "json",
             "create",
             "--title",
             "hooked",
@@ -94,23 +100,15 @@ fn context_mutation(
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let store = Store::open_readonly(root, &project.to_string()).unwrap();
-    let json: String = store
-        .conn
-        .query_row(
-            "SELECT attribution_json FROM events ORDER BY event_id DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    serde_json::from_str(&json).unwrap()
+    attribution(root, project, output)
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn concurrent_session_and_agent_hooks_keep_context_separate_and_refresh_model() {
     let root = tempfile::tempdir().unwrap();
     let project = Uuid::new_v4();
-    create_project_db(root.path(), &project).unwrap();
+    let _host = support::hosted::Host::new(root.path(), project);
     let client = root.path().join("client");
     std::thread::scope(|scope| {
         for (session, name) in [("session-a", "Alpha"), ("session-b", "Beta")] {
@@ -157,11 +155,12 @@ fn concurrent_session_and_agent_hooks_keep_context_separate_and_refresh_model() 
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn stale_wrong_and_oversized_hook_records_do_not_relabel_an_invocation() {
     use tasks_cli::attribution::{context_path, write_hook, HookContext};
     let root = tempfile::tempdir().unwrap();
     let project = Uuid::new_v4();
-    create_project_db(root.path(), &project).unwrap();
+    let _host = support::hosted::Host::new(root.path(), project);
     let client = root.path().join("client");
     let path = write_hook(
         &client,
@@ -239,6 +238,7 @@ fn hook_command_is_silent_and_claude_env_publication_is_append_only() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn ordinary_mutation_collects_os_account_machine_and_codex_session() {
     let context = mutation(false);
     assert!(context.machine_name.is_some());
@@ -251,6 +251,7 @@ fn ordinary_mutation_collects_os_account_machine_and_codex_session() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn viewer_origin_clears_inherited_ai_session_and_model() {
     let context = mutation(true);
     assert_eq!(context.harness, "viewer");
@@ -261,12 +262,13 @@ fn viewer_origin_clears_inherited_ai_session_and_model() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn windows_hook_context_with_a_shared_acl_is_ignored() {
     use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
     use windows_permissions::{wrappers, LocalBox, SecurityDescriptor};
     let root = tempfile::tempdir().unwrap();
     let project = Uuid::new_v4();
-    create_project_db(root.path(), &project).unwrap();
+    let _host = support::hosted::Host::new(root.path(), project);
     let client = root.path().join("client");
     let path = tasks_cli::attribution::write_hook(
         &client,

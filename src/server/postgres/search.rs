@@ -4,7 +4,7 @@ use super::{
     reads::{integer, summary, SUBSTRING, SUMMARY},
     Result,
 };
-use crate::{output::CommandPayload, store::validate_limit, AppError};
+use crate::{output::CommandPayload, server::postgres::validation::validate_limit, AppError};
 use postgres::{types::Type, Client};
 
 const RANKED: &str = r#"

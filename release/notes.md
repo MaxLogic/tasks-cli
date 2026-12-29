@@ -1,10 +1,12 @@
 # tasks-cli 0.2.0
 
-Adds task attachments across the CLI, the server and the Windows viewer.
+The server now uses PostgreSQL 19 for all task data, history, attachments
+and search. Windows, Linux and WSL clients connect over HTTPS.
 
-- Attach files and clipboard captures to tasks, then get or detach them. This
-  works locally, through the Linux CLI's delegation to `tasks.exe`, and against
-  a configured remote server with signed binary transfer.
+- Attach files and clipboard captures to tasks, retrieve them or detach
+  them. Transfers are signed.
+- Ranked search gives titles more weight. Token boundaries and result order
+  may change. Literal substring search remains available.
 - The viewer adds an Attachments tab with previews, paste, double-click to
   open and batch detach. It also adds button icons with visible keyboard focus,
   accessible transition animations, and steadier selection, status-bar and
@@ -14,13 +16,17 @@ Adds task attachments across the CLI, the server and the Windows viewer.
   you turn it on; the viewer asks before sending a report.
 - The CLI ends quietly when the program reading its output closes the pipe.
 
-Upgrade notes:
+## Upgrade
 
-- Attachments need project schema 9. Run `tasks migrate` on each existing
-  backlog. It creates and verifies a backup before it upgrades.
-- Remote access now uses protocol 2. Upgrade the server and every client
-  together; a mismatched pair reports `client_upgrade_required` or
-  `server_upgrade_required`.
+- Back up PostgreSQL and test a restore. Stop the service and run
+  `tasks-server admin migrate` with the existing `TASKS_PG_CONFIG` before
+  starting this server. Follow the [upgrade instructions](https://github.com/MaxLogic/tasks-cli/blob/main/docs/postgresql.md).
+- Remove the old server `--data-root` arguments. The server requires no
+  writable project directory. Standalone commands and conversion tools have
+  been retired. Enroll each client installation separately.
+- Retain existing client profiles and keys. Resolve pending writes using
+  the original request IDs. Check the server and client protocol versions
+  if either reports `client_upgrade_required` or `server_upgrade_required`.
 
 Download the archive for your platform and `SHA256SUMS.txt`. Each archive
 includes a quickstart, license and dependency notices. The Linux CLI is built

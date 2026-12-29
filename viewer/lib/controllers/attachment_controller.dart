@@ -152,13 +152,13 @@ class AttachmentController extends ChangeNotifier {
         'Attachment outcome pending. Check pending change ${failure.requestId}.',
       );
     } on ViewerTimeoutFailure {
-      await _unknown();
+      _unknown();
     } on ViewerMalformedResponseFailure {
-      await _unknown();
+      _unknown();
     } on ViewerFailure catch (failure) {
       if (failure is ViewerCliErrorFailure &&
           failure.code == 'unparsed_error') {
-        await _unknown();
+        _unknown();
       } else {
         _outcome(attachmentFailureMessage(failure));
       }
@@ -218,22 +218,13 @@ class AttachmentController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _unknown() async {
-    if (client.usesRemoteReceipts) {
-      _outcome(
-        'Attachment outcome pending. Check pending change ${pendingRequestId ?? ''}.',
-      );
-      return;
-    }
-    try {
-      await refresh();
-    } on ViewerFailure catch (failure) {
-      _outcome(
-        'Attachment outcome unknown; check the list before retrying. ${failure.message}',
-      );
-      return;
-    }
-    _outcome('Attachment outcome unknown; check the list before retrying');
+  void _unknown() {
+    final id = pendingRequestId;
+    _outcome(
+      id == null
+          ? 'Attachment status unavailable. Refresh the task before retrying.'
+          : 'Attachment outcome pending. Check pending change $id.',
+    );
   }
 
   Future<T?> _choose<T>(Future<T> Function() action) async {

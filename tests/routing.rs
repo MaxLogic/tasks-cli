@@ -1,8 +1,10 @@
 mod support;
+#[cfg(feature = "server")]
 use serde_json::Value;
 use std::fs;
-use tasks_cli::registry::{bind_root, resolve_project};
-use tasks_cli::store::{create_project_db, data_root_project_path};
+#[cfg(feature = "server")]
+use support::hosted::{insert_project, Host};
+use tasks_cli::registry::{bind_remote_root, resolve_project};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -14,6 +16,7 @@ fn write_identity(root: &std::path::Path, project: Uuid) {
     .expect("identity");
 }
 
+#[cfg(feature = "server")]
 fn routed_project(
     data_root: &std::path::Path,
     current_dir: &std::path::Path,
@@ -53,7 +56,6 @@ fn routed_project(
 fn setup() -> (TempDir, Uuid) {
     let temp = tempfile::tempdir().expect("temporary directory");
     let project = Uuid::new_v4();
-    create_project_db(temp.path(), &project).expect("database");
     (temp, project)
 }
 
@@ -66,9 +68,8 @@ fn longest_registered_ancestor_and_explicit_precedence() {
     fs::create_dir_all(&child).expect("child");
     fs::create_dir_all(&unrelated).expect("unrelated");
     let child_project = Uuid::new_v4();
-    create_project_db(temp.path(), &child_project).expect("child database");
-    bind_root(temp.path(), &parent, Some(parent_project.to_string())).expect("parent binding");
-    bind_root(temp.path(), &child, Some(child_project.to_string())).expect("child binding");
+    bind_remote_root(temp.path(), &parent, parent_project.to_string()).expect("parent binding");
+    bind_remote_root(temp.path(), &child, child_project.to_string()).expect("child binding");
 
     assert_eq!(
         resolve_project(temp.path(), None, Some(&child)).expect("child route"),
@@ -80,12 +81,15 @@ fn longest_registered_ancestor_and_explicit_precedence() {
         parent_project.to_string()
     );
     assert!(resolve_project(temp.path(), None, Some(&unrelated)).is_err());
-    assert!(!data_root_project_path(temp.path(), &Uuid::new_v4().to_string()).exists());
+    assert!(!unrelated.join(".tasks.json").exists());
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn unknown_cli_directory_fails_without_creating_a_backlog() {
     let (temp, _) = setup();
+    let _host = Host::with_seed(temp.path(), |_| {});
     let unknown = temp.path().join("unknown");
     fs::create_dir_all(&unknown).expect("unknown directory");
     let output = support::process::command(env!("CARGO_BIN_EXE_tasks"))
@@ -115,7 +119,9 @@ fn nearest_project_identity_routes_an_unbound_worktree() {
     );
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn routing_precedence_is_explicit_then_environment_then_identity_then_registry() {
     let data = tempfile::tempdir().expect("data root");
     let workspace = tempfile::tempdir().expect("workspace");
@@ -126,20 +132,18 @@ fn routing_precedence_is_explicit_then_environment_then_identity_then_registry()
     let identity_project = Uuid::new_v4();
     let environment_project = Uuid::new_v4();
     let explicit_project = Uuid::new_v4();
-    for project in [
-        registry_project,
-        identity_project,
-        environment_project,
-        explicit_project,
-    ] {
-        create_project_db(data.path(), &project).expect("project database");
-    }
-    bind_root(
-        data.path(),
-        workspace.path(),
-        Some(registry_project.to_string()),
-    )
-    .expect("registry binding");
+    let _host = Host::with_seed(data.path(), |db| {
+        for project in [
+            registry_project,
+            identity_project,
+            environment_project,
+            explicit_project,
+        ] {
+            insert_project(db, project, None, "Project");
+        }
+    });
+    bind_remote_root(data.path(), workspace.path(), registry_project.to_string())
+        .expect("registry binding");
     write_identity(workspace.path(), identity_project);
 
     assert_eq!(
@@ -226,9 +230,12 @@ fn version_flag_identifies_the_binary() {
     );
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn init_can_write_an_identity_and_route_with_it() {
-    let data = tempfile::tempdir().expect("data root");
+    let fixture = support::remote_fixture::Fixture::new();
+    let data = &fixture.clients[0];
     let workspace = tempfile::tempdir().expect("workspace");
     let project = Uuid::new_v4();
 
@@ -237,7 +244,7 @@ fn init_can_write_an_identity_and_route_with_it() {
             "--format",
             "json",
             "--data-root",
-            data.path().to_str().expect("UTF-8 data root"),
+            data.as_path().to_str().expect("UTF-8 data root"),
             "--project",
             &project.to_string(),
             "init",
@@ -260,7 +267,7 @@ fn init_can_write_an_identity_and_route_with_it() {
         format!("{{\"project_id\":\"{project}\"}}\n")
     );
     assert_eq!(
-        routed_project(data.path(), workspace.path(), None, None),
+        routed_project(data.as_path(), workspace.path(), None, None),
         project.to_string()
     );
 
@@ -270,13 +277,13 @@ fn init_can_write_an_identity_and_route_with_it() {
         existing_identity.as_bytes(),
     )
     .expect("replace identity formatting");
-    let second_data = tempfile::tempdir().expect("second data root");
+    let second_data = &fixture.clients[1];
     let rerun = support::process::command(env!("CARGO_BIN_EXE_tasks"))
         .args([
             "--format",
             "json",
             "--data-root",
-            second_data.path().to_str().expect("UTF-8 data root"),
+            second_data.as_path().to_str().expect("UTF-8 data root"),
             "init",
             "--root",
             workspace.path().to_str().expect("UTF-8 workspace"),
@@ -298,10 +305,13 @@ fn init_can_write_an_identity_and_route_with_it() {
     );
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn init_refuses_a_conflicting_identity_before_initializing() {
     let data = tempfile::tempdir().expect("data root");
     let workspace = tempfile::tempdir().expect("workspace");
+    let _host = Host::with_seed(data.path(), |_| {});
     let existing = Uuid::new_v4();
     let requested = Uuid::new_v4();
     write_identity(workspace.path(), existing);
@@ -322,7 +332,7 @@ fn init_refuses_a_conflicting_identity_before_initializing() {
         .expect("tasks executable");
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("already selects project"),
+        String::from_utf8_lossy(&output.stderr).contains("already selects another project"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

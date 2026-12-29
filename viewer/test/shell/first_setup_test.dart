@@ -38,7 +38,7 @@ void main() {
 
     expect(find.text('Set up Tasks Viewer'), findsOneWidget);
     expect(
-      find.textContaining('The data root contains the project registry'),
+      find.textContaining('Choose the folder containing client.toml'),
       findsOneWidget,
     );
     expect(find.text('Save and continue (Ctrl+S)'), findsOneWidget);

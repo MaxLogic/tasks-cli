@@ -166,7 +166,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     }
     if (widget.firstSetup && dataRoot.isEmpty) {
       _fail(
-        'Choose the standard task store or enter its full path.',
+        'Choose the default profile folder or enter a full path.',
         _dataRootNode,
       );
       return;
@@ -469,11 +469,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         children: <Widget>[
                           if (widget.firstSetup) ...<Widget>[
                             const Text(
-                              'The data root contains the project registry and '
-                              'project databases. It is not one project folder. '
-                              'The Tasks CLI path points to the matching '
-                              'tasks.exe. The viewer reads an existing store and '
-                              'never creates or migrates one.',
+                              'Choose the folder containing client.toml for '
+                              'your enrolled Tasks CLI. Use the tasks.exe '
+                              'from this viewer release. If you have no '
+                              'profile yet, ask your server administrator '
+                              'to enroll this computer.',
                             ),
                             const SizedBox(height: 16),
                           ],
@@ -519,9 +519,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 _dataRoot.text.isEmpty,
                             decoration: const InputDecoration(
                               labelText: 'Data root (Alt+D)',
-                              helperText:
-                                  'Folder containing registry.json and the '
-                                  'project database files.',
+                              helperText: 'Folder containing the enrolled client.toml profile.',
                               border: OutlineInputBorder(),
                             ),
                           ),
@@ -531,7 +529,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               onPressed: _useStandardDataRoot,
                               icon: const Icon(ViewerIcons.taskStore),
                               label: const Text(
-                                'Use standard task store (Alt+O)',
+                                'Use default profile folder (Alt+O)',
                               ),
                             ),
                           ),

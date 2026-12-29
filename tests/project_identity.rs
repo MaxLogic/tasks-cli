@@ -1,11 +1,12 @@
+#![cfg(feature = "server")]
 mod support;
 
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Output;
+use support::hosted::{insert_project, Host};
 use tasks_cli::registry::write_project_identity;
-use tasks_cli::store::create_project_db;
 use uuid::Uuid;
 
 fn identity(project: Uuid) -> String {
@@ -66,11 +67,12 @@ fn file_link(target: &Path, link: &Path) -> bool {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn relative_and_private_identity_links_route_from_root_and_descendants() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let project = Uuid::new_v4();
-    create_project_db(&data, &project).unwrap();
+    let _host = Host::new(&data, project);
     for relative in ["identity.json", ".private/.tasks.json"] {
         let root = temp.path().join(if relative.starts_with('.') {
             "overlay"
@@ -90,6 +92,7 @@ fn relative_and_private_identity_links_route_from_root_and_descendants() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn dangling_identity_link_fails_closed_for_routing_and_init_without_write_through() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -97,7 +100,7 @@ fn dangling_identity_link_fails_closed_for_routing_and_init_without_write_throug
     let child = parent.join("child");
     fs::create_dir_all(&child).unwrap();
     let project = Uuid::new_v4();
-    create_project_db(&data, &project).unwrap();
+    let _host = Host::new(&data, project);
     fs::write(parent.join(".tasks.json"), identity(project)).unwrap();
     let link = child.join(".tasks.json");
     let target = child.join("missing.json");
@@ -136,12 +139,13 @@ fn dangling_identity_link_fails_closed_for_routing_and_init_without_write_throug
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn identity_link_chain_routes_and_dangling_chain_fails_closed() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let parent = temp.path().join("parent");
     let project = Uuid::new_v4();
-    create_project_db(&data, &project).unwrap();
+    let _host = Host::new(&data, project);
     fs::create_dir_all(&parent).unwrap();
     fs::write(parent.join(".tasks.json"), identity(Uuid::new_v4())).unwrap();
     for absolute in [false, true] {
@@ -189,9 +193,11 @@ fn identity_link_chain_routes_and_dangling_chain_fails_closed() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn linked_identity_targets_keep_regular_file_validation() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let _host = Host::with_seed(&data, |_| {});
     let root = temp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     let target = root.join("target.json");
@@ -232,9 +238,11 @@ fn linked_identity_targets_keep_regular_file_validation() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn directory_identity_and_directory_link_are_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let _host = Host::with_seed(&data, |_| {});
     let root = temp.path().join("root");
     fs::create_dir_all(root.join(".tasks.json")).unwrap();
     let direct = run(&data, &root, &["list"]);
@@ -255,9 +263,11 @@ fn directory_identity_and_directory_link_are_rejected() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn init_and_write_preserve_matching_identity_link_and_refuse_conflicts() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let _host = Host::with_seed(&data, |_| {});
     let root = temp.path().join("root");
     fs::create_dir_all(root.join(".private")).unwrap();
     let project = Uuid::new_v4();
@@ -306,6 +316,7 @@ fn init_and_write_preserve_matching_identity_link_and_refuse_conflicts() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn monorepo_nearest_identity_routes_and_invalid_nearer_identity_fails_closed() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -318,9 +329,11 @@ fn monorepo_nearest_identity_routes_and_invalid_nearer_identity_fails_closed() {
     fs::create_dir(app.join(".git")).unwrap();
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
-    for project in [a, b] {
-        create_project_db(&data, &project).unwrap();
-    }
+    let _host = Host::with_seed(&data, |db| {
+        for project in [a, b] {
+            insert_project(db, project, None, "Project");
+        }
+    });
     fs::write(root.join(".tasks.json"), identity(a)).unwrap();
     fs::write(app.join(".tasks.json"), identity(b)).unwrap();
     for (cwd, expected) in [
@@ -338,9 +351,11 @@ fn monorepo_nearest_identity_routes_and_invalid_nearer_identity_fails_closed() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn init_subproject_preserves_parent_and_supports_nested_overlay_identity() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let _host = Host::with_seed(&data, |_| {});
     let root = temp.path().join("repo");
     let app = root.join("sub/app");
     fs::create_dir_all(app.join("src")).unwrap();
@@ -373,9 +388,11 @@ fn init_subproject_preserves_parent_and_supports_nested_overlay_identity() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn identity_link_to_a_special_file_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let _host = Host::with_seed(&data, |_| {});
     let root = temp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     assert!(file_link(Path::new("/dev/null"), &root.join(".tasks.json")));
@@ -386,6 +403,7 @@ fn identity_link_to_a_special_file_is_rejected() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn windows_junction_identity_is_a_directory_reparse_point_and_is_rejected() {
     use std::os::windows::fs::{FileTypeExt, MetadataExt};
     let temp = tempfile::tempdir().unwrap();
@@ -403,6 +421,7 @@ fn windows_junction_identity_is_a_directory_reparse_point_and_is_rejected() {
     assert!(output.status.success(), "{output:?}");
     let entry = fs::symlink_metadata(&link).unwrap();
     let followed = fs::metadata(&link).unwrap();
+    let _host = Host::with_seed(&temp.path().join("data"), |_| {});
     let routed = run(&temp.path().join("data"), &root, &["list"]);
     fs::remove_dir(&link).expect("remove owned junction itself");
     eprintln!("junction: symlink_metadata is_symlink={} is_dir={} attributes={:#x}; metadata is_symlink={} is_dir={} attributes={:#x}", entry.is_symlink(), entry.is_dir(), entry.file_attributes(), followed.is_symlink(), followed.is_dir(), followed.file_attributes());

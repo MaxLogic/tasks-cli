@@ -914,8 +914,8 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
                   'Counts',
                   stats == null
                       ? 'Unavailable: '
-                            '${item.error?.message ?? 'the project database '
-                                    'could not be read'}'
+                            '${item.error?.message ?? 'project statistics '
+                                    'could not be loaded'}'
                       : '${stats.open} open / ${stats.total} total / '
                             '${stats.blocked} blocked',
                 ),
