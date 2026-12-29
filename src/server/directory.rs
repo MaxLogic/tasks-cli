@@ -361,7 +361,7 @@ pub(super) fn handle(
                 Ok(r) => r,
                 Err(e) => return api::response(Err(e)),
             };
-            tx.commit()?;
+            super::postgres::commit_write(tx);
             Ok(reply)
         }
         _ => api::response(Err(AppError::validation("invalid directory route"))),

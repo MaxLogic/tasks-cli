@@ -81,7 +81,7 @@ fn attachment_log_for_payload(data: &CommandPayload) -> Option<AttachmentLogInfo
     }
 }
 
-fn encode_payload_bytes(
+pub(super) fn encode_payload_bytes(
     project_id: Option<String>,
     id_key: Option<String>,
     data: CommandPayload,
@@ -176,7 +176,7 @@ pub(super) fn missing_guard(
     server: &OwnedServer,
     id: Uuid,
 ) -> Result<Option<crate::storage::ExclusiveLock>, ServiceError> {
-    if catalogued(server, id)? {
+    if server.pg.is_some() || catalogued(server, id)? {
         return Ok(None);
     }
     let lock = crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
@@ -211,9 +211,6 @@ pub(crate) fn context(
     Ok(attribution)
 }
 fn unique_key(server: &OwnedServer, project: Uuid, key: &str) -> Result<(), AppError> {
-    if let Some(pg) = &server.pg {
-        return pg.unique_key(project, key);
-    }
     if let Some(owner) = crate::keys::find_owner(server.data_root(), key)? {
         if owner.project_id != project {
             return Err(AppError::Conflict(format!(
@@ -240,6 +237,10 @@ fn execute_query(
     request: ReadRequest,
 ) -> Result<QueryOutput, AppError> {
     if let Some(pg) = &server.pg {
+        // An unpublished UUID may own refusal receipts. It is never a readable project.
+        if !pg.is_catalogued(project) {
+            return Err(not_found());
+        }
         match request {
             ReadRequest::History {
                 id,
@@ -567,13 +568,13 @@ fn query_in_store(
     })
 }
 
-enum Mutation {
+pub(super) enum Mutation {
     Detach(u64, DetachAttachments),
     Create(CreateTask),
     Update(u64, UpdateTask),
     Rules(SetRules),
     Key(SetKey),
-    ViewerUpdate(ViewerUpdate),
+    ViewerUpdate(crate::viewer::UpdateRequest, Attribution),
     Archive(SetArchive),
 }
 impl Mutation {
@@ -584,7 +585,7 @@ impl Mutation {
             Self::Update(_, v) => &v.attribution,
             Self::Rules(v) => &v.attribution,
             Self::Key(v) => &v.attribution,
-            Self::ViewerUpdate(v) => &v.attribution,
+            Self::ViewerUpdate(_, a) => a,
             Self::Archive(v) => &v.attribution,
         }
     }
@@ -669,8 +670,8 @@ impl Mutation {
                     previous_key: Some(previous_key),
                 }
             }
-            Self::ViewerUpdate(v) => {
-                CommandPayload::ViewerUpdate(crate::viewer::update_in_store(store, v.request)?)
+            Self::ViewerUpdate(v, _) => {
+                CommandPayload::ViewerUpdate(crate::viewer::apply_update(store, v)?)
             }
             Self::Archive(v) => {
                 CommandPayload::ViewerArchive(crate::viewer::ViewerArchivePayload {
@@ -721,24 +722,22 @@ fn create_project(
     };
     let id = identity(auth, method, uri)?;
     let canonical = canonical(bytes)?;
+    if let Some(pg) = &server.pg {
+        let prepared = prepared.and_then(|v| Ok((v.attribution.validated_json()?, v)));
+        return Ok(pg.mutate(
+            project,
+            &id,
+            crate::markdown::sha256(&canonical),
+            true,
+            prepared,
+            |write, v| write.create_project(v, server.server_id()),
+        )?);
+    }
     let _lock = crate::storage::acquire_exclusive_lock(&server.data_root().join("registry.lock"))?;
-    let write_guard = match &server.pg {
-        Some(pg) => Some(pg.write_project(project, true)?),
-        None => None,
-    };
-    let mut store = if let Some(pg) = &server.pg {
-        Store::open_pg_projection_rw(
-            server.data_root(),
-            &project.to_string(),
-            pg.snapshot_epoch(),
-            pg.project_keys(),
-        )?
-    } else {
-        crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
-        Store::open_rw(server.data_root(), &project.to_string())?
-    };
+    crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
+    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
     store.set_attribution(&attribution)?;
-    let result = receipts::execute_hosted(server.pg.as_ref(), store, &id, &canonical, |store| {
+    let result = receipts::execute(store, &id, &canonical, |store| {
         let request = prepared?;
         let key = request
             .project_key
@@ -761,10 +760,7 @@ fn create_project(
         value["catalog_name"] = json!(request.name);
         Ok(value)
     })?;
-    if let (Some(pg), Some(guard)) = (&server.pg, &write_guard) {
-        pg.refresh_project_size(project, guard);
-    }
-    if result.status == 200 && server.pg.is_none() {
+    if result.status == 200 {
         let name = result
             .body
             .get("catalog_name")
@@ -1066,28 +1062,9 @@ pub fn handle(
             // Keep a terminal missing-project refusal under the same UUID, so
             // a later project creation cannot turn its replay into a write.
             let attribution = context(auth, Attribution::default())?;
-            if let Some(pg) = &server.pg {
-                let write_guard = pg.write_project(project, true)?;
-                let store = Store::open_pg_projection_rw(
-                    server.data_root(),
-                    &project.to_string(),
-                    pg.snapshot_epoch(),
-                    pg.project_keys(),
-                )?;
-                let reply = receipts::execute_hosted(
-                    Some(pg),
-                    store,
-                    &identity(auth, method, uri)?,
-                    &canonical(bytes)?,
-                    |_| Err(not_found()),
-                )?;
-                pg.refresh_project_size(project, &write_guard);
-                return Ok(reply);
-            }
             crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
             let store = Store::open_rw(server.data_root(), &project.to_string())?;
-            return Ok(receipts::execute_hosted(
-                None,
+            return Ok(receipts::execute(
                 store,
                 &identity(auth, method, uri)?,
                 &canonical(bytes)?,
@@ -1133,7 +1110,14 @@ pub fn handle(
         },
         ("PUT", 5, "rules") => parse(bytes).map(Mutation::Rules),
         ("PUT", 5, "key") => parse(bytes).map(Mutation::Key),
-        ("PATCH", 6, "viewer") if parts[5] == "update" => parse(bytes).map(Mutation::ViewerUpdate),
+        ("PATCH", 6, "viewer") if parts[5] == "update" => {
+            parse::<ViewerUpdate>(bytes).and_then(|v| {
+                Ok(Mutation::ViewerUpdate(
+                    crate::viewer::update_request(v.request)?,
+                    v.attribution,
+                ))
+            })
+        }
         ("PUT", 5, "archive") => parse(bytes).map(Mutation::Archive),
         _ => return response(Err(AppError::NotFound("unknown API route".into()))),
     };
@@ -1144,6 +1128,21 @@ pub fn handle(
         .transpose();
     let id = identity(auth, method, uri)?;
     let canonical = canonical(bytes)?;
+    if let Some(pg) = &server.pg {
+        let prepared = prepared.and_then(|v| {
+            let attribution =
+                attribution?.ok_or_else(|| AppError::validation("missing mutation attribution"))?;
+            Ok((attribution.validated_json()?, v))
+        });
+        return Ok(pg.mutate(
+            project,
+            &id,
+            crate::markdown::sha256(&canonical),
+            false,
+            prepared,
+            |write, v| write.apply(v),
+        )?);
+    }
     let _key_lock = if parts[4] == "key" {
         Some(crate::storage::acquire_exclusive_lock(
             &server.data_root().join("registry.lock"),
@@ -1151,20 +1150,7 @@ pub fn handle(
     } else {
         None
     };
-    let write_guard = match &server.pg {
-        Some(pg) => Some(pg.write_project(project, false)?),
-        None => None,
-    };
-    let mut store = if let Some(pg) = &server.pg {
-        Store::open_pg_projection_rw(
-            server.data_root(),
-            &project.to_string(),
-            pg.snapshot_epoch(),
-            pg.project_keys(),
-        )?
-    } else {
-        Store::open_rw(server.data_root(), &project.to_string())?
-    };
+    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
     let attribution = match attribution {
         Ok(Some(v)) => {
             store.set_attribution(&v)?;
@@ -1173,13 +1159,10 @@ pub fn handle(
         Ok(None) => Ok(()),
         Err(error) => Err(error),
     };
-    let reply = receipts::execute_hosted(server.pg.as_ref(), store, &id, &canonical, |store| {
+    let reply = receipts::execute(store, &id, &canonical, |store| {
         attribution?;
         prepared?.apply(store, server)
     })?;
-    if let (Some(pg), Some(guard)) = (&server.pg, &write_guard) {
-        pg.refresh_project_size(project, guard);
-    }
     Ok(reply)
 }
 

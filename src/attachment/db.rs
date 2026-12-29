@@ -23,9 +23,9 @@ pub struct PreparedItem {
 /// A validated view into an immutable, digest-verified transport body. The bytes
 /// remain borrowed through COMMIT; only small, recomputed metadata is owned.
 pub(crate) struct BorrowedPreparedItem<'a> {
-    name: String,
+    pub(crate) name: String,
     bytes: &'a [u8],
-    metadata: envelope::Metadata,
+    pub(crate) metadata: envelope::Metadata,
 }
 
 #[cfg(feature = "server")]
@@ -88,46 +88,6 @@ pub fn create_schema(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Lean attachment schema for the process-private PostgreSQL working copy:
-/// `attachment_blobs.envelope` stays empty in SQLite tmpfs (PostgreSQL owns
-/// the durable compressed envelopes and serves downloads directly), and
-/// `task_attachments` omits `REFERENCES events(event_id)` because historical
-/// events live in PostgreSQL. PostgreSQL enforces all strict constraints.
-#[cfg(feature = "server")]
-pub(crate) fn create_pg_projection_schema(conn: &Connection) -> Result<(), AppError> {
-    conn.execute_batch(
-        "CREATE TABLE attachment_blobs(
-            blob_id INTEGER PRIMARY KEY CHECK(blob_id > 0),
-            content_sha256 TEXT NOT NULL UNIQUE
-                CHECK(length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
-            original_size INTEGER NOT NULL CHECK(original_size BETWEEN 0 AND 268435456),
-            codec TEXT NOT NULL CHECK(codec IN ('raw','xz')),
-            stored_size INTEGER NOT NULL CHECK(stored_size BETWEEN 52 AND 20971572),
-            created_ms INTEGER NOT NULL,
-            envelope BLOB NOT NULL DEFAULT x''
-        );
-        CREATE INDEX idx_attachment_blobs_stored_size ON attachment_blobs(stored_size);
-        CREATE TABLE task_attachments(
-            attachment_id INTEGER PRIMARY KEY CHECK(attachment_id > 0),
-            task_id INTEGER NOT NULL REFERENCES tasks(id),
-            blob_id INTEGER NOT NULL REFERENCES attachment_blobs(blob_id),
-            name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 255),
-            kind TEXT NOT NULL CHECK(kind IN ('image','text','binary')),
-            media_type TEXT NOT NULL CHECK(length(media_type) BETWEEN 3 AND 127),
-            added_event_id INTEGER NOT NULL,
-            added_ms INTEGER NOT NULL,
-            detached_event_id INTEGER,
-            detached_ms INTEGER,
-            CHECK((detached_event_id IS NULL) = (detached_ms IS NULL))
-        );
-        CREATE INDEX idx_task_attachments_retained ON task_attachments(task_id, attachment_id)
-            WHERE detached_event_id IS NULL;
-        CREATE INDEX idx_task_attachments_task ON task_attachments(task_id, attachment_id);
-        CREATE INDEX idx_task_attachments_blob ON task_attachments(blob_id);",
-    )?;
-    Ok(())
-}
-
 pub fn validate_schema(conn: &Connection) -> Result<(), AppError> {
     fn definitions(conn: &Connection) -> Result<Vec<(String, String)>, AppError> {
         let mut statement = conn.prepare("SELECT name,sql FROM sqlite_schema WHERE name IN ('attachment_blobs','task_attachments','idx_attachment_blobs_stored_size','idx_task_attachments_retained','idx_task_attachments_task','idx_task_attachments_blob','attachment_blobs_no_update','attachment_blobs_no_delete','task_attachments_no_delete','task_attachments_detach_once','attachment_blobs_no_replace','task_attachments_no_replace') ORDER BY name")?;
@@ -157,7 +117,7 @@ pub fn validate_schema(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-fn quota_error(code: &'static str, message: String) -> AppError {
+pub(crate) fn quota_error(code: &'static str, message: String) -> AppError {
     AppError::Coded {
         code,
         exit: 2,
@@ -456,7 +416,6 @@ pub(crate) fn attach(
     limits: &Limits,
     now: i64,
     attribution: &str,
-    omit_envelope: bool,
 ) -> Result<AttachResult, AppError> {
     let status = task_state(conn, id, expected)?;
     if items.is_empty() {
@@ -562,7 +521,7 @@ pub(crate) fn attach(
     let mut added = Vec::with_capacity(items.len());
     for (item, resolved) in items.iter().zip(&resolved) {
         if !resolved.deduplicated {
-            let envelope_bytes: &[u8] = if omit_envelope { &[] } else { item.bytes };
+            let envelope_bytes: &[u8] = item.bytes;
             conn.execute("INSERT INTO attachment_blobs(blob_id,content_sha256,original_size,codec,stored_size,created_ms,envelope) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![resolved.blob_id,item.metadata.sha256,item.metadata.original_size,item.metadata.codec.as_str(),resolved.stored_size,now,envelope_bytes])?;
         }
         next_id = next_id

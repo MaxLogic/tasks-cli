@@ -197,9 +197,6 @@ impl ServiceState {
     pub fn begin_shutdown(&self) {
         self.draining.store(true, Ordering::SeqCst);
     }
-    pub fn evict_idle_projections(&self) {
-        self.server.evict_idle_projections();
-    }
     pub fn router(&self) -> Router {
         // One authenticated entry point prevents accidental unsigned fallback routes.
         Router::new().fallback(handler).with_state(self.clone())

@@ -546,7 +546,7 @@ fn migrate_serve_restart_and_reconcile() {
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
-fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
+fn direct_pg_reads_writes_and_nonce_lifecycle() {
     let _serial = PG_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -687,7 +687,7 @@ fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
         "direct PG reads must not materialize project SQLite files"
     );
 
-    // 4. Write + upload + download + export on project 0: verify lean SQLite projection.
+    // 4. Write + upload + download + export on project 0: verify native storage.
     exec(&[
         "--project",
         &ids[0],
@@ -757,51 +757,10 @@ fn lean_projection_direct_pg_reads_and_nonce_lifecycle() {
     assert!(exported.contains("updated alpha"));
     assert!(exported.contains("sample.txt"));
 
-    // Inspect the disposable SQLite projection for project 0: zero blob bytes,
-    // zero mutation receipts, zero imports, and only 1 tiny watermark row in events.
-    let sqlite_path = projection_root
-        .join("projects")
-        .join(&ids[0])
-        .join("TASKS.sqlite");
-    let conn = rusqlite::Connection::open_with_flags(
-        &sqlite_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let blob_len: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(length(envelope)), 0) FROM attachment_blobs",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        blob_len, 0,
-        "projection SQLite must not duplicate attachment envelopes"
+    assert!(
+        !projection_root.join("projects").exists(),
+        "no project working copy after mutations"
     );
-    let receipt_count: i64 = conn
-        .query_row("SELECT count(*) FROM mutation_receipts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(
-        receipt_count, 0,
-        "projection SQLite must not store mutation receipts"
-    );
-    let event_count: i64 = conn
-        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(
-        event_count, 1,
-        "projection SQLite must retain only the event watermark"
-    );
-    let event_snap: String = conn
-        .query_row("SELECT snapshot_json FROM events", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(event_snap, "{}");
-    drop(conn);
-
-    // Project 1 was never queried via SQLite, so it still is not materialized.
-    assert!(!projection_root.join("projects").join(&ids[1]).exists());
-
     drop(gateway);
     drop(backend);
     drop(state);
@@ -829,7 +788,7 @@ fn decode_chunked(mut raw: &[u8]) -> Vec<u8> {
 
 #[test]
 #[ignore = "requires TASKS_TEST_PG_CONFIG pointing to a dedicated PostgreSQL 19 development database"]
-fn projection_concurrency_foreign_keys_and_eviction() {
+fn pg_concurrency_foreign_keys_and_pagination() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
 
@@ -942,9 +901,8 @@ fn projection_concurrency_foreign_keys_and_eviction() {
         dep_err.contains("belongs to project") && dep_err.contains(&ids[1]),
         "expected foreign owner in update error, got: {dep_err}"
     );
-    // Rename BET -> GAM, evict idle projections, and verify live key cache reflects GAM.
+    // A rename must affect subsequent foreign-key lookups immediately.
     exec(&["--project", &ids[1], "project-key", "--set", "GAM"]);
-    state.evict_idle_projections();
     assert!(!projection_root.join("projects").join(&ids[1]).exists());
     let renamed_show = run(&client, &["--project", &ids[0], "show", "GAM-001"]);
     assert_eq!(renamed_show.status.code(), Some(3));
@@ -961,7 +919,7 @@ fn projection_concurrency_foreign_keys_and_eviction() {
         "old key BET should no longer match, got: {old_key_err}"
     );
 
-    // --- R3: viewer tasks snapshot token survives projection eviction ---
+    // Pagination survives an unrelated project write.
     let page1_req = temp.path().join("vt_p1.json");
     std::fs::write(&page1_req, r#"{"scope":"all","limit":1,"offset":0}"#).unwrap();
     let p1 = exec(&[
@@ -976,12 +934,7 @@ fn projection_concurrency_foreign_keys_and_eviction() {
     assert_eq!(p1["has_more"], true);
     assert!(!projection_root.join("projects").join(&ids[0]).exists());
 
-    // A change in the working set must not affect native page tokens.
-    state.evict_idle_projections();
-    assert!(
-        !projection_root.join("projects").join(&ids[0]).exists(),
-        "idle projection must be evicted"
-    );
+    exec(&["--project", &ids[1], "project-key", "--set", "DEL"]);
     let page2_req = temp.path().join("vt_p2.json");
     std::fs::write(
         &page2_req,
@@ -1241,7 +1194,7 @@ impl Hosted {
             for entry in std::fs::read_dir(root).unwrap() {
                 assert!(
                     !entry.unwrap().path().join("projects").exists(),
-                    "project reads must not materialize working copies"
+                    "hosted operations must not materialize working copies"
                 );
             }
         }
@@ -1818,4 +1771,587 @@ fn pg19_export() {
     }
     f.assert_all_slots_available();
     drop(stalled);
+}
+
+impl Hosted {
+    fn signed(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Vec<u8>,
+        id: Uuid,
+        kind: &str,
+    ) -> reqwest::blocking::RequestBuilder {
+        let headers = self
+            .signer()
+            .sign_now_with_content_type(&method, &path.parse().unwrap(), &body, Some(id), kind)
+            .unwrap();
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap()
+            .request(method, format!("http://{}{path}", self._backend.address))
+            .headers(headers)
+            .body(body)
+    }
+
+    fn mutation(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: &serde_json::Value,
+        id: Uuid,
+    ) -> reqwest::blocking::RequestBuilder {
+        self.signed(
+            method,
+            path,
+            serde_json::to_vec(body).unwrap(),
+            id,
+            "application/json",
+        )
+    }
+
+    fn scalar(&mut self, sql: &str) -> i64 {
+        self.schema.0.query_one(sql, &[]).unwrap().get(0)
+    }
+}
+
+#[track_caller]
+fn send(request: reqwest::blocking::RequestBuilder, status: u16) -> serde_json::Value {
+    let reply = request.send().unwrap();
+    let code = reply.status().as_u16();
+    let bytes = reply.bytes().unwrap();
+    assert_eq!(code, status, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn race(requests: [reqwest::blocking::RequestBuilder; 2]) -> [reqwest::blocking::Response; 2] {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    requests
+        .map(|request| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                request.send().unwrap()
+            })
+        })
+        .map(|worker| worker.join().unwrap())
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes() {
+    use http::Method;
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|_| {});
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    let create = json!({"title":"first","body":"a\0b","status":"to-verify","labels":["FOO","foo"]});
+    let id = Uuid::new_v4();
+    // Discard the first successful response, as on a lost acknowledgement.
+    assert_eq!(
+        f.mutation(Method::POST, &path, &create, id)
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    let replay = send(f.mutation(Method::POST, &path, &create, id), 200);
+    assert_eq!(replay["receipt"]["request_id"], id.to_string());
+    assert_eq!(replay["output"]["data"]["id"], 1);
+    assert_eq!(replay["output"]["data"]["event_id"], 1);
+    let conflict = send(
+        f.mutation(Method::POST, &path, &json!({"title":"other","body":""}), id),
+        409,
+    );
+    assert_eq!(conflict["error"]["code"], "idempotency_conflict");
+    assert!(conflict.get("receipt").is_none());
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 1);
+    assert_eq!(f.scalar("SELECT count(*) FROM mutation_receipts"), 1);
+    let second = send(
+        f.mutation(
+            Method::POST,
+            &path,
+            &json!({"title":"second","body":"","deps":["ALP-001"]}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    assert_eq!(second["output"]["data"]["id"], 2);
+    let first_path = format!("{path}/1");
+    let cycle =
+        json!({"task_ref":"ALP-001","expect_version":1,"changes":{"title":"not saved","deps":[2]}});
+    let rejected = Uuid::new_v4();
+    let refusal = send(
+        f.mutation(Method::PATCH, &first_path, &cycle, rejected),
+        400,
+    );
+    assert!(refusal["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("cycle"));
+    assert_eq!(f.exec(&["show", "1"])["body"], "a\0b");
+    let blocked = send(
+        f.mutation(
+            Method::PATCH,
+            &format!("{path}/2"),
+            &json!({"task_ref":"2","expect_version":1,
+        "changes":{"status":"done"}}),
+            Uuid::new_v4(),
+        ),
+        400,
+    );
+    assert!(blocked["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("to-verify"));
+    let update = json!({"task_ref":"1","expect_version":1,"changes":{"title":"changed","add_labels":["bar"],"status":"done"}});
+    let edit = Uuid::new_v4();
+    let applied = send(f.mutation(Method::PATCH, &first_path, &update, edit), 200);
+    assert_eq!(
+        applied["output"]["data"]["task_state"]["has_dependents"],
+        true
+    );
+    assert_eq!(
+        applied["output"]["data"]["task_state"]["detail"]["labels"],
+        json!(["bar", "foo"])
+    );
+    assert_eq!(
+        send(f.mutation(Method::PATCH, &first_path, &update, edit), 200),
+        applied
+    );
+    assert_eq!(
+        send(
+            f.mutation(Method::PATCH, &first_path, &cycle, rejected),
+            400
+        ),
+        refusal
+    );
+    let stale = Uuid::new_v4();
+    let stale_reply = send(f.mutation(Method::PATCH, &first_path, &update, stale), 409);
+    assert_eq!(stale_reply["receipt"]["status"], 409);
+    assert_eq!(
+        send(f.mutation(Method::PATCH, &first_path, &update, stale), 409),
+        stale_reply
+    );
+    let viewer = format!("/v1/projects/{FIRST}/viewer/update");
+    let no_change = send(
+        f.mutation(
+            Method::PATCH,
+            &viewer,
+            &json!({"request":{"id":1,"expect_version":2,
+        "changes":{"title":"changed"}}}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    assert_eq!(no_change["output"]["data"]["version"], 2);
+    assert!(no_change["output"]["data"]["event_id"].is_null());
+    let saved = send(
+        f.mutation(
+            Method::PATCH,
+            &viewer,
+            &json!({"request":{"id":2,"expect_version":1,
+        "changes":{"status":"done","priority":"P1"}}}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    assert_eq!(
+        saved["output"]["data"]["task_state"]["row"]["priority"],
+        "P1"
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 4);
+    assert_eq!(f.scalar("SELECT count(*) FROM dependencies"), 1);
+    assert_eq!(
+        f.scalar(
+            "SELECT count(*) FROM events WHERE attribution_json::json->>'actor_id' IS NOT NULL"
+        ),
+        4
+    );
+    assert_eq!(f.exec(&["show", "1"])["title"], "changed");
+    let simultaneous = race(["third", "fourth"].map(|title| {
+        f.mutation(
+            Method::POST,
+            &path,
+            &json!({"title":title,"body":""}),
+            Uuid::new_v4(),
+        )
+    }));
+    let mut numbers = simultaneous.map(|r| {
+        assert_eq!(r.status(), 200);
+        let value: serde_json::Value = serde_json::from_slice(&r.bytes().unwrap()).unwrap();
+        value["output"]["data"]["id"].as_u64().unwrap()
+    });
+    numbers.sort();
+    assert_eq!(numbers, [3, 4]);
+    let mut codes = race(["winner A", "winner B"].map(|title| {
+        f.mutation(
+            Method::PATCH,
+            &first_path,
+            &json!({"task_ref":"1","expect_version":2,"changes":{"title":title}}),
+            Uuid::new_v4(),
+        )
+    }))
+    .map(|r| r.status().as_u16());
+    codes.sort();
+    assert_eq!(codes, [200, 409]);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 7);
+    assert_eq!(f.scalar("SELECT count(*) FROM tasks"), 4);
+    f.assert_no_project_files();
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_project() {
+    use http::Method;
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|_| {});
+    let project = Uuid::new_v4();
+    let route = format!("/v1/projects/{project}");
+    let missing = Uuid::new_v4();
+    let task = json!({"title":"never apply","body":""});
+    let refusal = send(
+        f.mutation(Method::POST, &format!("{route}/tasks"), &task, missing),
+        404,
+    );
+    assert_eq!(refusal["receipt"]["status"], 404);
+    // Owning a refusal does not make a project visible to *any* read route.
+    let project_id = project.to_string();
+    for command in [&["rules", "show"][..], &["project-key"][..], &["list"][..]] {
+        let mut args = vec!["--project", project_id.as_str()];
+        args.extend_from_slice(command);
+        let output = run(&f.client, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{command:?} {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let create = json!({"project_id":project,"project_key":"NEW","name":"New project"});
+    let conflict = json!({"project_id":project,"project_key":"ALP","name":"New project"});
+    let denied = Uuid::new_v4();
+    let duplicate = send(
+        f.mutation(Method::POST, "/v1/projects", &conflict, denied),
+        409,
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM projects"), 2);
+    assert_eq!(f.scalar("SELECT count(*) FROM metadata_events"), 0);
+    let request_id = Uuid::new_v4();
+    let created = send(
+        f.mutation(Method::POST, "/v1/projects", &create, request_id),
+        200,
+    );
+    assert_eq!(created["output"]["data"]["project_id"], project.to_string());
+    assert_eq!(
+        send(
+            f.mutation(Method::POST, "/v1/projects", &create, request_id),
+            200
+        ),
+        created
+    );
+    assert_eq!(
+        send(
+            f.mutation(Method::POST, &format!("{route}/tasks"), &task, missing),
+            404
+        ),
+        refusal
+    );
+    assert_eq!(
+        send(
+            f.mutation(Method::POST, "/v1/projects", &conflict, denied),
+            409
+        ),
+        duplicate
+    );
+    send(
+        f.mutation(Method::POST, "/v1/projects", &create, Uuid::new_v4()),
+        409,
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM projects"), 3);
+    assert_eq!(f.scalar("SELECT count(*) FROM tasks"), 0);
+    let put = |path: &str, data: serde_json::Value, code| {
+        send(
+            f.mutation(
+                Method::PUT,
+                &format!("{route}/{path}"),
+                &data,
+                Uuid::new_v4(),
+            ),
+            code,
+        )
+    };
+    put("key", json!({"project_key":"ALP"}), 409);
+    for _ in 0..2 {
+        let v = put("key", json!({"project_key":"FOO"}), 200);
+        assert_eq!(v["output"]["data"]["project_key"], "FOO");
+    }
+    for version in [1, 2] {
+        let v = put(
+            "rules",
+            json!({"body":"a\0b","expect_version":version}),
+            200,
+        );
+        assert_eq!(v["output"]["data"]["version"], 2);
+    }
+    put("rules", json!({"body":"discarded","expect_version":1}), 409);
+    let archived = put("archive", json!({"archived":true}), 200);
+    let again = put("archive", json!({"archived":true}), 200);
+    assert!(archived["output"]["data"]["archived_at_ms"].is_number());
+    assert_eq!(archived["output"], again["output"]);
+    assert_eq!(f.scalar("SELECT count(*) FROM metadata_events"), 3);
+    assert_eq!(
+        f.scalar("SELECT count(*) FROM directory WHERE archived AND project_key='FOO'"),
+        1
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM project WHERE project_key='FOO' AND rules_version=2 AND rules_markdown=decode('610062','hex')"),1);
+    assert_eq!(
+        f.scalar("SELECT count(*) FROM events WHERE entity_type='rules' AND operation='set'"),
+        1
+    );
+    let new = send(
+        f.mutation(
+            Method::POST,
+            &format!("{route}/tasks"),
+            &task,
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    assert_eq!(new["output"]["data"]["display_id"], "FOO-001");
+    assert_eq!(f.scalar("SELECT count(*) FROM directory WHERE archived"), 0);
+    assert_eq!(f.scalar("SELECT count(*) FROM metadata_events WHERE attribution_json::json->>'actor_id' IS NOT NULL"),3);
+    f.assert_no_project_files();
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_attachments() {
+    use http::Method;
+    use serde_json::json;
+    use tasks_cli::attachment::{
+        envelope,
+        frame::{upload, UploadItem, UploadMetadata},
+        Limits,
+    };
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|_| {});
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    send(
+        f.mutation(
+            Method::POST,
+            &path,
+            &json!({"title":"attachment task","body":"task\0body"}),
+            Uuid::new_v4(),
+        ),
+        200,
+    );
+    let path = format!("{path}/1/attachments");
+    let payload = envelope::encode(&b"abc"[..], "a.txt", &Limits::PRODUCTION).unwrap();
+    let batch = |count, version| {
+        let items = (0..count)
+            .map(|i| UploadItem {
+                name: format!("item-{i}.txt"),
+                original_size: payload.original_size(),
+                original_sha256: payload.sha256().to_owned(),
+                stored_size: payload.bytes().len() as u64,
+            })
+            .collect();
+        upload(
+            &UploadMetadata {
+                format: 1,
+                task_ref: "ALP-001".into(),
+                expect_version: version,
+                items,
+                attribution: Default::default(),
+            },
+            &vec![payload.bytes(); count],
+        )
+        .unwrap()
+    };
+    let id = Uuid::new_v4();
+    let add = |bytes, id, status| {
+        send(
+            f.signed(Method::POST, &path, bytes, id, "application/octet-stream"),
+            status,
+        )
+    };
+    let frame = batch(2, 1);
+    let added = add(frame.clone(), id, 200);
+    assert_eq!(add(frame, id, 200), added);
+    assert_eq!(
+        add(batch(1, 1), id, 409)["error"]["code"],
+        "idempotency_conflict"
+    );
+    let data = &added["output"]["data"];
+    assert_eq!(data["attachments"][0]["deduplicated"], false);
+    assert_eq!(data["attachments"][1]["deduplicated"], true);
+    assert_eq!(data["attachment_state"]["attachment_count"], 2);
+    let full = add(batch(31, 2), Uuid::new_v4(), 400);
+    assert_eq!(full["error"]["code"], "task_attachment_limit");
+    let bad_id = Uuid::new_v4();
+    let invalid = add(vec![0; 10], bad_id, 400);
+    assert_eq!(invalid["receipt"]["status"], 400);
+    assert_eq!(add(vec![0; 10], bad_id, 400), invalid);
+    let detach = |ids: serde_json::Value, version, id, status| {
+        send(
+            f.mutation(
+                Method::POST,
+                &format!("{path}/detach"),
+                &json!({"expect_version":version,"task_ref":"ALP-001","attachments":ids}),
+                id,
+            ),
+            status,
+        )
+    };
+    detach(json!([1, 3]), 2, Uuid::new_v4(), 404);
+    let rid = Uuid::new_v4();
+    let changed = detach(json!([1, 1]), 2, rid, 200);
+    assert_eq!(changed["output"]["data"]["detached"], json!([1]));
+    assert_eq!(
+        changed["output"]["data"]["attachment_state"]["attachment_count"],
+        1
+    );
+    assert_eq!(detach(json!([1, 1]), 2, rid, 200), changed);
+    let unchanged = detach(json!([1]), 3, Uuid::new_v4(), 200);
+    assert_eq!(unchanged["output"]["data"]["version"], 3);
+    assert!(unchanged["output"]["data"]["event_id"].is_null());
+    let last = add(batch(1, 3), Uuid::new_v4(), 200);
+    assert_eq!(
+        last["output"]["data"]["attachments"][0]["deduplicated"],
+        true
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM attachment_blobs"), 1);
+    let blob: Vec<u8> = f
+        .schema
+        .0
+        .query_one("SELECT envelope FROM attachment_blobs", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(blob, payload.bytes());
+    assert_eq!(
+        f.scalar("SELECT count(*) FROM task_attachments WHERE detached_event_id IS NULL"),
+        2
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM task_attachments WHERE attachment_id=1 AND detached_event_id=3 AND added_event_id=2"),1);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 4);
+    let snapshot: String = f
+        .schema
+        .0
+        .query_one(
+            "SELECT snapshot_json FROM events WHERE operation='detach'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["attachments"][0]["id"], 2);
+    assert_eq!(snapshot["body"], "task\0body");
+    f.assert_no_project_files();
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_writes_atomic() {
+    use http::Method;
+    use serde_json::json;
+    let _serial = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut f = Hosted::new(|db| {
+        db.batch_execute("CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'injected terminal storage failure'; END $$;
+          CREATE TRIGGER injected BEFORE INSERT ON mutation_receipts FOR EACH ROW EXECUTE FUNCTION fail_receipt();").unwrap();
+    });
+    let path = format!("/v1/projects/{FIRST}/tasks");
+    let task = json!({"title":"indexedword","body":"a\0b","labels":["atomic"]});
+    let id = Uuid::new_v4();
+    let failure = send(f.mutation(Method::POST, &path, &task, id), 500);
+    assert!(failure.get("receipt").is_none());
+    for sql in [
+        "SELECT count(*) FROM tasks",
+        "SELECT count(*) FROM task_search",
+        "SELECT count(*) FROM task_labels",
+        "SELECT count(*) FROM events",
+        "SELECT count(*) FROM mutation_receipts",
+    ] {
+        assert_eq!(f.scalar(sql), 0, "{sql}");
+    }
+    assert_eq!(f.scalar("SELECT max(next_task_number) FROM project"), 1);
+    f.schema
+        .0
+        .batch_execute("DROP TRIGGER injected ON mutation_receipts")
+        .unwrap();
+    let reply = send(f.mutation(Method::POST, &path, &task, id), 200);
+    assert_eq!(reply["output"]["data"]["id"], 1);
+    let invalid = json!({"title":"a\0b","body":""});
+    let err = send(
+        f.mutation(Method::POST, &path, &invalid, Uuid::new_v4()),
+        400,
+    );
+    assert_eq!(err["receipt"]["status"], 400);
+    for title in ["other", "third", "fourth"] {
+        send(
+            f.mutation(
+                Method::POST,
+                &path,
+                &json!({"title":title,"body":""}),
+                Uuid::new_v4(),
+            ),
+            200,
+        );
+    }
+    let edit = |id: u64, version: u64, changes: serde_json::Value, status: u16| {
+        send(
+            f.mutation(
+                Method::PATCH,
+                &format!("{path}/{id}"),
+                &json!({"task_ref":id.to_string(),"expect_version":version,"changes":changes}),
+                Uuid::new_v4(),
+            ),
+            status,
+        )
+    };
+    edit(2, 1, json!({"deps":[1],"status":"done"}), 400);
+    edit(2, 1, json!({"deps":[1,1]}), 400);
+    edit(2, 1, json!({"deps":[2]}), 400);
+    edit(2, 1, json!({"deps":[7]}), 400);
+    edit(2, 1, json!({"deps":[1],"clear_deps":true}), 400);
+    edit(2, 1, json!({"labels":[],"add_labels":["both"]}), 400);
+    let linked = edit(2, 1, json!({"deps":[3,1]}), 200);
+    assert_eq!(
+        linked["output"]["data"]["task_state"]["detail"]["deps"],
+        json!([1, 3])
+    );
+    edit(4, 1, json!({"deps":[2]}), 200);
+    let cycle = edit(1, 1, json!({"deps":[4]}), 400);
+    assert!(cycle["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("cycle"));
+    edit(3, 1, json!({"status":"cancelled"}), 200);
+    let done = edit(2, 2, json!({"deps":[3],"status":"done"}), 200);
+    assert_eq!(
+        done["output"]["data"]["task_state"]["detail"]["deps"],
+        json!([3])
+    );
+    let cleared = edit(4, 2, json!({"clear_deps":true,"status":"done"}), 200);
+    assert_eq!(
+        cleared["output"]["data"]["task_state"]["row"]["dependency_count"],
+        0
+    );
+    assert_eq!(f.scalar("SELECT count(*) FROM dependencies"), 1);
+    assert_eq!(f.scalar("SELECT count(*) FROM events"), 9);
+    assert_eq!(f.scalar("SELECT count(*) FROM task_search"), 4);
+    f.assert_no_project_files();
 }

@@ -187,7 +187,7 @@ impl Authority {
                 after,
                 limit,
             } => {
-                let task = Self::resolve_ref_pg(&mut pg, project, own, &id)?;
+                let task = Self::resolve_ref_pg(&mut pg.client, project, own, &id)?;
                 attachment_page(
                     &mut pg.client,
                     &pid,
@@ -207,7 +207,7 @@ impl Authority {
                 }
                 let mut unique = Vec::with_capacity(ids.len());
                 for raw in ids {
-                    let id = integer(Self::resolve_ref_pg(&mut pg, project, own, &raw)?)?;
+                    let id = integer(Self::resolve_ref_pg(&mut pg.client, project, own, &raw)?)?;
                     if !unique.contains(&id) {
                         unique.push(id);
                     }
@@ -215,7 +215,7 @@ impl Authority {
                 show(&mut pg, &pid, own, &unique, rules, false)?
             }
             ReadRequest::ViewerShow { id } => {
-                let task = Self::resolve_ref_pg(&mut pg, project, own, &id)?;
+                let task = Self::resolve_ref_pg(&mut pg.client, project, own, &id)?;
                 show(&mut pg, &pid, own, &[integer(task)?], true, true)?
             }
             ReadRequest::ViewerTasks { request } => {
@@ -359,7 +359,7 @@ pub(super) const ACTIVE_ATTACHMENTS: &str = "
 
 /// Read only lengths before requesting bodies or graph details. Two bounded
 /// statements regardless of the number of tasks, with no attachment envelopes.
-fn details(
+pub(super) fn details(
     db: &mut impl GenericClient,
     pid: &str,
     key: Option<&str>,
@@ -455,7 +455,7 @@ fn details(
     })
 }
 
-struct Details {
+pub(super) struct Details {
     items: Vec<Detail>,
     rule_version: Option<u64>,
     rules: Option<String>,
@@ -468,7 +468,7 @@ struct Detail {
 }
 
 impl Details {
-    fn viewer(mut self, key: Option<&str>) -> Result<(ViewerShowPayload, bool)> {
+    pub(super) fn viewer(mut self, key: Option<&str>) -> Result<(ViewerShowPayload, bool)> {
         let Detail {
             task,
             created_ms,

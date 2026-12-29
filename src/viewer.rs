@@ -789,7 +789,7 @@ fn escape_like_literal(value: &str) -> String {
     escaped
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -2492,7 +2492,12 @@ pub fn update(
 }
 
 pub fn update_in_store(store: &mut Store, request: Value) -> Result<ViewerUpdatePayload, AppError> {
-    let request = update_request(request)?;
+    apply_update(store, update_request(request)?)
+}
+pub(crate) fn apply_update(
+    store: &mut Store,
+    request: UpdateRequest,
+) -> Result<ViewerUpdatePayload, AppError> {
     let changes = &request.changes;
     if changes.title.is_none()
         && changes.body.is_none()
@@ -2520,13 +2525,13 @@ pub fn update_in_store(store: &mut Store, request: Value) -> Result<ViewerUpdate
     })
 }
 
-struct UpdateRequest {
-    id: u64,
-    expect_version: u64,
-    changes: TaskUpdate,
+pub(crate) struct UpdateRequest {
+    pub id: u64,
+    pub expect_version: u64,
+    pub changes: TaskUpdate,
 }
 
-fn update_request(value: Value) -> Result<UpdateRequest, AppError> {
+pub(crate) fn update_request(value: Value) -> Result<UpdateRequest, AppError> {
     let map = request_object(value)?;
     reject_unknown_keys(&map, &["id", "expect_version", "changes"])?;
     let id = required_positive_u64(&map, "id")?;
