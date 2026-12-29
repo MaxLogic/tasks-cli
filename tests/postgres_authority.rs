@@ -1487,6 +1487,15 @@ fn pg19_search() {
         assert_eq!(ids(&["search", term]), [5], "{term}");
     }
     assert!(ids(&["search", "źródło"]).is_empty());
+    assert_eq!(ids(&["search", "źRÓdło endtoken", "--ranked"]), [5]);
+    for (count, separator) in [(64, " "), (800, ".")] {
+        let words = (1..=count)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(separator);
+        assert_eq!(ids(&["search", &words, "--ranked"]), [6]);
+        assert_eq!(ids(&["search", &words, "--ranked", "--prefix"]), [6]);
+    }
     assert_eq!(ids(&["search", "Źródło endtoken", "--ranked"]), [5]);
     assert_eq!(ids(&["search", "headterm tailterm", "--ranked"]), [6]);
     assert_eq!(ids(&["search", "hea tai", "--ranked", "--prefix"]), [6]);
@@ -1568,6 +1577,14 @@ fn pg19_search_backfill_and_rollback() {
     };
     for _ in 0..2 {
         authority::migrate(&cfg).unwrap();
+        assert_eq!(
+            schema
+                .0
+                .query_one("SELECT search_words('ŹRÓDŁO' COLLATE \"C\")", &[])
+                .unwrap()
+                .get::<_, String>(0),
+            "źródło"
+        );
         assert!(indexes(&mut schema.0, "urgent a b"));
     }
     schema

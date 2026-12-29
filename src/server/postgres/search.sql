@@ -11,7 +11,7 @@ CREATE TABLE task_search (
 -- punctuation cannot introduce operators or turn a path into one long token.
 CREATE FUNCTION search_words(source text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-RETURN regexp_replace(source COLLATE pg_unicode_fast, '[^[:alnum:]]+', ' ', 'g');
+RETURN regexp_replace(lower(source COLLATE pg_unicode_fast), '[^[:alnum:]]+', ' ', 'g');
 
 CREATE FUNCTION search_parts(title text, body bytea)
 RETURNS TABLE(part integer, document tsvector)

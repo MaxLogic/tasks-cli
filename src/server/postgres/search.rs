@@ -28,9 +28,16 @@ WITH input AS MATERIALIZED (
     -- once and use its best occurrence, independent of how many parts match.
     SELECT task_id, avg(best)::real score
     FROM (
-        SELECT s.task_id, t.ord, max(ts_rank(s.document,t.word)) best
-        FROM terms q CROSS JOIN LATERAL unnest(q.parts) WITH ORDINALITY t(word,ord)
-        JOIN task_search s ON s.document @@ t.word
+        SELECT s.task_id, t.ord, max(t.score) best
+        FROM terms q JOIN task_search s ON s.document @@ q.scoring
+        -- Detoast the matching part once, not once for every query word.
+        -- The one-row CTE is local to this part, so no document-wide spool.
+        CROSS JOIN LATERAL (
+            WITH part AS MATERIALIZED (SELECT s.document || ''::tsvector AS doc)
+            SELECT ord, ts_rank(doc,word) AS score
+            FROM part, unnest(q.parts) WITH ORDINALITY AS w(word,ord)
+            WHERE doc @@ word
+        ) t
         WHERE ARRAY[s.project_id] @> ARRAY[$1] AND s.project_id=$1 AND s.part>0
         GROUP BY s.task_id,t.ord
     ) matches GROUP BY task_id
