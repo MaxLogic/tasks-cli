@@ -1277,28 +1277,94 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     );
   }
 
-  void _resizePanes(int boundary, double delta, double width) {
-    final weights = [
-      _settings.projectsPanePercent,
-      _settings.tasksPanePercent,
-      _settings.detailsPanePercent,
-    ];
-    final total = weights.reduce((a, b) => a + b);
-    final shift = (delta / width * total).round();
-    final minimum = (260 / width * total).ceil();
-    final right = boundary + 1;
-    final lower = math.min(0, minimum - weights[boundary]);
-    final upper = math.max(0, weights[right] - minimum);
-    final allowed = shift.clamp(lower, upper);
-    if (allowed != 0) {
-      setState(
-        () => _settings = _settings.copyWith(
-          projectsPanePercent: weights[0] + (boundary == 0 ? allowed : 0),
-          tasksPanePercent: weights[1] + (boundary == 0 ? -allowed : allowed),
-          detailsPanePercent: weights[2] - (boundary == 1 ? allowed : 0),
-        ),
+  PaneSplitter _paneSplitter(
+    double width, {
+    bool afterTasks = false,
+    bool twoPane = false,
+  }) {
+    final total = math.max(
+      1,
+      _settings.projectsPanePercent +
+          _settings.tasksPanePercent +
+          _settings.detailsPanePercent,
+    );
+    final minimum = math.max(
+      viewerMinPanePercent,
+      (260 / width * total).ceil(),
+    );
+    final rightMin = twoPane
+        ? math.max(minimum, 2 * viewerMinPanePercent)
+        : minimum;
+    final rightMax = twoPane ? 2 * viewerMaxPanePercent : viewerMaxPanePercent;
+
+    // Consecutive drag updates can arrive before the next build. Use the same
+    // live weights for movement and for the values offered to accessibility.
+    int shift(double delta) {
+      final left = afterTasks
+          ? _settings.tasksPanePercent
+          : _settings.projectsPanePercent;
+      final right = switch ((twoPane, afterTasks)) {
+        (true, _) => _settings.tasksPanePercent + _settings.detailsPanePercent,
+        (_, true) => _settings.detailsPanePercent,
+        _ => _settings.tasksPanePercent,
+      };
+      final shrink = math.min(left - minimum, rightMax - right);
+      final grow = math.min(viewerMaxPanePercent - left, right - rightMin);
+      // A pane can start below the pixel minimum after a window resize.
+      // Never move it in the opposite direction to the requested step.
+      return (delta / width * total).round().clamp(
+        -math.max(0, shrink),
+        math.max(0, grow),
       );
     }
+
+    int splitTasks(int remaining) {
+      final combined =
+          _settings.tasksPanePercent + _settings.detailsPanePercent;
+      final share = combined > 0
+          ? (remaining * _settings.tasksPanePercent / combined).round()
+          : remaining ~/ 2;
+      final low = math.max(
+        viewerMinPanePercent,
+        remaining - viewerMaxPanePercent,
+      );
+      final high = math.min(
+        viewerMaxPanePercent,
+        remaining - viewerMinPanePercent,
+      );
+      // Older settings may leave too little room for both minimum weights.
+      return low <= high ? share.clamp(low, high) : share;
+    }
+
+    return PaneSplitter(
+      pixelsPerUnit: width / total,
+      label: afterTasks
+          ? 'Resize Tasks and Task details'
+          : 'Resize Projects and Tasks',
+      positionPercent: (delta) {
+        final position =
+            _settings.projectsPanePercent +
+            (afterTasks ? _settings.tasksPanePercent : 0);
+        return (100 * (position + shift(delta)) / total).round();
+      },
+      onResize: (delta) {
+        final move = shift(delta);
+        if (move == 0) return;
+        final projects =
+            _settings.projectsPanePercent + (afterTasks ? 0 : move);
+        final tasks = twoPane
+            ? splitTasks(total - projects)
+            : _settings.tasksPanePercent + (afterTasks ? move : -move);
+        setState(
+          () => _settings = _settings.copyWith(
+            projectsPanePercent: projects,
+            tasksPanePercent: tasks,
+            detailsPanePercent: total - projects - tasks,
+          ),
+        );
+      },
+      onResizeEnd: () => widget.actions.onSettingsChanged?.call(_settings),
+    );
   }
 
   Widget _buildPanes(
@@ -1317,19 +1383,9 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
             return Row(
               children: [
                 Expanded(flex: _settings.projectsPanePercent, child: projects),
-                PaneSplitter(
-                  label: 'Resize Projects and Tasks',
-                  onResize: (delta) => _resizePanes(0, delta, width),
-                  onResizeEnd: () =>
-                      widget.actions.onSettingsChanged?.call(_settings),
-                ),
+                _paneSplitter(width),
                 Expanded(flex: _settings.tasksPanePercent, child: tasks),
-                PaneSplitter(
-                  label: 'Resize Tasks and Task details',
-                  onResize: (delta) => _resizePanes(1, delta, width),
-                  onResizeEnd: () =>
-                      widget.actions.onSettingsChanged?.call(_settings),
-                ),
+                _paneSplitter(width, afterTasks: true),
                 Expanded(flex: _settings.detailsPanePercent, child: details),
               ],
             );
@@ -1340,38 +1396,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
           builder: (context, constraints) => Row(
             children: <Widget>[
               Expanded(flex: _settings.projectsPanePercent, child: projects),
-              PaneSplitter(
-                label: 'Resize Projects and Tasks',
-                onResize: (delta) {
-                  final total =
-                      _settings.projectsPanePercent +
-                      _settings.tasksPanePercent +
-                      _settings.detailsPanePercent;
-                  final minimum = (260 / (constraints.maxWidth - 8) * total)
-                      .ceil();
-                  final next =
-                      (_settings.projectsPanePercent +
-                              delta / (constraints.maxWidth - 8) * total)
-                          .round()
-                          .clamp(minimum, total - minimum);
-                  final remaining = total - next;
-                  final task =
-                      (remaining *
-                              _settings.tasksPanePercent /
-                              (_settings.tasksPanePercent +
-                                  _settings.detailsPanePercent))
-                          .round();
-                  setState(
-                    () => _settings = _settings.copyWith(
-                      projectsPanePercent: next,
-                      tasksPanePercent: task,
-                      detailsPanePercent: remaining - task,
-                    ),
-                  );
-                },
-                onResizeEnd: () =>
-                    widget.actions.onSettingsChanged?.call(_settings),
-              ),
+              _paneSplitter(constraints.maxWidth - 8, twoPane: true),
               Expanded(
                 flex: _settings.tasksPanePercent + _settings.detailsPanePercent,
                 child: Stack(

@@ -42,6 +42,10 @@ enum ViewerConfirmation {
 /// Text-size choices offered by Settings (design.md section 3).
 const List<int> viewerTextScalePercentChoices = <int>[100, 125, 150, 175, 200];
 
+/// Bounds on each saved pane weight, shared by Settings and the splitters.
+const viewerMinPanePercent = 10;
+const viewerMaxPanePercent = 60;
+
 /// One settings document.
 class ViewerSettingsDraft {
   const ViewerSettingsDraft({

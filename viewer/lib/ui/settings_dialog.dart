@@ -185,9 +185,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
       return;
     }
     for (final width in <int>[projects, tasks, details]) {
-      if (width < 10 || width > 60) {
+      if (width < viewerMinPanePercent || width > viewerMaxPanePercent) {
         _fail(
-          'Each pane width must be between 10 and 60 percent.',
+          'Each pane width must be between $viewerMinPanePercent and $viewerMaxPanePercent percent.',
           _projectsWidthNode,
         );
         return;

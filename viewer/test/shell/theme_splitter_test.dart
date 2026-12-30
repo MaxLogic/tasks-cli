@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +57,145 @@ void main() {
     expect(theme.brightness, Brightness.dark);
     expect(theme.dividerTheme.thickness, 2);
   });
+  for (final width in [1100.0, 1600.0]) {
+    testWidgets('splitters expose adjustable positions at width $width', (
+      tester,
+    ) async {
+      await pumpRealViewer(
+        tester,
+        surface: Size(width, 900),
+        settings: const ViewerSettingsDraft(
+          projectsPanePercent: 24,
+          tasksPanePercent: 24,
+          detailsPanePercent: 32,
+        ),
+      );
+      final dividers = find.byType(PaneSplitter);
+      final labels = [
+        'Resize Projects and Tasks',
+        if (width == 1600) 'Resize Tasks and Task details',
+      ];
+      expect(dividers, findsNWidgets(labels.length));
+      final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+      for (final (index, label) in labels.indexed) {
+        final divider = dividers.at(index);
+        final node = tester.getSemantics(divider);
+        final before = node.getSemanticsData();
+        expect(before.label, label);
+        expect(before.flagsCollection.isSlider, isTrue);
+        expect(before.value, index == 0 ? '30%' : '60%');
+        expect(before.hasAction(ui.SemanticsAction.increase), isTrue);
+        expect(before.hasAction(ui.SemanticsAction.decrease), isTrue);
+        final original = tester.getCenter(divider);
+        owner.performAction(node.id, ui.SemanticsAction.increase);
+        await tester.pumpAndSettle();
+        final moved = tester.getSemantics(divider).getSemanticsData();
+        expect(tester.getCenter(divider).dx, greaterThan(original.dx));
+        expect(moved.value, before.increasedValue);
+        expect(moved.value, isNot(before.value));
+        expect(moved.decreasedValue, before.value);
+        owner.performAction(node.id, ui.SemanticsAction.decrease);
+        await tester.pumpAndSettle();
+        expect(tester.getCenter(divider), original);
+        expect(tester.getSemantics(divider).value, before.value);
+      }
+    });
+  }
+  testWidgets('a step moves at least one unit with small pane weights', (
+    tester,
+  ) async {
+    await pumpRealViewer(
+      tester,
+      surface: const Size(1600, 900),
+      settings: const ViewerSettingsDraft(
+        projectsPanePercent: 12,
+        tasksPanePercent: 12,
+        detailsPanePercent: 12,
+      ),
+    );
+    final divider = find.byType(PaneSplitter).first;
+    final before = tester.getSemantics(divider).getSemanticsData();
+    expect(before.value, '33%');
+    expect(before.increasedValue, '36%');
+    final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+    owner.performAction(
+      tester.getSemantics(divider).id,
+      ui.SemanticsAction.increase,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(divider).value, before.increasedValue);
+  });
+  testWidgets('a splitter at the Settings limit reports no further increase', (
+    tester,
+  ) async {
+    final viewer = await pumpRealViewer(
+      tester,
+      settings: const ViewerSettingsDraft(
+        projectsPanePercent: 60,
+        tasksPanePercent: 20,
+        detailsPanePercent: 20,
+      ),
+    );
+    final divider = find.byType(PaneSplitter).first;
+    final node = tester.getSemantics(divider);
+    final before = node.getSemanticsData();
+    expect(before.value, '60%');
+    expect(before.increasedValue, before.value);
+    final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+    owner.performAction(node.id, ui.SemanticsAction.increase);
+    await tester.pumpAndSettle();
+    expect(viewer.shell.settings.projectsPanePercent, 60);
+  });
+  testWidgets('two-pane drag keeps all three saved widths valid in Settings', (
+    tester,
+  ) async {
+    final viewer = await pumpRealViewer(
+      tester,
+      surface: const Size(1100, 900),
+      settings: const ViewerSettingsDraft(
+        projectsPanePercent: 30,
+        tasksPanePercent: 10,
+        detailsPanePercent: 60,
+      ),
+    );
+    final divider = find.byType(PaneSplitter);
+    await tester.drag(divider, const Offset(370, 0));
+    await tester.pumpAndSettle();
+    final settings = viewer.shell.settings;
+    expect(settings.tasksPanePercent, 10);
+    expect(settings.projectsPanePercent, 60);
+    expect(settings.detailsPanePercent, 30);
+    expect(tester.getSemantics(divider).value, '60%');
+  });
+  testWidgets('two drag updates before the next frame use the live widths', (
+    tester,
+  ) async {
+    final viewer = await pumpRealViewer(tester, surface: const Size(1100, 900));
+    final divider = find.byType(PaneSplitter);
+    final control = tester.widget<PaneSplitter>(divider);
+    control.onResize(20);
+    control.onResize(20);
+    control.onResizeEnd();
+    await tester.pumpAndSettle();
+    final settings = viewer.shell.settings;
+    expect(settings.projectsPanePercent, 26);
+    expect(settings.tasksPanePercent, 31);
+    expect(settings.detailsPanePercent, 43);
+    expect(tester.getSemantics(divider).value, '26%');
+  });
+  testWidgets('decrease never widens an already narrow projects pane', (
+    tester,
+  ) async {
+    await pumpRealViewer(tester, surface: const Size(1100, 900));
+    final divider = find.byType(PaneSplitter);
+    final original = tester.getCenter(divider);
+    final node = tester.getSemantics(divider);
+    final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+    owner.performAction(node.id, ui.SemanticsAction.decrease);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(divider), original);
+    expect(tester.getSemantics(divider).value, '22%');
+  });
   testWidgets('splitter supports drag and keyboard resizing', (tester) async {
     var movement = 0.0;
     var saves = 0;
@@ -65,6 +206,8 @@ void main() {
             children: [
               PaneSplitter(
                 label: 'Resize panels',
+                pixelsPerUnit: 10,
+                positionPercent: (delta) => 50 + (delta / 10).round(),
                 onResize: (delta) => movement += delta,
                 onResizeEnd: () => saves++,
               ),
@@ -86,5 +229,8 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     expect(movement, previous + 20);
     expect(saves, 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    expect(movement, previous);
+    expect(saves, 3);
   });
 }
