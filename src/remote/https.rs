@@ -248,16 +248,20 @@ impl HttpsClient {
         mut response: reqwest::blocking::Response,
         max: usize,
     ) -> Result<HttpResponse, ClientError> {
-        if response
-            .content_length()
-            .is_some_and(|length| length > max as u64)
-        {
-            return Err(ClientError::ResponseLimit);
-        }
         let status = response.status().as_u16();
         let mut bytes = Vec::new();
+        if let Some(length) = response.content_length() {
+            if length > max as u64 {
+                return Err(ClientError::ResponseLimit);
+            }
+            // Avoid repeated growth for large frames. A proxy may omit the
+            // length, so always enforce the byte limit on the read as well.
+            bytes
+                .try_reserve_exact(length as usize)
+                .map_err(|_| ClientError::ResponseLimit)?;
+        }
         Read::by_ref(&mut response)
-            .take((max + 1) as u64)
+            .take((max as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| ClientError::Transport)?;
         if bytes.len() > max {
