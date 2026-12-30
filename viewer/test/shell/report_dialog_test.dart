@@ -218,34 +218,53 @@ void main() {
       }
     });
   }
-  testWidgets('a temporary visit preserves the destination project filters', (
-    tester,
-  ) async {
-    final (:h, :store, :reports) = await _workspace(tester);
-    final projects = h.model.projectList;
-    projects.setQuery('');
-    unawaited(projects.submitQuery());
-    await tester.pumpAndSettle();
-    h.model.selectProjectIndex(1);
-    await tester.pumpAndSettle();
-    h.model.tasks!.setSort(TaskSort.title);
-    h.model.tasks!.setQuery('hay');
-    unawaited(h.model.tasks!.submitQuery());
-    await tester.pumpAndSettle();
-    h.model.selectProjectIndex(0);
-    await tester.pumpAndSettle();
-    expect(h.model.savedTaskStateFor(reports.destination)!.query, 'hay');
-    await _openDecision(tester);
-    expect(h.model.tasks!.query, '');
-    expect(h.model.selectedProjectId, reports.destination);
-    await pressControl(tester, LogicalKeyboardKey.keyR);
-    await pressAlt(tester, LogicalKeyboardKey.keyB);
-    expect(h.model.selectedProjectId, store.projects.first.projectId);
-    h.model.selectProjectIndex(1);
-    await tester.pumpAndSettle();
-    expect(h.model.tasks!.query, 'hay');
-    expect(h.model.tasks!.sort, TaskSort.title);
-  });
+  for (final chained in [false, true]) {
+    testWidgets(
+      'temporary visits preserve project filters, chained: $chained',
+      (tester) async {
+        final (:h, :store, :reports) = await _workspace(tester);
+        final projects = h.model.projectList;
+        projects.setQuery('');
+        unawaited(projects.submitQuery());
+        await tester.pumpAndSettle();
+        h.model.selectProjectIndex(1);
+        await tester.pumpAndSettle();
+        h.model.tasks!.setSort(TaskSort.title);
+        h.model.tasks!.setQuery('hay');
+        unawaited(h.model.tasks!.submitQuery());
+        await tester.pumpAndSettle();
+        h.model.selectProjectIndex(0);
+        await tester.pumpAndSettle();
+        expect(h.model.savedTaskStateFor(reports.destination)!.query, 'hay');
+        await _openDecision(tester);
+        expect(h.model.tasks!.query, '');
+        expect(h.model.selectedProjectId, reports.destination);
+        final visited = reports.destination;
+        if (chained) {
+          final third = testProjectItem(3, name: 'Project 003');
+          store.projects.add(third);
+          store.records[third.projectId] = {2: testTaskDetail(2)};
+          reports.destination = third.projectId;
+          await _openDecision(tester);
+          expect(h.model.selectedProjectId, third.projectId);
+        }
+        await pressControl(tester, LogicalKeyboardKey.keyR);
+        await pressAlt(tester, LogicalKeyboardKey.keyB);
+        if (chained) {
+          expect(h.model.selectedProjectId, visited);
+          expect(h.model.tasks!.scope, TaskScope.all);
+          h.model.selectProjectIndex(0);
+          await tester.pumpAndSettle();
+        }
+        expect(h.model.selectedProjectId, store.projects.first.projectId);
+        h.model.selectProjectIndex(1);
+        await tester.pumpAndSettle();
+        expect(h.model.selectedProjectId, visited);
+        expect(h.model.tasks!.query, 'hay');
+        expect(h.model.tasks!.sort, TaskSort.title);
+      },
+    );
+  }
   testWidgets('Return does not substitute another task for a missing ID', (
     tester,
   ) async {

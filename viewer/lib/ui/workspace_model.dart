@@ -149,7 +149,13 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   int? _appliedTaskId;
   final Set<String> _offeredDrafts = <String>{};
   bool _leaving = false;
-  ({ProjectQuery query, String? project, TaskListState? tasks, bool saved})?
+  ({
+    ProjectQuery query,
+    String? project,
+    TaskListState? tasks,
+    bool saved,
+    bool temporary,
+  })?
   _reportReturn;
   bool _temporaryTaskList = false;
   bool _openingReportTask = false;
@@ -497,6 +503,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
         project: selectedProjectId,
         tasks: _tasks?.captureState(),
         saved: _tasks?.selection.savedOrigin ?? false,
+        temporary: _temporaryTaskList,
       );
       final projectsEpoch = projectList.resultEpoch,
           tasksEpoch = _tasks?.resultEpoch;
@@ -571,7 +578,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
                   initialDetail: initial,
                 ),
         );
-        _temporaryTaskList = row != null;
+        _temporaryTaskList = row != null || back!.temporary;
         staged = null;
         _reportReturn = row == null ? null : from;
         publish();
