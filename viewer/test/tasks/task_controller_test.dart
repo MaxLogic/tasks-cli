@@ -172,6 +172,35 @@ Future<TaskPage> Function(String, TaskQuery) catalogResponder(int total) =>
         syntheticPage(total, offset: query.offset, limit: query.limit);
 
 void main() {
+  test(
+    'attachment write refreshes only the selected page at a boundary',
+    () async {
+      final reader = FakeTaskReader(catalogResponder(205));
+      final controller = buildTaskController(reader);
+      addTearDown(controller.dispose);
+      await controller.reload();
+      controller.selectIndex(99);
+      reader.requests.clear();
+      final updated = support.testTaskDetail(100, version: 2);
+      reader.responder = (_, query) async => syntheticPage(
+        205,
+        offset: query.offset,
+        limit: query.limit,
+        snapshot: 'after',
+        items: [
+          for (var i = 1; i < 100; i++) taskItem(i),
+          taskItem(100).withAttachmentWrite(updated, 1),
+        ],
+      );
+      controller.applyAttachmentWrite(updated, 1, baseVersion: 1);
+      await pumpEventQueue();
+      expect(reader.requests.map((r) => r.offset), [0]);
+      expect(reader.lastRequest.snapshot, isNull);
+      expect(controller.snapshotToken, 'after');
+      expect(controller.selectedItem!.attachmentCount, 1);
+    },
+  );
+
   test('no-op detach patches its unchanged base without a refresh', () async {
     final reader = FakeTaskReader(catalogResponder(1));
     final controller = buildTaskController(reader);

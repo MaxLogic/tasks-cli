@@ -110,10 +110,16 @@ final class PagedResult<T, K> {
 }
 
 final class _Job<T, K> {
-  _Job(this.spec, this.generation, this.userInitiated, this.hint);
+  _Job(
+    this.spec,
+    this.generation,
+    this.userInitiated,
+    this.hint,
+    this.afterPatch,
+  );
   final PagedSelectionSpec<T, K> spec;
   final int generation;
-  final bool userInitiated;
+  final bool userInitiated, afterPatch;
   final int? hint;
   final done = Completer<void>();
 }
@@ -313,6 +319,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     bool userInitiated = true,
     K? savedId,
     int? restoreHint,
+    bool afterPatch = false,
   }) {
     if (_disposed) return Future.value();
     _requestedSpec = spec;
@@ -327,7 +334,13 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
           focus.ownsFocus && focus.key == selectedId && focus.index != null,
     );
     _nextJob?.done.complete();
-    final job = _Job<T, K>(spec, ++_generation, userInitiated, restoreHint);
+    final job = _Job<T, K>(
+      spec,
+      ++_generation,
+      userInitiated,
+      restoreHint,
+      afterPatch,
+    );
     _nextJob = job;
     cancelRead();
     _notify();
@@ -368,7 +381,13 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   void _consumeOwedRefresh(_Job<T, K> job) {
     if (!_owedRefresh || _nextJob != null || _disposed) return;
     _owedRefresh = false;
-    unawaited(reload(_requestedSpec ?? job.spec, userInitiated: false));
+    unawaited(
+      reload(
+        _requestedSpec ?? job.spec,
+        userInitiated: false,
+        afterPatch: true,
+      ),
+    );
   }
 
   ReloadKind kindFor(PagedSelectionSpec<T, K> spec) {
@@ -416,7 +435,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     final oldIndex = selectedIndex;
     int? anchor = switch (kind) {
       ReloadKind.restore => job.hint,
-      ReloadKind.refresh => oldIndex,
+      ReloadKind.refresh => job.afterPatch ? job.hint ?? oldIndex : oldIndex,
       ReloadKind.reorder
           when old?.spec.sortKey == job.spec.sortKey && oldIndex != null =>
         old!.total - 1 - oldIndex,
@@ -607,7 +626,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
       _announce(retainedText!);
     }
     _notify();
-    _prefetchNear(selectedIndex);
+    if (!job.afterPatch && !_owedRefresh) _prefetchNear(selectedIndex);
   }
 
   void _reindex() {
@@ -741,8 +760,12 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
   }
 
-  /// Attachment-only writes never change membership, epoch or token.
-  void patch(T Function(T) transform, {bool needsRefresh = false}) {
+  /// Preserve the confirmed row even if refreshing its snapshot fails.
+  void patch(
+    T Function(T) transform, {
+    bool needsRefresh = false,
+    int? refreshHint,
+  }) {
     if (_disposed) return;
     if (isLoading) {
       _owedRefresh = true;
@@ -750,17 +773,24 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
     final p = _published;
     if (p == null) return;
-    if (needsRefresh) {
-      unawaited(reload(_requestedSpec ?? p.spec, userInitiated: false));
-      return;
-    }
-    _generation++;
-    cancelRead();
     for (final n in p._pages.keys.toList()) {
       p._pages[n] = p._pages[n]!.map(transform).toList();
     }
     if (_selectedItem != null) _selectedItem = transform(_selectedItem as T);
     _reindex();
+    if (needsRefresh) {
+      unawaited(
+        reload(
+          _requestedSpec ?? p.spec,
+          userInitiated: false,
+          afterPatch: true,
+          restoreHint: refreshHint,
+        ),
+      );
+      return;
+    }
+    _generation++;
+    cancelRead();
     _notify();
   }
 

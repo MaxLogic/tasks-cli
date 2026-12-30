@@ -377,23 +377,24 @@ class TaskController extends ChangeNotifier {
     unawaited(reload());
   }
 
-  /// Preserve TSK-063 attachment version checks and deferred refresh.
+  /// A committed attachment changes the event-based snapshot, even if the
+  /// row stays in place. A no-op detach can still reuse the current token.
   void applyAttachmentWrite(
     TaskDetail detail,
     int count, {
     required int baseVersion,
   }) {
-    final older = cachedPageIndexes.any(
-      (p) => List.generate(
-        pageSize,
-        (i) => itemAt(p * pageSize + i),
-      ).any((r) => r?.id == detail.id && r!.version < baseVersion),
-    );
+    final index = indexOfTask(detail.id);
+    final older = index != null && itemAt(index)!.version < baseVersion;
+    final moved = detail.id == selectedTaskId && _sort == TaskSort.updated;
     _core.patch(
       (row) => row.id == detail.id && row.version == baseVersion
           ? row.withAttachmentWrite(detail, count)
           : row,
-      needsRefresh: older,
+      needsRefresh: older || detail.version != baseVersion,
+      refreshHint: moved && totalCount > 0
+          ? (_direction == SortDirection.ascending ? totalCount - 1 : 0)
+          : null,
     );
   }
 

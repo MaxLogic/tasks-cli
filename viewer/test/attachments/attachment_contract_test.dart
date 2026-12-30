@@ -1162,7 +1162,7 @@ void main() {
     expect(rig.launcher.launches.length, 3);
   });
   testWidgets(
-    'attachment success patches the real pane and task row without extra reads',
+    'attachment writes refresh the list once and reuse the detail reply',
     (tester) async {
       tester.view.physicalSize = const Size(1600, 900);
       tester.view.devicePixelRatio = 1;
@@ -1214,6 +1214,18 @@ void main() {
           .controller;
       final reads = backend.taskRequests.length;
       var calls = launcher.calls.length;
+      void publishRow(int version, int count) {
+        final updated = task().withAttachmentWrite(
+          version: version,
+          updatedMs: 1234,
+          attachments: count == 0 ? [] : task().attachments,
+        );
+        backend.tasks[model.selectedProjectId!] = [
+          support.testTaskItem(42).withAttachmentWrite(updated, count),
+        ];
+      }
+
+      publishRow(8, 0);
       expect(
         await controller.detachMany(
           controller.task.attachments,
@@ -1223,7 +1235,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(launcher.calls.length, calls + 2);
-      expect(backend.taskRequests.length, reads);
+      expect(backend.taskRequests.length, reads + 1);
       expect(find.text('Attachments (0)'), findsOneWidget);
       expect(model.detail!.detail!.attachments, isEmpty);
       expect(model.tasks!.itemAt(0)!.attachmentCount, 0);
@@ -1231,12 +1243,13 @@ void main() {
       expect(model.tasks!.itemAt(0)!.updatedMs, 1234);
       expect(model.editor.base!.version, 8);
       calls = launcher.calls.length;
+      publishRow(9, 1);
       await controller.paste((_) async => true);
       await tester.pumpAndSettle();
-      // Clipboard inspect is local; the write itself is the only server request.
+      // The launcher sees inspect, write and acknowledgement, never show.
       expect(launcher.calls.length, calls + 3);
       expect(launcher.calls[calls].last, 'clipboard');
-      expect(backend.taskRequests.length, reads);
+      expect(backend.taskRequests.length, reads + 2);
       expect(find.text('Attachments (1)'), findsOneWidget);
       expect(find.textContaining('run.log, text'), findsOneWidget);
       expect(model.detail!.detail!.version, 9);
@@ -1339,27 +1352,24 @@ void main() {
       final histories = launcher.calls
           .where((args) => args.contains('history'))
           .length;
+      // A held page captured v7. Only a post-commit read sees v8.
+      backend.tasks[model.selectedProjectId!]![0] = support
+          .testTaskItem(42)
+          .withAttachmentWrite(
+            task().withAttachmentWrite(
+              version: 8,
+              updatedMs: 1234,
+              attachments: [AttachmentSummary.fromJson(metadata)],
+            ),
+            1,
+          );
       launcher.releaseMutation!.complete();
       await tester.pumpAndSettle();
       if (switchProject) {
-        // The held page captured v7 before commit. Only the follow-up read can
-        // observe the real v8 row, including all non-attachment fields.
-        backend.tasks[model.selectedProjectId!] = [
-          support
-              .testTaskItem(42)
-              .withAttachmentWrite(
-                task().withAttachmentWrite(
-                  version: 8,
-                  updatedMs: 1234,
-                  attachments: [AttachmentSummary.fromJson(metadata)],
-                ),
-                1,
-              ),
-        ];
         backend.releaseTaskRead!.complete();
         await tester.pumpAndSettle();
       }
-      expect(backend.taskRequests.length, reads + (switchProject ? 1 : 0));
+      expect(backend.taskRequests.length, reads + 1);
       // Local detail reads wait for the writer, including the selected task's
       // legitimate navigation read. The attachment reply must add no reload.
       expect(

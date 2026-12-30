@@ -225,7 +225,7 @@ void main() {
     expect(f.store.overlaps, 0);
   });
   test(
-    'attachment zero reads idle; exactly one owed refresh during job',
+    'no-op patch reuses idle snapshot and coalesces refresh during job',
     () async {
       final f = Fixture();
       addTearDown(f.close);
@@ -275,7 +275,7 @@ void main() {
     expect(f.store.reads.map((r) => r.offset), [400, 500]);
     expect(f.store.overlaps, 0);
   });
-  test('attachment during paging cancels and requeues wanted page', () async {
+  test('no-op patch during paging cancels and requeues wanted page', () async {
     final f = Fixture(count: 1000);
     addTearDown(f.close);
     await f.start(index: 0);

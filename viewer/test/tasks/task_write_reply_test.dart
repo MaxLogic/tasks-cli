@@ -361,7 +361,7 @@ void main() {
     });
   }
 
-  testWidgets('main attachment patch keeps zero reads and stale End behavior', (
+  testWidgets('attachment write refreshes the snapshot before the first End', (
     tester,
   ) async {
     final store = ModelStore(count: 205);
@@ -388,9 +388,13 @@ void main() {
         historyVisible: false,
       );
       await d.settle();
-      expect(store.reads, isEmpty);
+      expect(store.reads.map((r) => r.outcome), ['ok']);
       expect(store.detailRequests, isEmpty);
-      expect(tasks.snapshotToken, token);
+      expect(d.h.model.detail!.detail, same(updated));
+      expect(tasks.snapshotToken, isNot(token));
+      expect(tasks.selectedIndex, 150);
+      expect(tasks.isRowReady(204), isFalse);
+      store.reads.clear();
       final speech = <String>[];
       void recordSpeech() => speech.add(d.h.announcements.liveRegionText ?? '');
       d.h.announcements.addListener(recordSpeech);
@@ -400,18 +404,11 @@ void main() {
       } finally {
         d.h.announcements.removeListener(recordSpeech);
       }
-      expect(store.reads.map((r) => r.outcome), ['stale_snapshot', 'ok']);
-      expect(
-        speech,
-        contains(contains('Could not load row 205: store changed')),
-      );
-      expect(tasks.selectedIndex, 150);
-      expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, 150);
-      store.reads.clear();
-      await pressKey(tester, LogicalKeyboardKey.end);
-      await d.settle();
+      expect(speech.where((s) => s.contains('Could not load row')), isEmpty);
       expect(store.reads.map((r) => r.outcome), ['ok']);
       expect(tasks.selectedIndex, 204);
+      expect(tasks.pageFailure, isNull);
+      expect(store.overlaps, 0);
       expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, 204);
     } finally {
       await d.close();
