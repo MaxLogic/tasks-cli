@@ -397,8 +397,12 @@ class AttachmentPanelState extends State<AttachmentPanel> {
     final hint = target == null
         ? 'Select an attachment first'
         : '$action ${target.name}';
+    return _actionHint(hint, child);
+  }
+
+  Widget _actionHint(String hint, Widget child, {String? tooltip}) {
     return Tooltip(
-      message: hint,
+      message: tooltip ?? hint,
       excludeFromSemantics: true,
       child: MergeSemantics(
         child: Semantics(hint: hint, child: child),
@@ -476,21 +480,22 @@ class AttachmentPanelState extends State<AttachmentPanel> {
                   label: const Text('Save as (Alt+S)'),
                 ),
               ),
-              Tooltip(
-                message: 'Detach selected attachments (Delete on the attachment list)',
-                child: Semantics(
-                  hint: 'Delete also detaches the selected attachments from the list',
-                  child: TextButton.icon(
-                    onPressed: detach,
-                    icon: const Icon(ViewerIcons.detach),
-                    label: const Text('Detach (Alt+X)'),
-                  ),
+              _actionHint(
+                'Delete also detaches the selected attachments from the list',
+                TextButton.icon(
+                  onPressed: detach,
+                  icon: const Icon(ViewerIcons.detach),
+                  label: const Text('Detach (Alt+X)'),
                 ),
+                tooltip: 'Detach selected attachments (Delete on the attachment list)',
               ),
             ],
           ),
-          if (c.disabledReason != null) Text(c.disabledReason!),
-          if (c.notice != null) Text(c.notice!),
+          // Keep the text readable without naming the entire list after it.
+          if (c.disabledReason case final reason?)
+            Semantics(container: true, child: Text(reason)),
+          if (c.notice case final notice?)
+            Semantics(container: true, child: Text(notice)),
           if (c.clipboardRetryAvailable)
             TextButton(
               onPressed: c.enabled ? paste : null,

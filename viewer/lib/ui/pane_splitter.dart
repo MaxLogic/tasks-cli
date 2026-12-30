@@ -28,6 +28,7 @@ class _PaneSplitterState extends State<PaneSplitter> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Semantics(
+      container: true,
       label: widget.label,
       hint: 'Drag or use Left and Right arrow keys to resize panels',
       onIncrease: () => _step(20),
@@ -51,6 +52,7 @@ class _PaneSplitterState extends State<PaneSplitter> {
           cursor: SystemMouseCursors.resizeColumn,
           child: Tooltip(
             message: widget.label,
+            excludeFromSemantics: true,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onHorizontalDragStart: (_) => _pending = 0,

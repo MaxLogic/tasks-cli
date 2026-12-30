@@ -73,6 +73,11 @@ void main() {
         ),
       ),
     );
+    final splitter = tester.getSemantics(find.byType(PaneSplitter));
+    expect(splitter.label, 'Resize panels');
+    expect(splitter.tooltip, isEmpty);
+    expect(splitter.hint, contains('Left and Right'));
+    expect(visualTooltip('Resize panels'), findsOneWidget);
     await tester.drag(find.byType(PaneSplitter), const Offset(100, 0));
     expect(movement, greaterThan(0));
     expect(saves, 1);

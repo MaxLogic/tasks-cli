@@ -101,6 +101,42 @@ void main() {
         i,
   };
 
+  void expectInlineNotice(WidgetTester tester, String notice) {
+    final result = tester.getSemantics(find.text(notice)).getSemanticsData();
+    expect(result.label, notice);
+    expect(result.flagsCollection.isLiveRegion, isFalse);
+    final list = tester.getSemantics(find.byType(AccessibleVirtualList));
+    expect(list.label, contains('Delete detaches the selected attachments'));
+    for (var node = list.parent; node != null; node = node.parent) {
+      expect(node.label, isNot(contains(notice)));
+      expect(node.tooltip, isNot(contains('Detach selected attachments')));
+    }
+  }
+
+  selectionTest(
+    'inline outcomes and the Detach tooltip do not name the attachment list',
+    (tester) async {
+      const notice = 'Opened file-0.log';
+      rig.controller.notice = notice;
+      await mount(tester);
+      panel.focusList();
+      await tester.pumpAndSettle();
+      expectInlineNotice(tester, notice);
+      final button = tester
+          .getSemantics(find.widgetWithText(TextButton, 'Detach (Alt+X)'))
+          .getSemanticsData();
+      expect(button.label, 'Detach (Alt+X)');
+      expect(button.hint, contains('Delete'));
+      expect(button.flagsCollection.isButton, isTrue);
+      expect(
+        visualTooltip(
+          'Detach selected attachments (Delete on the attachment list)',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
   selectionTest(
     'plain moves and programmatic selection do not announce counts',
     (tester) async {
@@ -463,6 +499,7 @@ void main() {
         expect(panel.item?.name, 'file-4.log');
         expect(panel.list.hasListFocus, isTrue);
         expect(rig.announcements.last, 'Detached 3 attachments');
+        expectInlineNotice(tester, 'Detached 3 attachments');
       },
     );
   }
@@ -482,6 +519,7 @@ void main() {
       await tester.tap(find.text('Cancel (Alt+C)'));
       await tester.pumpAndSettle();
       expect(selected(tester), {1, 3});
+      expect(rig.announcements, isNot(contains(startsWith('Detached '))));
       expect(rig.launcher.launches, hasLength(1));
       await tester.sendKeyEvent(LogicalKeyboardKey.delete);
       await tester.pumpAndSettle();
