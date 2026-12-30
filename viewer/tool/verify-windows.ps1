@@ -30,7 +30,8 @@ clipboard:
      all integration defines to the full suite, preserving the shipped CLI;
   7. builds the Windows release and packages it with `package.ps1`, which
      launch-tests the copy from a path with spaces and non-ASCII characters;
-  8. launches the packaged release and checks its external Windows UIA tree;
+  8. checks the packaged accessibility tree and normal exit with the last
+     MSAA announcement still held by the external probe;
   9. writes `verify-summary.json` and `verify-summary.md` into the evidence
      root, including the V01..V13 rows that stay unavailable without a human.
 
@@ -1482,6 +1483,10 @@ function Invoke-VerifyWindows {
             # here rather than the bare name.
             $uiaExpectedProjectName = "$($uiaAlphaProject.name) ($($uiaAlphaProject.project_key))"
             $uiaCommand = (Get-Command -Name 'pwsh' -ErrorAction Stop).Source
+            # Use an isolated, silent profile for the MSAA alert lifetime test.
+            $settingsFile = Join-Path $uiaFixture.SettingsRoot 'viewer-settings.json'
+            '{"schema_version":1,"announcement_mode":"nvdaOnly","bella_volume_percent":0}' |
+                Out-File -LiteralPath $settingsFile -Encoding utf8 -NoClobber
             $uiaArguments = @('-NoProfile', '-File', $UiaProbeToolPath,
                 '-BundleRoot', $packageResult.OutputRoot,
                 '-FixtureCli', $hookCli,
@@ -1492,9 +1497,9 @@ function Invoke-VerifyWindows {
                 '-ExpectedTotalCount', [string]$uiaFixture.AlphaTotal,
                 '-TimeoutSeconds', [string]$UiaTimeoutSeconds)
             # At most two startup waits (bare-FLUTTERVIEW retry) and one Settings
-            # readiness wait, plus process startup and both cleanup waits.
+            # readiness wait, one alert wait and one normal close, plus cleanup.
             $uiaResult = Invoke-CapturedProcess -FilePath $uiaCommand -Arguments $uiaArguments `
-                -WorkingDirectory $viewerFull -TimeoutSeconds (3 * $UiaTimeoutSeconds + 30)
+                -WorkingDirectory $viewerFull -TimeoutSeconds (5 * $UiaTimeoutSeconds + 30)
             $uiaLog = Write-GateLog -EvidenceRoot $evidence -Name '12-release-uia.txt' `
                 -Text (Format-GateLog -Command 'pwsh -NoProfile -File viewer/tool/verify-release-uia.ps1 (packaged release)' -Result $uiaResult)
             if ($uiaResult.TimedOut -or $uiaResult.ExitCode -ne 0) {
@@ -1508,6 +1513,8 @@ function Invoke-VerifyWindows {
                 Join-Path $viewerFull 'build/windows/x64/runner/Release/data/app.so'
             } else { Join-Path $selectedPackageSource 'data/app.so' }
             if (-not $uiaProof.Ok -or -not $uiaProof.SettingsChecks.Ok -or
+                $uiaProof.Shutdown.ExitCode -ne 0 -or
+                ($uiaProof.AccessibilityBackend -eq 'MSAA' -and -not $uiaProof.Shutdown.HeldAlert) -or
                 $uiaProof.ViewerSha256 -ne $packageResult.ViewerExeSha256 -or
                 $uiaProof.CliSha256 -ne $packageResult.CliExeSha256 -or
                 $uiaProof.FixtureCliSha256 -ne (Get-FileSha256 -Path $hookCli) -or
@@ -1520,7 +1527,7 @@ function Invoke-VerifyWindows {
             $uiaStatus = 'passed'
             Add-VerifyGate -Gates $gates -Id 'G11' -Name 'packaged release UI Automation' -Status 'passed' `
                 -Command 'viewer/tool/verify-release-uia.ps1' -Log $uiaLog `
-                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes; project region and Settings exposed; app.so sha256 $($uiaProof.AppSha256)"
+                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes, project region and Settings exposed, held alert $($uiaProof.Shutdown.HeldAlert), exit $($uiaProof.Shutdown.ExitCode), app.so sha256 $($uiaProof.AppSha256)"
         }
 
     }
