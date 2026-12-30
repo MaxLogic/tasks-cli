@@ -18,6 +18,55 @@ import 'package:tasks_viewer/ui/editor_dialogs.dart';
 import 'package:tasks_viewer/ui/viewer_controls.dart';
 
 void main() {
+  for (final (scenario, from, expectedIndex, expectedId) in [
+    ('remove middle', 150, 150, 152),
+    ('remove final page', 200, 199, 200),
+    ('refilter', 150, 0, 2),
+  ]) {
+    testWidgets('lookup focused fallback after $scenario', (tester) async {
+      final d = ModelViewerDriver(
+        tester,
+        ModelStore(
+          supportsSelectionLookup: true,
+          count: 201,
+          delay: const Duration(milliseconds: 50),
+        ),
+      );
+      await d.mount();
+      await d.select(ViewerRegion.tasks, from);
+      final tasks = d.h.model.tasks!;
+      expect(tasks.selectedTaskId, from + 1);
+      // Check the atomic publication before Flutter can refocus row zero.
+      final epoch = tasks.resultEpoch;
+      final published = <int?>[];
+      void record() {
+        if (tasks.resultEpoch != epoch && published.isEmpty) {
+          published.add(tasks.selectedTaskId);
+        }
+      }
+
+      tasks.addListener(record);
+      d.store.reads.clear();
+      d.store.taskRequests.clear();
+      if (scenario == 'refilter') {
+        tasks.setQuery('needle');
+        await d.start(tasks.submitQuery());
+      } else {
+        await pressKey(tester, LogicalKeyboardKey.keyD);
+        await d.settle();
+        expect(d.store.writer.requests, hasLength(1));
+      }
+      expect(d.store.taskRequests.first.locateId, from + 1);
+      tasks.removeListener(record);
+      expect(published, [expectedId]);
+      expect(d.store.taskRequests.length, lessThanOrEqualTo(2));
+      expect(tasks.selectedTaskId, expectedId);
+      expect(d.h.list(ViewerRegion.tasks).selectedIndex, expectedIndex);
+      expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, expectedIndex);
+      expect(d.h.model.detail!.detail?.id, expectedId);
+      await d.close();
+    });
+  }
   test(
     'lookup restores a saved task with an obsolete hint across every ordering',
     () async {
