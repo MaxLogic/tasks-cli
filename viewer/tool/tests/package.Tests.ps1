@@ -96,6 +96,7 @@ class Program {
 '@
         $cliSource = @'
 using System;
+using System.IO;
 using System.Linq;
 class Program {
     static int Main(string[] args) {
@@ -104,7 +105,29 @@ class Program {
             return 0;
         }
         if (args.Contains("viewer") && args.Contains("info")) {
-            Console.WriteLine("{\"schema_version\":1,\"project_id\":null,\"data\":{\"protocol_version\":9}}");
+            if (Environment.GetEnvironmentVariable("LOCALAPPDATA") != Environment.CurrentDirectory) return 90;
+            int index = Array.IndexOf(args, "--data-root");
+            if (index < 0 || index + 1 >= args.Length || !args.Contains("json")) return 91;
+            string root = args[index + 1];
+            string mode = Environment.GetEnvironmentVariable("FAKE_PACKAGE_INFO");
+            string empty = Path.Combine(Directory.GetParent(Environment.CurrentDirectory).FullName, "unenrolled");
+            if (root == empty) {
+                if (Directory.Exists(root)) return 92;
+                if (mode == "created") Directory.CreateDirectory(root);
+                if (mode == "success") return 0;
+                if (mode == "malformed") {
+                    Console.Error.WriteLine("not JSON");
+                    return 2;
+                }
+                string message = mode == "other" ? "bad option" : "validation: an enrolled server profile is required; run tasks remote configure --help";
+                Console.Error.WriteLine("{\"schema_version\":1,\"error\":{\"code\":\"validation\",\"message\":\"" + message + "\"}}");
+                return 2;
+            }
+            if (root != Environment.GetEnvironmentVariable("FAKE_PACKAGE_CLIENT")) return 93;
+            string version = mode == "incompatible" ? "9" : mode == "string" ? "\"1\"" : "1";
+            string backend = mode == "backend" ? "unexpected" : "remote";
+            string schema = mode == "schema" ? "\"1\"" : "1";
+            Console.WriteLine("{\"schema_version\":" + schema + ",\"project_id\":null,\"data\":{\"backend\":\"" + backend + "\",\"protocol_version\":" + version + "}}");
             return 0;
         }
         Console.Error.WriteLine("unexpected arguments");
@@ -380,16 +403,45 @@ Describe 'package.ps1 launch probe' {
     AfterEach {
         Remove-Item Env:FAKE_VIEWER_STARTUP_EXIT -ErrorAction SilentlyContinue
         Remove-Item Env:FAKE_VIEWER_SLEEP_SECONDS -ErrorAction SilentlyContinue
+        Remove-Item Env:FAKE_PACKAGE_INFO,Env:FAKE_PACKAGE_CLIENT -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    It 'passes a bundle whose launch paths behave' {
+    It 'checks the enrollment refusal in a fresh root next to the copied bundle' {
         $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 60
         $result.Ok | Should -BeTrue
         @($result.Cases).Count | Should -Be 4
-        $result.ProtocolVersion | Should -Be 9
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').ExitCode | Should -Be 2
+        $result.ProtocolVersion | Should -BeNullOrEmpty
         $result.LaunchRoot | Should -BeLike '*gęślą*'
         $result.LaunchRoot | Should -BeLike '* *'
+    }
+
+    It 'also checks the hosted viewer protocol using only the supplied fixture' {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'enrolled Łódź'
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeTrue
+        @($result.Cases).Count | Should -Be 5
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').ExitCode | Should -Be 0
+        $result.ProtocolVersion | Should -Be 1
+    }
+
+    It 'rejects a broken unenrolled probe (<_>)' -ForEach @('other', 'success', 'created', 'malformed') {
+        $env:FAKE_PACKAGE_INFO = $_
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 30
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeFalse
+    }
+
+    It 'rejects an incompatible hosted response (<_>) even when the missing-profile check passed' -ForEach @('incompatible', 'backend', 'string', 'schema') {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'synthetic'
+        $env:FAKE_PACKAGE_INFO = $_
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeTrue
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').Ok | Should -BeFalse
     }
 
     It 'fails and kills the process when a launch path never returns' {

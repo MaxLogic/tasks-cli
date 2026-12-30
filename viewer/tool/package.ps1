@@ -16,8 +16,10 @@ under a path with spaces and non-ASCII characters.
 
 The launch test is headless on purpose. It exercises the `--startup` opt-out
 exit path (a saved `start_with_windows: false` launch must return before any
-window exists), the argument-error path and the packaged CLI, and it fails when
-a process does not exit by itself. It never delivers keyboard or mouse input,
+window exists), the argument-error path and the packaged CLI. A fresh client
+must report missing enrollment. The full verifier also supplies a synthetic
+client for a signed protocol check. A timeout fails the launch test.
+It never delivers keyboard or mouse input,
 so it is safe to run on a workstation that is in use. Opening the real window
 and the NVDA walkthroughs stay manual and are not claimed here.
 
@@ -311,7 +313,7 @@ function Write-BundleHashFile {
     Set-Content -LiteralPath $HashPath -Value @($lines) -Encoding utf8NoBOM
 }
 
-function Invoke-CapturedProcess {
+function Invoke-BundleLaunchProcess {
     <#
     .SYNOPSIS
     Runs one process with captured output and a hard timeout.
@@ -333,6 +335,14 @@ function Invoke-CapturedProcess {
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $FilePath
     $startInfo.WorkingDirectory = $WorkingDirectory
+    # Keep even a regression in profile selection away from the operator's
+    # enrollment. Only the copied launch processes see this environment.
+    $startInfo.Environment['LOCALAPPDATA'] = $WorkingDirectory
+    $startInfo.Environment['APPDATA'] = $WorkingDirectory
+    $startInfo.Environment['TASKS_NO_SENTRY'] = '1'
+    foreach ($name in 'TASKS_CLIENT_DIR', 'TASKS_PROJECT', 'TASKS_WINDOWS_EXE') {
+        [void]$startInfo.Environment.Remove($name)
+    }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
@@ -403,7 +413,9 @@ function Invoke-BundleLaunchTest {
         [string]$WorkingRoot,
 
         [Parameter(Mandatory)]
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+
+        [string]$LaunchClientRoot
     )
 
     $launchRoot = Join-Path -Path $WorkingRoot -ChildPath ("Maks Zaźółć gęślą jaźń {0}" -f [guid]::NewGuid().ToString('n').Substring(0, 8))
@@ -416,7 +428,7 @@ function Invoke-BundleLaunchTest {
     $cliExe = Join-Path -Path $copyRoot -ChildPath 'tasks.exe'
     $cases = [System.Collections.Generic.List[object]]::new()
 
-    $optOut = Invoke-CapturedProcess -FilePath $viewerExe `
+    $optOut = Invoke-BundleLaunchProcess -FilePath $viewerExe `
         -Arguments @('--startup', '--settings-root', $settingsRoot) `
         -WorkingDirectory $copyRoot -TimeoutSeconds $TimeoutSeconds
     $cases.Add([pscustomobject]@{
@@ -426,7 +438,7 @@ function Invoke-BundleLaunchTest {
             Ok       = (-not $optOut.TimedOut) -and ($optOut.ExitCode -eq 0)
         })
 
-    $badArgs = Invoke-CapturedProcess -FilePath $viewerExe -Arguments @('--test-mode') `
+    $badArgs = Invoke-BundleLaunchProcess -FilePath $viewerExe -Arguments @('--test-mode') `
         -WorkingDirectory $copyRoot -TimeoutSeconds $TimeoutSeconds
     $cases.Add([pscustomobject]@{
             Name     = 'argument-error'
@@ -436,7 +448,7 @@ function Invoke-BundleLaunchTest {
                 $badArgs.StdErr.Contains('Test mode requires', [System.StringComparison]::Ordinal)
         })
 
-    $version = Invoke-CapturedProcess -FilePath $cliExe -Arguments @('--version') `
+    $version = Invoke-BundleLaunchProcess -FilePath $cliExe -Arguments @('--version') `
         -WorkingDirectory $copyRoot -TimeoutSeconds $TimeoutSeconds
     $cases.Add([pscustomobject]@{
             Name     = 'cli-version'
@@ -446,19 +458,53 @@ function Invoke-BundleLaunchTest {
                 (-not [string]::IsNullOrWhiteSpace($version.StdOut))
         })
 
-    $info = Invoke-CapturedProcess -FilePath $cliExe -Arguments @('--format', 'json', 'viewer', 'info') `
+    $emptyRoot = Join-Path $launchRoot 'unenrolled'
+    $missing = Invoke-BundleLaunchProcess -FilePath $cliExe `
+        -Arguments @('--data-root', $emptyRoot, '--format', 'json', 'viewer', 'info') `
         -WorkingDirectory $copyRoot -TimeoutSeconds $TimeoutSeconds
-    $protocolVersion = -1
-    if (-not $info.TimedOut -and $info.ExitCode -eq 0) {
-        $parsed = $info.StdOut | ConvertFrom-Json
-        $protocolVersion = [int]$parsed.data.protocol_version
+    $refused = $false
+    if (-not $missing.TimedOut -and $missing.ExitCode -eq 2 -and
+        [string]::IsNullOrWhiteSpace($missing.StdOut) -and -not (Test-Path -LiteralPath $emptyRoot)) {
+        try {
+            $reply = ConvertFrom-Json -InputObject $missing.StdErr -NoEnumerate -ErrorAction Stop
+            $refused = $reply.schema_version -is [long] -and $reply.schema_version -eq 1 -and
+                $reply.error.code -is [string] -and $reply.error.code -ceq 'validation' -and
+                $reply.error.message -is [string] -and
+                $reply.error.message.Contains('enrolled server profile') -and
+                $reply.error.message.Contains('tasks remote configure')
+        }
+        catch { $refused = $false }
     }
     $cases.Add([pscustomobject]@{
-            Name     = 'cli-viewer-info'
-            TimedOut = $info.TimedOut
-            ExitCode = $info.ExitCode
-            Ok       = (-not $info.TimedOut) -and ($info.ExitCode -eq 0) -and ($protocolVersion -ge 1)
+            Name     = 'cli-missing-profile'
+            TimedOut = $missing.TimedOut
+            ExitCode = $missing.ExitCode
+            Ok       = $refused
         })
+
+    $protocolVersion = $null
+    if (-not [string]::IsNullOrWhiteSpace($LaunchClientRoot)) {
+        $info = Invoke-BundleLaunchProcess -FilePath $cliExe `
+            -Arguments @('--data-root', $LaunchClientRoot, '--format', 'json', 'viewer', 'info') `
+            -WorkingDirectory $copyRoot -TimeoutSeconds $TimeoutSeconds
+        if (-not $info.TimedOut -and $info.ExitCode -eq 0) {
+            try {
+                $reply = ConvertFrom-Json -InputObject $info.StdOut -NoEnumerate -ErrorAction Stop
+                if ($reply.schema_version -is [long] -and $reply.schema_version -eq 1 -and
+                    $reply.data.backend -is [string] -and $reply.data.backend -ceq 'remote' -and
+                    $reply.data.protocol_version -is [long]) {
+                    $protocolVersion = $reply.data.protocol_version
+                }
+            }
+            catch { $protocolVersion = $null }
+        }
+        $cases.Add([pscustomobject]@{
+                Name     = 'cli-viewer-info'
+                TimedOut = $info.TimedOut
+                ExitCode = $info.ExitCode
+                Ok       = $protocolVersion -eq 1
+            })
+    }
 
     return [pscustomobject]@{
         LaunchRoot      = $launchRoot
@@ -554,7 +600,7 @@ function Get-PackageCopyManifest {
     foreach ($entry in $files.GetEnumerator()) { "$($entry.Value)  $($entry.Key)" }
 }
 
-function Get-PackageFlutterBuildArguments {
+function Get-PackageFlutterBuildArgument {
     <#
     .SYNOPSIS
     Builds Flutter Windows release arguments, injecting optional build-time Sentry defines.
@@ -628,7 +674,7 @@ function Invoke-PackageFlutterBuild {
         [string]$SourceCommit
     )
     $buildArgs = if (-not [string]::IsNullOrWhiteSpace($RepositoryRoot)) {
-        @(Get-PackageFlutterBuildArguments -ViewerRoot $ViewerRoot -RepositoryRoot $RepositoryRoot -SourceCommit $SourceCommit)
+        @(Get-PackageFlutterBuildArgument -ViewerRoot $ViewerRoot -RepositoryRoot $RepositoryRoot -SourceCommit $SourceCommit)
     }
     else {
         @('build', 'windows', '--release')
@@ -680,6 +726,8 @@ function Invoke-PackageTool {
         [string]$EvidenceRoot,
 
         [string]$WorkingRoot,
+
+        [string]$LaunchClientRoot,
 
         [int]$LaunchTimeoutSeconds = 60,
 
@@ -874,7 +922,8 @@ function Invoke-PackageTool {
     if ($findings.Count -eq 0) {
         Write-PackageMessage -Message 'package: launch-testing the copy from a path with spaces and non-ASCII characters'
         try {
-            $launchResult = Invoke-BundleLaunchTest -BundleRoot $outputFull -WorkingRoot $WorkingRoot -TimeoutSeconds $LaunchTimeoutSeconds
+            $launchResult = Invoke-BundleLaunchTest -BundleRoot $outputFull -WorkingRoot $WorkingRoot `
+                -TimeoutSeconds $LaunchTimeoutSeconds -LaunchClientRoot $LaunchClientRoot
             foreach ($case in $launchResult.Cases) {
                 $state = if ($case.Ok) { 'ok' } else { 'FAILED' }
                 Write-PackageMessage -Message ("package: launch case {0}: {1} (exit {2})" -f $case.Name, $state, $case.ExitCode)

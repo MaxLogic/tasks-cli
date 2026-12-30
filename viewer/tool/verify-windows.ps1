@@ -1381,7 +1381,8 @@ function Invoke-VerifyWindows {
             -Command "flutter test test/integration/viewer_e2e_headless_test.dart --dart-define=$e2eDefine" -Log $e2eLog `
             -Detail "passed $($e2eCounts.Passed), skipped 0, on a freshly seeded store"
 
-        Close-HostedTestFixture -Fixture $e2eFixture.Authority
+        # G10 needs this enrollment to check the packaged CLI, even on
+        # headless runners where the separate window check is unavailable.
         Write-VerifyMessage -Message 'verify: flutter build windows --release'
         $windowsBuild = Invoke-FlutterCommand -Launcher $launcher -Arguments @('build', 'windows', '--release') `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
@@ -1405,10 +1406,15 @@ function Invoke-VerifyWindows {
             }
             Invoke-PackageTool -ViewerRoot $viewerFull -RepositoryRoot $repositoryFull -OutputRoot $selectedPackageOutput `
                 -CliExecutable $packageCliExecutable -EvidenceRoot $evidence -WorkingRoot $packageWorkingRoot `
-                -PackageParentRoot $selectedPackageParent -PackageSourceRoot $selectedPackageSource
+                -PackageParentRoot $selectedPackageParent -PackageSourceRoot $selectedPackageSource `
+                -LaunchClientRoot $e2eFixtureResolved
         }
+        Close-HostedTestFixture -Fixture $e2eFixture.Authority
         $packageHash = Assert-BundleHash -BundleRoot $packageResult.OutputRoot
         $packageFindings = @($packageResult.Findings)
+        if ($null -eq $packageResult.LaunchTest -or $packageResult.LaunchTest.ProtocolVersion -ne 1) {
+            $packageFindings += 'The packaged CLI did not confirm hosted viewer protocol 1 with the test client.'
+        }
         $hashFindings = @($packageHash.Findings)
         foreach ($finding in $packageFindings) {
             $findings.Add("packaging: $finding")
@@ -1447,7 +1453,7 @@ function Invoke-VerifyWindows {
             $packageLines.Add("hash_finding: $finding")
         }
         $packageLog = Write-GateLog -EvidenceRoot $evidence -Name '11-package.txt' -Text ($packageLines -join "`n")
-        if (-not $packageResult.Ok -or $hashFindings.Count -gt 0) {
+        if (-not $packageResult.Ok -or $packageFindings.Count -gt 0 -or $hashFindings.Count -gt 0) {
             throw "The packaged bundle has $($packageFindings.Count) finding(s) and $($hashFindings.Count) hash finding(s); see $packageLog"
         }
         Add-VerifyGate -Gates $gates -Id 'G10' -Name 'portable release bundle' -Status 'passed' `
