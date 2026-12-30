@@ -101,6 +101,53 @@ void main() {
       }
     });
   }
+  testWidgets('each three-pane step saves only the two adjacent changes', (
+    tester,
+  ) async {
+    final saved = <(int, int, int)>[];
+    await pumpRealViewer(
+      tester,
+      settings: const ViewerSettingsDraft(
+        projectsPanePercent: 24,
+        tasksPanePercent: 24,
+        detailsPanePercent: 32,
+      ),
+      onSettingsChanged: (draft) => saved.add((
+        draft.projectsPanePercent,
+        draft.tasksPanePercent,
+        draft.detailsPanePercent,
+      )),
+    );
+    final dividers = find.byType(PaneSplitter);
+    final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+    for (final index in [0, 1]) {
+      final node = tester.getSemantics(dividers.at(index));
+      owner.performAction(node.id, ui.SemanticsAction.increase);
+      await tester.pumpAndSettle();
+    }
+    expect(saved, [(25, 23, 32), (25, 24, 31)]);
+  });
+  testWidgets('moving left cannot grow the right pane past its limit', (
+    tester,
+  ) async {
+    final viewer = await pumpRealViewer(
+      tester,
+      settings: const ViewerSettingsDraft(
+        projectsPanePercent: 20,
+        tasksPanePercent: 20,
+        detailsPanePercent: 60,
+      ),
+    );
+    final node = tester.getSemantics(find.byType(PaneSplitter).last);
+    final before = node.getSemanticsData();
+    expect(before.value, '40%');
+    expect(before.decreasedValue, before.value);
+    final owner = tester.binding.renderViews.single.owner!.semanticsOwner!;
+    owner.performAction(node.id, ui.SemanticsAction.decrease);
+    await tester.pumpAndSettle();
+    expect(viewer.shell.settings.tasksPanePercent, 20);
+    expect(viewer.shell.settings.detailsPanePercent, 60);
+  });
   testWidgets('a step moves at least one unit with small pane weights', (
     tester,
   ) async {

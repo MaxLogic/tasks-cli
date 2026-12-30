@@ -542,6 +542,7 @@ Future<RealViewerHarness> pumpRealViewer(
   WidgetTester tester, {
   FakeWorkspaceReads? reads,
   ViewerSettingsDraft settings = const ViewerSettingsDraft(),
+  ValueChanged<ViewerSettingsDraft>? onSettingsChanged,
   Size surface = const Size(1600, 900),
   AnnouncementMode mode = AnnouncementMode.nvdaOnly,
   TaskUpdateWriter? update,
@@ -583,6 +584,7 @@ Future<RealViewerHarness> pumpRealViewer(
         ),
         announcements: announcements,
         initialSettings: settings,
+        onSettingsChanged: onSettingsChanged,
         viewerClipboard: clipboard,
         drafts: drafts,
         closeGuard: closeGuard,
