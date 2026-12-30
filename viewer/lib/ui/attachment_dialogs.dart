@@ -261,7 +261,36 @@ class AttachmentPanelState extends State<AttachmentPanel> {
       c.noSelection();
       return;
     }
-    final succeeded = await c.detachMany(
+    final controller = c;
+    void restoreFocus(bool succeeded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || controller != c || !controller.current) return;
+        if (succeeded) {
+          // Choose the closest survivor in original positions, preferring
+          // the following row when both neighbours are equally close.
+          final remaining = c.task.attachments;
+          int? nearest;
+          var distance = before.length + 1;
+          for (var i = 0; i < remaining.length; i++) {
+            final old = before.indexWhere((item) => item.id == remaining[i].id);
+            final gap = old < 0 ? before.length : (old - focused).abs();
+            if (gap < distance || (gap == distance && old >= focused)) {
+              distance = gap;
+              nearest = i;
+            }
+          }
+          list.selectIndex(nearest);
+          if (nearest != null) list.goToIndex(nearest);
+          list.focusRegion();
+        } else if (returnToList) {
+          list.focusRegion();
+        } else if (previousFocus?.canRequestFocus == true) {
+          previousFocus!.requestFocus();
+        }
+      });
+    }
+
+    final succeeded = await controller.detachMany(
       selected,
       () =>
           widget.api?.settings.confirmationEnabled(
@@ -292,33 +321,9 @@ class AttachmentPanelState extends State<AttachmentPanel> {
               ),
               CommandScope.attachmentDetach,
             ),
+      onDetached: () => restoreFocus(true),
     );
-    if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (succeeded) {
-        // Compare original positions so removing rows before the focused row
-        // does not turn an adjacent survivor into an unrelated index jump.
-        final remaining = c.task.attachments;
-        int? nearest;
-        var distance = before.length + 1;
-        for (var i = 0; i < remaining.length; i++) {
-          final old = before.indexWhere((item) => item.id == remaining[i].id);
-          final gap = old < 0 ? before.length : (old - focused).abs();
-          if (gap < distance || (gap == distance && old >= focused)) {
-            distance = gap;
-            nearest = i;
-          }
-        }
-        list.selectIndex(nearest);
-        if (nearest != null) list.goToIndex(nearest);
-        list.focusRegion();
-      } else if (returnToList) {
-        list.focusRegion();
-      } else if (previousFocus?.canRequestFocus == true) {
-        previousFocus!.requestFocus();
-      }
-    });
+    if (!succeeded) restoreFocus(false);
   }
 
   Future<void> view() async {

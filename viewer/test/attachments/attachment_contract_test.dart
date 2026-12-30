@@ -1161,58 +1161,174 @@ void main() {
     expect(rig.refreshes, 0);
     expect(rig.launcher.launches.length, 3);
   });
+  Future<
+    ({
+      DetailLauncher launcher,
+      GatedWorkspaceReads backend,
+      ViewerWorkspaceModel model,
+      AttachmentController controller,
+    })
+  >
+  openAttachments(WidgetTester tester, {bool twoFiles = false}) async {
+    tester.view.physicalSize = const Size(1600, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final launcher = DetailLauncher(true);
+    if (twoFiles) {
+      launcher.attachments.add({
+        ...metadata,
+        'id': 13,
+        'display_id': 'A13',
+        'name': 'second.log',
+      });
+    }
+    final client = ViewerCliClient(
+      environment: rig.client.environment,
+      launcher: launcher,
+      executableExists: (_) => true,
+    );
+    final backend = GatedWorkspaceReads(
+      tasks: {
+        '00000000-0000-4000-8000-000000000001': [
+          support
+              .testTaskItem(42)
+              .withAttachmentWrite(task(), launcher.attachments.length),
+          for (var id = 43; id <= 246; id++) support.testTaskItem(id),
+        ],
+      },
+    );
+    final announcements = AnnouncementController(
+      clipPlayer: support.RecordingClipPlayer(),
+    );
+    addTearDown(announcements.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ViewerWorkspaceHost(
+          environment: rig.client.environment,
+          readers: ViewerDataReader(
+            projects: backend,
+            tasks: backend,
+            detail: client,
+            update: client,
+            probe: client.probe,
+          ),
+          announcements: announcements,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final model = tester
+        .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
+        .model;
+    model.selectProjectIndex(0);
+    await tester.pumpAndSettle();
+    await model.openTaskIndex(0);
+    await tester.pumpAndSettle();
+    await support.pressKey(tester, LogicalKeyboardKey.f3);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit3);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+    final controller = tester
+        .widget<AttachmentPanel>(find.byType(AttachmentPanel))
+        .controller;
+    return (
+      launcher: launcher,
+      backend: backend,
+      model: model,
+      controller: controller,
+    );
+  }
+
+  testWidgets('keyboard detach keeps focus during refresh and respects F2', (
+    tester,
+  ) async {
+    final (:launcher, :backend, :model, :controller) = await openAttachments(
+      tester,
+      twoFiles: true,
+    );
+    final panel = tester.state<AttachmentPanelState>(
+      find.byType(AttachmentPanel),
+    );
+    panel.list.goToIndex(1);
+    panel.focusList();
+    await tester.pumpAndSettle();
+    expect(panel.list.focusedRowIndex, 1);
+    backend.tasks[model.selectedProjectId!]![0] = support
+        .testTaskItem(42)
+        .withAttachmentWrite(
+          task().withAttachmentWrite(
+            version: 8,
+            updatedMs: 1234,
+            attachments: task().attachments,
+          ),
+          1,
+        );
+    backend.taskReadStarted = Completer<void>();
+    backend.releaseTaskRead = Completer<void>();
+    await support.pressKey(tester, LogicalKeyboardKey.delete);
+    await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+    expect(backend.taskReadStarted!.isCompleted, isTrue);
+    expect(controller.busy, isTrue);
+    expect(controller.notice, isNot(startsWith('Detached')));
+    expect(panel.item?.name, 'run.log');
+    expect(panel.list.focusedRowIndex, 0);
+    expect(panel.list.hasListFocus, isTrue);
+    await support.pressKey(tester, LogicalKeyboardKey.f2);
+    final tasks = panel.widget.api!.handlesFor(ViewerRegion.tasks).list;
+    expect(tasks.hasListFocus, isTrue);
+    backend.releaseTaskRead!.complete();
+    await tester.pumpAndSettle();
+    expect(controller.busy, isFalse);
+    expect(controller.notice, 'Detached second.log');
+    expect(tasks.hasListFocus, isTrue);
+    expect(
+      launcher.calls.where((args) => args.contains('detach')),
+      hasLength(1),
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'locked refresh preserves confirmed detach and reports success once',
+    (tester) async {
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
+      );
+      backend.taskFailure = const ViewerCliErrorFailure(
+        code: 'locked',
+        message: 'locked',
+        exitCode: 4,
+      );
+      final reads = backend.taskRequests.length;
+      expect(
+        await controller.detachMany(
+          controller.task.attachments,
+          () async => true,
+        ),
+        isTrue,
+      );
+      await tester.pumpAndSettle();
+      expect(controller.busy, isFalse);
+      expect(controller.notice, 'Detached run.log');
+      expect(controller.noticeAnnounced, isTrue);
+      expect(backend.taskRequests.length, reads + 1);
+      expect(model.tasks!.refreshFailure, isNotNull);
+      expect(model.tasks!.selectedItem!.version, 8);
+      expect(model.detail!.detail!.version, 8);
+      expect(model.detail!.detail!.attachments, isEmpty);
+      expect(
+        launcher.calls.where((args) => args.contains('detach')),
+        hasLength(1),
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets(
     'attachment writes refresh the list once and reuse the detail reply',
     (tester) async {
-      tester.view.physicalSize = const Size(1600, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      final launcher = DetailLauncher(true);
-      final client = ViewerCliClient(
-        environment: rig.client.environment,
-        launcher: launcher,
-        executableExists: (_) => true,
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
       );
-      final backend = GatedWorkspaceReads(
-        tasks: {
-          '00000000-0000-4000-8000-000000000001': [
-            support.testTaskItem(42).withAttachmentWrite(task(), 1),
-            for (var id = 43; id <= 246; id++) support.testTaskItem(id),
-          ],
-        },
-      );
-      final announcements = AnnouncementController(
-        clipPlayer: support.RecordingClipPlayer(),
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ViewerWorkspaceHost(
-            environment: rig.client.environment,
-            readers: ViewerDataReader(
-              projects: backend,
-              tasks: backend,
-              detail: client,
-              update: client,
-              probe: client.probe,
-            ),
-            announcements: announcements,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      final model = tester
-          .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
-          .model;
-      model.selectProjectIndex(0);
-      await tester.pumpAndSettle();
-      await model.openTaskIndex(0);
-      await tester.pumpAndSettle();
-      await support.pressKey(tester, LogicalKeyboardKey.f3);
-      await support.pressAlt(tester, LogicalKeyboardKey.digit3);
-      await support.pressAlt(tester, LogicalKeyboardKey.digit5);
-      final controller = tester
-          .widget<AttachmentPanel>(find.byType(AttachmentPanel))
-          .controller;
       final reads = backend.taskRequests.length;
       var calls = launcher.calls.length;
       void publishRow(int version, int count) {
@@ -1279,7 +1395,6 @@ void main() {
       expect(model.tasks!.selectedTaskId, 246);
       expect(model.tasks!.pageFailure, isNull);
       await tester.pumpWidget(const SizedBox());
-      announcements.dispose();
     },
   );
   for (final navigation in ['history', 'task', 'project']) {
@@ -1814,7 +1929,11 @@ class DetailLauncher implements ProcessLauncher {
       await releaseMutation?.future;
       final detach = args.contains('detach');
       version++;
-      attachments = detach ? [] : [metadata];
+      attachments = detach
+          ? attachments
+                .where((item) => !args.contains(item['display_id']))
+                .toList()
+          : [metadata];
       response = envelope(detach ? 'attachment_detach' : 'attachment_add', {
         'id': 42,
         'display_id': 'TSK-042',

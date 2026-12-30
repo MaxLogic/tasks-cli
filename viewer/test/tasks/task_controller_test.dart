@@ -361,12 +361,21 @@ void main() {
           1,
           title: 'Edited while uploading',
         ).withAttachmentWrite(support.testTaskDetail(1, version: 3), 2);
-        reader.manualMode = false;
-        reader.responder = (_, query) async =>
-            syntheticPage(1, offset: 0, limit: 100, items: [authoritative]);
-        reader.manual.single.complete(
-          syntheticPage(1, offset: 0, limit: 100, items: [authoritative]),
+        final page = syntheticPage(
+          1,
+          offset: 0,
+          limit: 100,
+          items: [authoritative],
         );
+        reader.manual.single.complete(page);
+        await pumpEventQueue();
+        expect(reader.manual, hasLength(2));
+        expect(
+          settled,
+          isFalse,
+          reason: 'the post-write read is still pending',
+        );
+        reader.manual.last.complete(page);
         if (refresh != null) await refresh;
         await write;
         await pumpEventQueue();
