@@ -96,7 +96,14 @@ impl Authority {
             needs_human,
         } = request
         else {
-            return self.reader()?.run(|reader| {
+            // Comparing consecutive large snapshots can reuse memory in a
+            // PostgreSQL backend that previously returned a large blob.
+            let slot = if matches!(request, ReadRequest::History { event: None, .. }) {
+                self.prefer_download_reader()?
+            } else {
+                self.reader()?
+            };
+            return slot.run(|reader| {
                 let mut tx = reader.transaction()?;
                 let result = self.task_snapshot(&mut tx, project, request)?;
                 tx.commit()?;

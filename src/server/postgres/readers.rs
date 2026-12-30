@@ -35,7 +35,7 @@ impl Readers {
         }
     }
 
-    fn take(self: &Arc<Self>, download: bool) -> Result<Reader> {
+    fn take(self: &Arc<Self>, prefer_download: bool) -> Result<Reader> {
         let idle = self.idle.lock().map_err(|_| bad("reader lock failed"))?;
         let (mut idle, _) = self
             .available
@@ -43,7 +43,7 @@ impl Readers {
             .map_err(|_| bad("reader lock failed"))?;
         // The driver can retain a large bytea receive buffer per connection.
         // Reuse it when idle, without reserving a reader or waiting for it.
-        let preferred = if download {
+        let preferred = if prefer_download {
             idle.iter()
                 .rposition(|entry| entry.as_ref().is_some_and(|s| s.used_for_download))
         } else {
@@ -59,7 +59,7 @@ impl Readers {
         let mut slot = Reader {
             readers: self.clone(),
             client: None,
-            used_for_download: download,
+            used_for_download: false,
         };
         if let Some(Idle {
             mut client,
@@ -73,7 +73,7 @@ impl Readers {
             if !client.is_closed()
                 && (since.elapsed() < Duration::from_secs(1) || client.check_connection().is_ok())
             {
-                slot.used_for_download |= used_for_download;
+                slot.used_for_download = used_for_download;
                 slot.client = Some(client);
             }
         }
@@ -147,8 +147,14 @@ impl Authority {
         self.ready_reader(self.readers.take(false)?)
     }
 
-    pub(super) fn download_reader(&self) -> Result<Reader> {
+    pub(super) fn prefer_download_reader(&self) -> Result<Reader> {
         self.ready_reader(self.readers.take(true)?)
+    }
+
+    pub(super) fn download_reader(&self) -> Result<Reader> {
+        let mut reader = self.prefer_download_reader()?;
+        reader.used_for_download = true;
+        Ok(reader)
     }
 
     fn ready_reader(&self, mut slot: Reader) -> Result<Reader> {

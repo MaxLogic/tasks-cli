@@ -1442,7 +1442,8 @@ fn pg19_download_reuses_its_reader_without_reserving_it() {
     };
     let search = f.query(json!({"operation":"search","text":"match","ranked":true}));
     let list = || f.query(json!({"operation":"list","limit":1}));
-    let (between, during) = (list(), list());
+    let (between, later, during) = (list(), list(), list());
+    let history = f.query(json!({"operation":"history","id":"1","limit":100}));
     std::thread::scope(|scope| {
         // Release the ordinary reader last. A pure LIFO pool would pick it next.
         let mut tx = f.schema.0.transaction().unwrap();
@@ -1472,6 +1473,30 @@ fn pg19_download_reuses_its_reader_without_reserving_it() {
         );
         tx.commit().unwrap();
         search.join().unwrap();
+
+        // The same backend can reuse large allocations when comparing
+        // history. Return another reader last again before the next download.
+        let mut tx = f.schema.0.transaction().unwrap();
+        tx.batch_execute(
+            "LOCK dependencies IN ACCESS EXCLUSIVE MODE;
+             SAVEPOINT held; LOCK events IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+        let page = scope.spawn(|| send(history, 200));
+        let compared = blocked(&mut tx, "events", 1);
+        let ordinary = scope.spawn(|| send(later, 200));
+        blocked(&mut tx, "dependencies", 1);
+        tx.batch_execute("ROLLBACK TO held").unwrap();
+        assert_eq!(
+            page.join().unwrap()["output"]["data"]["items"][0]["event_id"],
+            1
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            ordinary.join().unwrap()["output"]["data"]["items"][0]["id"],
+            1
+        );
+        assert_eq!(compared, pid, "history missed the idle download reader");
 
         let mut tx = f.schema.0.transaction().unwrap();
         tx.batch_execute("LOCK attachment_blobs IN ACCESS EXCLUSIVE MODE")
