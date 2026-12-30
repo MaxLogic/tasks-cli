@@ -186,7 +186,8 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   String? announcement, notice;
   ViewerFailure? firstLoadError, refreshFailure, pageFailure;
   int _generation = 0;
-  bool _disposed = false, _running = false, _owedRefresh = false;
+  bool _disposed = false, _running = false;
+  ({K? id, int? hint, PagedSelectionSpec<T, K>? spec})? _owedRefresh;
   _Job<T, K>? _nextJob, _activeJob;
   _PageRequest? _activePage;
   final List<_PageRequest> _queue = [];
@@ -379,13 +380,17 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   /// A newer job inherits the debt; otherwise exactly one follow-up runs, even
   /// when the job that owed it failed.
   void _consumeOwedRefresh(_Job<T, K> job) {
-    if (!_owedRefresh || _nextJob != null || _disposed) return;
-    _owedRefresh = false;
+    final owed = _owedRefresh;
+    if (owed == null || _nextJob != null || _disposed) return;
+    _owedRefresh = null;
     unawaited(
       reload(
         _requestedSpec ?? job.spec,
         userInitiated: false,
         afterPatch: true,
+        restoreHint: owed.id == selectedId && identical(owed.spec, job.spec)
+            ? owed.hint
+            : null,
       ),
     );
   }
@@ -626,7 +631,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
       _announce(retainedText!);
     }
     _notify();
-    if (!job.afterPatch && !_owedRefresh) _prefetchNear(selectedIndex);
+    if (!job.afterPatch && _owedRefresh == null) _prefetchNear(selectedIndex);
   }
 
   void _reindex() {
@@ -768,7 +773,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   }) {
     if (_disposed) return;
     if (isLoading) {
-      _owedRefresh = true;
+      _owedRefresh = (id: selectedId, hint: refreshHint, spec: _requestedSpec);
       return;
     }
     final p = _published;

@@ -652,6 +652,11 @@ Future<void> retainedSequence(Run r, {required bool saved}) async {
   expect(excluded.selection.state, SelectionState.none);
 }
 
+/// Give the attachment a timestamp newer than every existing task.
+int nextAttachmentTime(ModelStore store, String projectId) =>
+    store.records[projectId]!.values.map((row) => row.updatedMs).reduce(max) +
+    1;
+
 /// Attachment replies owed across every way a reload can end.
 Future<void> attachmentReload(Run r) async {
   final d = r.d, store = d.store;
@@ -672,7 +677,7 @@ Future<void> attachmentReload(Run r) async {
     final tasks = d.h.model.tasks!;
     final updated = base.withAttachmentWrite(
       version: base.version + 1,
-      updatedMs: base.updatedMs + 1,
+      updatedMs: nextAttachmentTime(store, tasks.projectId),
       attachments: base.attachments,
     );
     store.records[tasks.projectId]![base.id] = updated;
@@ -1580,7 +1585,7 @@ void main() {
                   final base = d.store.records[tasks.projectId]![id]!;
                   final updated = base.withAttachmentWrite(
                     version: base.version + 1,
-                    updatedMs: base.updatedMs + 1,
+                    updatedMs: nextAttachmentTime(d.store, tasks.projectId),
                     attachments: base.attachments,
                   );
                   d.store.records[tasks.projectId]![id] = updated;

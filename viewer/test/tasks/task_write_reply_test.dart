@@ -361,6 +361,91 @@ void main() {
     });
   }
 
+  TaskDetail confirmAttachment(ModelViewerDriver d) {
+    final tasks = d.h.model.tasks!, base = d.h.model.detail!.detail!;
+    final updated = base.withAttachmentWrite(
+      version: base.version + 1,
+      updatedMs: 1800000000000,
+      attachments: base.attachments,
+    );
+    d.store.records[tasks.projectId]![base.id] = updated;
+    d.store.version++;
+    d.h.model.applyAttachmentWrite(
+      tasks.projectId,
+      updated,
+      0,
+      base.version,
+      historyVisible: false,
+    );
+    return updated;
+  }
+
+  for (final direction in SortDirection.values) {
+    for (final duringRefresh in [false, true]) {
+      testWidgets(
+        'attachment newest row ${direction.name} during refresh=$duringRefresh',
+        (tester) async {
+          final store = ModelStore(
+            count: 205,
+            delay: const Duration(milliseconds: 150),
+          );
+          final d = ModelViewerDriver(tester, store);
+          await d.mount();
+          final tasks = d.h.model.tasks!;
+          tasks.setSort(TaskSort.updated);
+          tasks.setDirection(direction);
+          await d.settle();
+          await d.select(ViewerRegion.tasks, 150);
+          final token = tasks.snapshotToken;
+          if (duringRefresh) {
+            unawaited(tasks.refresh());
+            await d.pump(50);
+            expect(store.activeReads, 1);
+          }
+          store.reads.clear();
+          store.detailRequests.clear();
+          final updated = confirmAttachment(d);
+          await d.settle();
+          final expected = direction == SortDirection.ascending ? 204 : 0;
+          expect(store.reads.map((r) => r.outcome), ['ok']);
+          expect(store.detailRequests, isEmpty);
+          expect(tasks.snapshotToken, isNot(token));
+          expect(tasks.selectedTaskId, updated.id);
+          expect(tasks.selectedIndex, expected);
+          expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, expected);
+          expect(d.h.model.detail!.detail, same(updated));
+          await d.close();
+        },
+      );
+    }
+  }
+
+  testWidgets('attachment row survives a failed snapshot refresh', (
+    tester,
+  ) async {
+    final store = ModelStore(count: 205);
+    final d = ModelViewerDriver(tester, store);
+    await d.mount();
+    await d.select(ViewerRegion.tasks, 150);
+    final tasks = d.h.model.tasks!;
+    store.failure = (_) => const ViewerCliErrorFailure(
+      code: 'locked',
+      message: 'locked',
+      exitCode: 4,
+    );
+    store.reads.clear();
+    store.detailRequests.clear();
+    final updated = confirmAttachment(d);
+    await d.settle();
+    expect(store.reads.map((r) => r.outcome), ['locked']);
+    expect(store.detailRequests, isEmpty);
+    expect(tasks.refreshFailure, isNotNull);
+    expect(tasks.selectedIndex, 150);
+    expect(tasks.selectedItem!.version, updated.version);
+    expect(d.h.model.detail!.detail, same(updated));
+    await d.close();
+  });
+
   testWidgets('attachment write refreshes the snapshot before the first End', (
     tester,
   ) async {
@@ -369,24 +454,11 @@ void main() {
     await d.mount();
     try {
       await d.select(ViewerRegion.tasks, 150);
-      final tasks = d.h.model.tasks!, base = d.h.model.detail!.detail!;
+      final tasks = d.h.model.tasks!;
       final token = tasks.snapshotToken;
-      final updated = base.withAttachmentWrite(
-        version: base.version + 1,
-        updatedMs: base.updatedMs + 1,
-        attachments: base.attachments,
-      );
-      store.records[tasks.projectId]![base.id] = updated;
-      store.version++;
       store.reads.clear();
       store.detailRequests.clear();
-      d.h.model.applyAttachmentWrite(
-        tasks.projectId,
-        updated,
-        0,
-        base.version,
-        historyVisible: false,
-      );
+      final updated = confirmAttachment(d);
       await d.settle();
       expect(store.reads.map((r) => r.outcome), ['ok']);
       expect(store.detailRequests, isEmpty);
