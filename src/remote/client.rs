@@ -163,10 +163,15 @@ impl RemoteClient {
             credential_id: *credential_id,
         })
     }
-    /// Explicit setup probes the live identity/readiness once. Ordinary
-    /// commands rely on signed per-request protocol and server UUID admission.
+    /// Enrollment and capability preflight check the live identity once.
+    /// Ordinary queries rely on per-request protocol and server UUID admission.
     pub fn info(&self) -> Result<Value, AppError> {
         let reply = self.read(Method::GET, "/v1/info", b"")?;
+        self.validate_info(&reply)?;
+        Ok(reply)
+    }
+
+    pub(super) fn validate_info(&self, reply: &Value) -> Result<(), AppError> {
         if reply["server_id"].as_str() != Some(self.server_id.to_string().as_str())
             || reply["ready"] != true
         {
@@ -201,7 +206,7 @@ impl RemoteClient {
                 "update required: client protocol {client}; server supports protocols {min}..={max}; update tasks-server before using this client"
             )));
         }
-        Ok(reply)
+        Ok(())
     }
     pub fn read(&self, method: Method, target: &str, payload: &[u8]) -> Result<Value, AppError> {
         parse_reply(

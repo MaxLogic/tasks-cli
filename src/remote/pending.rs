@@ -358,6 +358,20 @@ impl PendingStore {
         }
         result
     }
+    /// A diagnostic snapshot of published names only. Do not initialize a
+    /// directory, create a lock, or read potentially large/private payloads.
+    pub(super) fn count_existing(root: &Path) -> Result<usize, AppError> {
+        let client = root.join("client");
+        let store = Self {
+            root: client.join("pending"),
+        };
+        match private_fs::validate_dir(&client).and_then(|_| store.list()) {
+            Ok(ids) => Ok(ids.len()),
+            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn list(&self) -> Result<Vec<Uuid>, AppError> {
         private_fs::validate_dir(&self.root)?;
         let mut ids = Vec::new();

@@ -65,6 +65,21 @@ pub(crate) fn validate_origin(endpoint: &str) -> Result<Url, ClientError> {
     }
     Ok(origin)
 }
+pub(super) fn private_ca_pem(path: &std::path::Path) -> Result<Vec<u8>, ClientError> {
+    let file = std::fs::File::open(path)
+        .map_err(|_| ClientError::Configuration("cannot open private CA file"))?;
+    let mut pem = Vec::new();
+    file.take(262145)
+        .read_to_end(&mut pem)
+        .map_err(|_| ClientError::Configuration("cannot read private CA file"))?;
+    if pem.len() > 262144 {
+        return Err(ClientError::Configuration(
+            "private CA file exceeds 256 KiB",
+        ));
+    }
+    Ok(pem)
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -104,17 +119,7 @@ impl HttpsClient {
             );
         }
         if let Some(path) = options.private_ca {
-            let file = std::fs::File::open(path)
-                .map_err(|_| ClientError::Configuration("cannot open private CA file"))?;
-            let mut pem = Vec::new();
-            file.take(262145)
-                .read_to_end(&mut pem)
-                .map_err(|_| ClientError::Configuration("cannot read private CA file"))?;
-            if pem.len() > 262144 {
-                return Err(ClientError::Configuration(
-                    "private CA file exceeds 256 KiB",
-                ));
-            }
+            let pem = private_ca_pem(&path)?;
             let certificates = reqwest::Certificate::from_pem_bundle(&pem)
                 .map_err(|_| ClientError::Configuration("invalid private CA PEM"))?;
             if certificates.is_empty() {
