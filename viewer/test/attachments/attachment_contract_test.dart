@@ -1169,17 +1169,25 @@ void main() {
       AttachmentController controller,
     })
   >
-  openAttachments(WidgetTester tester, {bool twoFiles = false}) async {
+  openAttachments(WidgetTester tester, {int fileCount = 1}) async {
     tester.view.physicalSize = const Size(1600, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final launcher = DetailLauncher(true);
-    if (twoFiles) {
+    if (fileCount >= 2) {
       launcher.attachments.add({
         ...metadata,
         'id': 13,
         'display_id': 'A13',
         'name': 'second.log',
+      });
+    }
+    if (fileCount == 3) {
+      launcher.attachments.add({
+        ...metadata,
+        'id': 14,
+        'display_id': 'A14',
+        'name': 'third.log',
       });
     }
     final client = ViewerCliClient(
@@ -1242,7 +1250,7 @@ void main() {
     testWidgets('keyboard detach respects F2 during $stage', (tester) async {
       final (:launcher, :backend, :model, :controller) = await openAttachments(
         tester,
-        twoFiles: true,
+        fileCount: 2,
       );
       final panel = tester.state<AttachmentPanelState>(
         find.byType(AttachmentPanel),
@@ -1313,7 +1321,7 @@ void main() {
     tester,
   ) async {
     final (:controller, launcher: _, backend: _, model: _) =
-        await openAttachments(tester, twoFiles: true);
+        await openAttachments(tester, fileCount: 2);
     final panel = tester.state<AttachmentPanelState>(
       find.byType(AttachmentPanel),
     );
@@ -1337,61 +1345,79 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  for (final moveToTab in [false, true]) {
-    testWidgets(
-      'inactive detach resumes on the chosen control, tab=$moveToTab',
-      (tester) async {
-        final (:launcher, :controller, backend: _, model: _) =
-            await openAttachments(tester, twoFiles: true);
-        final panel = tester.state<AttachmentPanelState>(
-          find.byType(AttachmentPanel),
-        );
-        FocusManager.instance.listenToApplicationLifecycleChangesIfSupported();
-        tester.binding.handleAppLifecycleStateChanged(
+  for (final move in ['stay', 'tab', 'up', 'end']) {
+    testWidgets('inactive detach resumes on the chosen control, move=$move', (
+      tester,
+    ) async {
+      final (
+        :launcher,
+        :controller,
+        backend: _,
+        model: _,
+      ) = await openAttachments(
+        tester,
+        fileCount: move == 'up' || move == 'end' ? 3 : 2,
+      );
+      final panel = tester.state<AttachmentPanelState>(
+        find.byType(AttachmentPanel),
+      );
+      FocusManager.instance.listenToApplicationLifecycleChangesIfSupported();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
           AppLifecycleState.resumed,
-        );
-        addTearDown(
-          () => tester.binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
-        );
-        panel.focusList();
-        await tester.pumpAndSettle();
-        launcher.mutationStarted = Completer<void>();
-        launcher.releaseMutation = Completer<void>();
+        ),
+      );
+      panel.focusList();
+      await tester.pumpAndSettle();
+      if (move == 'up') {
+        await support.pressKey(tester, LogicalKeyboardKey.arrowDown);
+      }
+      launcher.mutationStarted = Completer<void>();
+      launcher.releaseMutation = Completer<void>();
+      await support.pressKey(tester, LogicalKeyboardKey.delete);
+      await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+      expect(launcher.mutationStarted!.isCompleted, isTrue);
+      final moveToTab = move == 'tab';
+      if (moveToTab) await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+      if (move == 'up') {
+        await support.pressKey(tester, LogicalKeyboardKey.arrowUp);
+      }
+      if (move == 'end') await support.pressKey(tester, LogicalKeyboardKey.end);
+      expect(panel.list.hasListFocus, !moveToTab);
+      if (!moveToTab) expect(panel.list.focusedRowIndex, move == 'end' ? 2 : 0);
+      final beforePause = FocusManager.instance.primaryFocus!;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(
+        FocusManager.instance.primaryFocus,
+        same(FocusManager.instance.rootScope),
+      );
+      launcher.releaseMutation!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        controller.notice,
+        move == 'up' ? 'Detached second.log' : 'Detached run.log',
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      if (moveToTab) {
+        expect(FocusManager.instance.primaryFocus, same(beforePause));
+      } else {
+        final survivor = move == 'up' ? 1 : 0;
+        final name = move == 'up' ? 'third.log' : 'second.log';
+        expect(panel.list.focusedRowIndex, survivor);
+        expect(panel.item?.name, name);
+        expect(panel.list.selectedIndices, {survivor});
         await support.pressKey(tester, LogicalKeyboardKey.delete);
-        await support.pressAlt(tester, LogicalKeyboardKey.keyD);
-        expect(launcher.mutationStarted!.isCompleted, isTrue);
-        if (moveToTab) {
-          await support.pressAlt(tester, LogicalKeyboardKey.digit5);
-        }
-        expect(panel.list.hasListFocus, !moveToTab);
-        final beforePause = FocusManager.instance.primaryFocus!;
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        await tester.pump();
         expect(
-          FocusManager.instance.primaryFocus,
-          same(FocusManager.instance.rootScope),
+          find.text('Detach $name from ${controller.task.canonicalId}?'),
+          findsOneWidget,
         );
-        launcher.releaseMutation!.complete();
-        await tester.pumpAndSettle();
-        expect(controller.notice, 'Detached run.log');
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        await tester.pumpAndSettle();
-        if (moveToTab) {
-          expect(FocusManager.instance.primaryFocus, same(beforePause));
-        } else {
-          expect(panel.item?.name, 'second.log');
-          expect(panel.list.focusedRowIndex, 0);
-        }
-        await tester.pumpWidget(const SizedBox());
-      },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
-    );
+        await support.pressKey(tester, LogicalKeyboardKey.escape);
+      }
+      await tester.pumpWidget(const SizedBox());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
   testWidgets('a failed detach leaves a newly focused control alone', (

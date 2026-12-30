@@ -270,6 +270,11 @@ class AttachmentPanelState extends State<AttachmentPanel> {
       final suspended = manager.primaryFocus == manager.rootScope
           ? FocusScope.of(context).focusedChild
           : null;
+      final suspendedInList =
+          suspended?.context
+              ?.findAncestorWidgetOfExactType<AccessibleVirtualList>()
+              ?.controller ==
+          list;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || controller != c || !controller.current) return;
         int? nearest;
@@ -295,13 +300,13 @@ class AttachmentPanelState extends State<AttachmentPanel> {
         if (api?.hasOpenModal == true || api?.activeRegion != previousRegion) {
           return;
         }
-        final primary = manager.primaryFocus == manager.rootScope
-            ? suspended
-            : manager.primaryFocus;
+        final inactive = manager.primaryFocus == manager.rootScope;
+        final primary = inactive ? suspended : manager.primaryFocus;
+        final inList = inactive ? suspendedInList : list.hasListFocus;
         if (primary != null &&
             primary is! FocusScopeNode &&
             primary != previousFocus &&
-            !list.hasListFocus) {
+            !inList) {
           return;
         }
         if (succeeded || returnToList) {
