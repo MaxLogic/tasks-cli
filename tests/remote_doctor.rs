@@ -110,7 +110,7 @@ fn signed_info_counts_pending_without_replaying_or_changing_client_state() {
         "TLS",
         "Signed",
         "protocol",
-        "1",
+        "Pending requests 1",
         "tasks remote pending",
     ] {
         assert!(text.contains(phrase), "{text}");
@@ -145,6 +145,17 @@ fn help_and_profile_failures_never_initialize_or_repair_a_store() {
         .unwrap()
         .contains("read-only"));
     failed(&missing, "profile");
+    let text = support::process::command(env!("CARGO_BIN_EXE_tasks"))
+        .arg("--data-root")
+        .arg(&missing)
+        .args(ARGS)
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(5));
+    assert!(text.stdout.is_empty());
+    let message = String::from_utf8(text.stderr).unwrap();
+    assert!(message.contains("failed at profile") && message.contains("remote configure --help"));
+    assert!(!message.contains(PRIVATE));
     assert!(!missing.exists());
     fs::create_dir(&missing).unwrap();
     fs::write(missing.join("client.toml"), PRIVATE).unwrap();
@@ -258,4 +269,35 @@ fn distinguishes_network_trust_identity_and_protocol_failures_without_following_
 fn failed_with(root: &Path, profile: &Profile, stage: &str) -> Value {
     config::save(root, profile).unwrap();
     failed(root, stage)
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn gateway_outages_do_not_suggest_a_protocol_change_or_print_the_gateway_body() {
+    let f = Fixture::new();
+    let root = &f.clients[0];
+    let mut profile = config::load(root).unwrap();
+    let mut stages = Vec::new();
+    for (status, body) in [
+        (502, String::new()),
+        (503, format!("<html>{PRIVATE}</html>")),
+    ] {
+        let proxy = TlsFixture::new("127.0.0.1", false, Reply::GatewayError(status, body));
+        let Profile::Remote {
+            server_url,
+            private_ca,
+            ..
+        } = &mut profile;
+        *server_url = proxy.ipv4_url();
+        *private_ca = proxy.options().private_ca;
+        config::save(root, &profile).unwrap();
+        let output = run(root, ARGS);
+        assert_eq!(output.status.code(), Some(5));
+        assert!(output.stdout.is_empty());
+        let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert!(!reply.to_string().contains(PRIVATE));
+        assert_eq!(proxy.requests(), 1);
+        stages.push(reply["error"]["stage"].clone());
+    }
+    assert_eq!(stages, ["info", "info"]);
 }

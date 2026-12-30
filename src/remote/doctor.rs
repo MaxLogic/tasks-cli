@@ -1,13 +1,14 @@
 //! Read-only client diagnostics. A connection-only probe separates network
 //! stages. Only the normal, independently verified client sends HTTP.
 use super::{
-    client::RemoteClient,
+    client::{parse_reply, transport_error, RemoteClient},
     config::{self, Profile},
     https,
     pending::PendingStore,
     signing::PROTOCOL_VERSION,
 };
 use crate::{cli::OutputFormat, output::write_stdout, AppError};
+use hyper_util::client::legacy::connect::HttpConnector;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::{
@@ -16,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hyper_util::client::legacy::connect::HttpConnector;
 use tokio::time::timeout_at;
 use tower::ServiceExt;
 
@@ -55,9 +55,20 @@ impl Report {
         })?;
         self.probe(&profile)?;
         let reply = self.measure("info", || {
-            client
-                .read(http::Method::GET, "/v1/info", b"")
-                .map_err(info_error)
+            let response = client
+                .http
+                .send(http::Method::GET, "/v1/info", b"", None)
+                .map_err(|error| info_error(transport_error(error)))?;
+            // An offline upstream often leaves the HTTPS gateway serving
+            // empty or HTML errors. Keep the status until parsing succeeds.
+            let status = response.status;
+            parse_reply(response).map_err(|error| {
+                if !matches!(status, 200 | 426) && error.code() == "remote_protocol" {
+                    "info"
+                } else {
+                    info_error(error)
+                }
+            })
         })?;
         let server_id = reply["server_id"].as_str().ok_or("protocol")?;
         if server_id != client.server_id.to_string() {
@@ -68,6 +79,21 @@ impl Report {
         }
         self.protocol = reply["protocol_version"].as_u64();
         client.validate_info(&reply).map_err(info_error)
+    }
+
+    async fn lookup(
+        &mut self,
+        address: impl tokio::net::ToSocketAddrs,
+        deadline: tokio::time::Instant,
+    ) -> Check<Vec<std::net::SocketAddr>> {
+        let start = Instant::now();
+        let resolved = timeout_at(deadline, tokio::net::lookup_host(address)).await;
+        self.record("dns", start);
+        let addrs: Vec<_> = resolved.map_err(|_| "dns")?.map_err(|_| "dns")?.collect();
+        if addrs.is_empty() {
+            return Err("dns");
+        }
+        Ok(addrs)
     }
 
     fn probe(&mut self, profile: &Profile) -> Check<()> {
@@ -92,16 +118,10 @@ impl Report {
             .enable_all()
             .build()
             .map_err(|_| "connect")?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(*connect_timeout_seconds);
+        let timeout = Duration::from_secs(*connect_timeout_seconds);
+        let deadline = tokio::time::Instant::now() + timeout;
         let result = runtime.block_on(async {
-            let start = Instant::now();
-            let resolved =
-                timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port))).await;
-            self.record("dns", start);
-            let addrs: Vec<_> = resolved.map_err(|_| "dns")?.map_err(|_| "dns")?.collect();
-            if addrs.is_empty() {
-                return Err("dns");
-            }
+            let addrs = self.lookup((host.as_str(), port), deadline).await?;
 
             // Use the same connector as reqwest. In particular, a stalled
             // IPv6 route must not consume the entire budget before IPv4.
@@ -109,6 +129,7 @@ impl Report {
                 std::future::ready(Ok::<_, std::io::Error>(addrs.clone().into_iter()))
             });
             let mut connector = HttpConnector::new_with_resolver(resolver);
+            connector.set_connect_timeout(Some(timeout));
             connector.enforce_http(false);
             connector.set_nodelay(true);
             let uri = origin
@@ -270,4 +291,20 @@ pub(super) fn run(root: &Path, format: OutputFormat) -> Result<(), AppError> {
             report.text()
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_or_failed_lookup_reports_dns_without_querying_an_external_resolver() {
+        let mut report = Report::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let empty: &[std::net::SocketAddr] = &[];
+        assert_eq!(report.lookup(empty, deadline).await, Err("dns"));
+        assert_eq!(report.lookup("missing-port", deadline).await, Err("dns"));
+        assert_eq!(report.timings.len(), 2);
+        assert!(report.timings.iter().all(|(name, _)| *name == "dns"));
+    }
 }

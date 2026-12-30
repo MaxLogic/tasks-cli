@@ -54,6 +54,7 @@ impl Drop for HttpBackend {
 pub enum Reply {
     Ok,
     JsonRoutes(Vec<(String, serde_json::Value)>),
+    GatewayError(u16, String),
     Redirect(String),
     Large,
     LargeStream,
@@ -281,6 +282,9 @@ impl TlsFixture {
                             )
                             .unwrap();
                         }
+                    }
+                    Reply::GatewayError(status, body) => {
+                        write!(stream, "HTTP/1.1 {status} Gateway error\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                     }
                     Reply::Redirect(location) => {
                         write!(stream,"HTTP/1.1 302 Found\r\nLocation: {location}/v1/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
