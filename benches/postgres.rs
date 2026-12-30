@@ -479,7 +479,8 @@ fn overlap(client: &Client, download: bool) {
     let mut heavy = Vec::new();
     let mut lists = Vec::new();
     let expected = download.then(|| binary(30, 19 * MIB));
-    for _ in 0..5 {
+    let repeat = download && std::env::args().any(|arg| arg == "--repeat-downloads");
+    for _ in 0..if repeat { 100 } else { 5 } {
         thread::scope(|scope| {
             let slow = scope.spawn(|| {
                 if let Some(data) = &expected {

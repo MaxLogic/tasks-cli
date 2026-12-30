@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 struct Idle {
     client: Client,
     since: Instant,
+    used_for_download: bool,
 }
 
 pub(super) struct Readers {
@@ -34,27 +35,45 @@ impl Readers {
         }
     }
 
-    fn take(self: &Arc<Self>) -> Result<Reader> {
+    fn take(self: &Arc<Self>, download: bool) -> Result<Reader> {
         let idle = self.idle.lock().map_err(|_| bad("reader lock failed"))?;
         let (mut idle, _) = self
             .available
             .wait_timeout_while(idle, Duration::from_secs(10), |slots| slots.is_empty())
             .map_err(|_| bad("reader lock failed"))?;
-        let previous = idle
-            .pop()
-            .ok_or_else(|| AppError::Busy("PostgreSQL readers are busy".into()))?;
+        // The driver can retain a large bytea receive buffer per connection.
+        // Reuse it when idle, without reserving a reader or waiting for it.
+        let preferred = if download {
+            idle.iter()
+                .rposition(|entry| entry.as_ref().is_some_and(|s| s.used_for_download))
+        } else {
+            None
+        };
+        let previous = match preferred {
+            Some(index) => idle.remove(index),
+            None => idle
+                .pop()
+                .ok_or_else(|| AppError::Busy("PostgreSQL readers are busy".into()))?,
+        };
         drop(idle);
         let mut slot = Reader {
             readers: self.clone(),
             client: None,
+            used_for_download: download,
         };
-        if let Some(Idle { mut client, since }) = previous {
+        if let Some(Idle {
+            mut client,
+            since,
+            used_for_download,
+        }) = previous
+        {
             // The synchronous driver may not see an idle disconnect until
             // the next round trip. Probe before any request work, outside the
             // pool lock. Keep hot reads free of an extra network round trip.
             if !client.is_closed()
                 && (since.elapsed() < Duration::from_secs(1) || client.check_connection().is_ok())
             {
+                slot.used_for_download |= used_for_download;
                 slot.client = Some(client);
             }
         }
@@ -67,6 +86,7 @@ impl Readers {
 pub(in crate::server) struct Reader {
     readers: Arc<Readers>,
     client: Option<Client>,
+    used_for_download: bool,
 }
 
 impl Drop for Reader {
@@ -75,6 +95,7 @@ impl Drop for Reader {
             idle.push(self.client.take().map(|client| Idle {
                 client,
                 since: Instant::now(),
+                used_for_download: self.used_for_download,
             }));
             self.readers.available.notify_one();
         }
@@ -123,7 +144,14 @@ impl Authority {
     }
 
     pub(in crate::server) fn reader(&self) -> Result<Reader> {
-        let mut slot = self.readers.take()?;
+        self.ready_reader(self.readers.take(false)?)
+    }
+
+    pub(super) fn download_reader(&self) -> Result<Reader> {
+        self.ready_reader(self.readers.take(true)?)
+    }
+
+    fn ready_reader(&self, mut slot: Reader) -> Result<Reader> {
         if slot.client.is_none() {
             slot.client = Some(self.new_reader()?);
         }
