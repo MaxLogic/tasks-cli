@@ -264,11 +264,11 @@ class AttachmentPanelState extends State<AttachmentPanel> {
     void restoreFocus(bool succeeded) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || controller != c || !controller.current) return;
+        int? nearest;
         if (succeeded) {
           // Choose the closest survivor in original positions, preferring
           // the following row when both neighbours are equally close.
           final remaining = c.task.attachments;
-          int? nearest;
           var distance = before.length + 1;
           for (var i = 0; i < remaining.length; i++) {
             final old = before.indexWhere((item) => item.id == remaining[i].id);
@@ -279,9 +279,24 @@ class AttachmentPanelState extends State<AttachmentPanel> {
             }
           }
           list.selectIndex(nearest);
+        }
+
+        // A removed row can leave focus on its scope. Keep the survivor
+        // selected, but never pull focus back from another control or dialog.
+        final api = widget.api;
+        if (api != null &&
+            (api.hasOpenModal || api.activeRegion != ViewerRegion.details)) {
+          return;
+        }
+        final primary = FocusManager.instance.primaryFocus;
+        if (primary != null &&
+            primary is! FocusScopeNode &&
+            primary != previousFocus &&
+            !list.hasListFocus) {
+          return;
+        }
+        if (succeeded || returnToList) {
           if (nearest != null) list.goToIndex(nearest);
-          list.focusRegion();
-        } else if (returnToList) {
           list.focusRegion();
         } else if (previousFocus?.canRequestFocus == true) {
           previousFocus!.requestFocus();

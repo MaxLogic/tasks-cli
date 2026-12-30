@@ -1237,52 +1237,103 @@ void main() {
     );
   }
 
-  testWidgets('keyboard detach keeps focus during refresh and respects F2', (
+  for (final stage in ['write', 'fallback', 'refresh']) {
+    testWidgets('keyboard detach respects F2 during $stage', (tester) async {
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
+        twoFiles: true,
+      );
+      final panel = tester.state<AttachmentPanelState>(
+        find.byType(AttachmentPanel),
+      );
+      panel.list.goToIndex(1);
+      panel.focusList();
+      await tester.pumpAndSettle();
+      expect(panel.list.focusedRowIndex, 1);
+      backend.tasks[model.selectedProjectId!]![0] = support
+          .testTaskItem(42)
+          .withAttachmentWrite(
+            task().withAttachmentWrite(
+              version: 8,
+              updatedMs: 1234,
+              attachments: task().attachments,
+            ),
+            1,
+          );
+      final started = Completer<void>();
+      final release = Completer<void>();
+      switch (stage) {
+        case 'write':
+          launcher.mutationStarted = started;
+          launcher.releaseMutation = release;
+        case 'fallback':
+          launcher.fallbackStarted = started;
+          launcher.releaseFallback = release;
+        case 'refresh':
+          backend.taskReadStarted = started;
+          backend.releaseTaskRead = release;
+      }
+      final calls = launcher.calls.length;
+      await support.pressKey(tester, LogicalKeyboardKey.delete);
+      await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+      expect(started.isCompleted, isTrue);
+      expect(controller.busy, isTrue);
+      expect(controller.notice, isNot(startsWith('Detached')));
+      final published = stage == 'refresh';
+      expect(panel.item?.name, published ? 'run.log' : 'second.log');
+      expect(panel.list.focusedRowIndex, published ? 0 : 1);
+      expect(panel.list.hasListFocus, isTrue);
+      await support.pressKey(tester, LogicalKeyboardKey.f2);
+      final tasks = panel.widget.api!.handlesFor(ViewerRegion.tasks).list;
+      expect(tasks.hasListFocus, isTrue);
+      release.complete();
+      await tester.pumpAndSettle();
+      expect(controller.busy, isFalse);
+      expect(controller.notice, 'Detached second.log');
+      expect(tasks.hasListFocus, isTrue);
+      expect(panel.item?.name, 'run.log');
+      expect(panel.list.selectedIndices, {0});
+      expect(
+        launcher.calls.skip(calls).where((args) => args.contains('show')),
+        hasLength(stage == 'fallback' ? 1 : 0),
+      );
+      expect(
+        launcher.calls.where((args) => args.contains('detach')),
+        hasLength(1),
+      );
+      await support.pressKey(tester, LogicalKeyboardKey.end);
+      expect(model.tasks!.selectedTaskId, 246);
+      expect(model.tasks!.pageFailure, isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('a failed detach leaves a newly focused control alone', (
     tester,
   ) async {
-    final (:launcher, :backend, :model, :controller) = await openAttachments(
-      tester,
-      twoFiles: true,
-    );
+    final (:launcher, :controller, backend: _, model: _) =
+        await openAttachments(tester);
     final panel = tester.state<AttachmentPanelState>(
       find.byType(AttachmentPanel),
     );
-    panel.list.goToIndex(1);
     panel.focusList();
     await tester.pumpAndSettle();
-    expect(panel.list.focusedRowIndex, 1);
-    backend.tasks[model.selectedProjectId!]![0] = support
-        .testTaskItem(42)
-        .withAttachmentWrite(
-          task().withAttachmentWrite(
-            version: 8,
-            updatedMs: 1234,
-            attachments: task().attachments,
-          ),
-          1,
-        );
-    backend.taskReadStarted = Completer<void>();
-    backend.releaseTaskRead = Completer<void>();
+    launcher.mutationStarted = Completer<void>();
+    launcher.releaseMutation = Completer<void>();
     await support.pressKey(tester, LogicalKeyboardKey.delete);
     await support.pressAlt(tester, LogicalKeyboardKey.keyD);
-    expect(backend.taskReadStarted!.isCompleted, isTrue);
-    expect(controller.busy, isTrue);
-    expect(controller.notice, isNot(startsWith('Detached')));
-    expect(panel.item?.name, 'run.log');
-    expect(panel.list.focusedRowIndex, 0);
-    expect(panel.list.hasListFocus, isTrue);
-    await support.pressKey(tester, LogicalKeyboardKey.f2);
-    final tasks = panel.widget.api!.handlesFor(ViewerRegion.tasks).list;
-    expect(tasks.hasListFocus, isTrue);
-    backend.releaseTaskRead!.complete();
+    expect(launcher.mutationStarted!.isCompleted, isTrue);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+    expect(panel.list.hasListFocus, isFalse);
+    final tab = FocusManager.instance.primaryFocus!;
+    launcher.releaseMutation!.completeError(
+      const ProcessException('tasks', [], 'synthetic launch failure'),
+    );
     await tester.pumpAndSettle();
     expect(controller.busy, isFalse);
-    expect(controller.notice, 'Detached second.log');
-    expect(tasks.hasListFocus, isTrue);
-    expect(
-      launcher.calls.where((args) => args.contains('detach')),
-      hasLength(1),
-    );
+    expect(controller.notice, contains('synthetic launch failure'));
+    expect(panel.item?.name, 'run.log');
+    expect(FocusManager.instance.primaryFocus, same(tab));
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -1889,6 +1940,8 @@ class DetailLauncher implements ProcessLauncher {
   int version = 7;
   Completer<void>? mutationStarted;
   Completer<void>? releaseMutation;
+  Completer<void>? fallbackStarted;
+  Completer<void>? releaseFallback;
   List<Map<String, Object?>> attachments = [metadata];
   final calls = <List<String>>[];
   final bool capable;
@@ -1939,15 +1992,18 @@ class DetailLauncher implements ProcessLauncher {
         'status': 'todo',
         'version': version,
         'event_id': 10,
-        'attachment_state': {
-          'items': attachments,
-          'has_more': false,
-          'next_after': null,
-          'attachment_count': attachments.length,
-          'updated_ms': 1234,
-        },
+        if (releaseFallback == null)
+          'attachment_state': {
+            'items': attachments,
+            'has_more': false,
+            'next_after': null,
+            'attachment_count': attachments.length,
+            'updated_ms': 1234,
+          },
       });
     } else if (args.contains('show')) {
+      fallbackStarted?.complete();
+      await releaseFallback?.future;
       final doc = jsonDecode(
         transport.showDocument(projectId: args[args.indexOf('--project') + 1]),
       ) as Map<String, dynamic>;
