@@ -60,6 +60,11 @@ pub enum Reply {
     Stall,
     Authenticate(Box<tasks_cli::server::OwnedServer>),
     Proxy(std::net::SocketAddr),
+    // Hold each signed mutation until the other writers have reached the proxy.
+    SimultaneousWrites {
+        address: std::net::SocketAddr,
+        writers: usize,
+    },
     // HTTP intermediaries may omit Content-Length on an empty GET. Preserve
     // every other header and byte so this exercises the signed wire profile.
     ProxyWithoutEmptyGetLength(std::net::SocketAddr),
@@ -124,7 +129,13 @@ impl TlsFixture {
         let requests = Arc::new(AtomicUsize::new(0));
         let worker_stop = stop.clone();
         let worker_requests = requests.clone();
-        let worker = std::thread::spawn(move || {
+        let writers = match &reply {
+            Reply::SimultaneousWrites { writers, .. } => *writers,
+            _ => 1,
+        };
+        let arrived = std::sync::Mutex::new(0);
+        let release = std::sync::Condvar::new();
+        let serve = move |reply: Reply| {
             use std::io::{Read, Write};
             while !worker_stop.load(Ordering::SeqCst) {
                 let (stream, _) = match listener.accept() {
@@ -176,6 +187,15 @@ impl TlsFixture {
                 assert!(length <= 52 * 1024 * 1024);
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
+                if writers > 1 && tasks_cli::remote::signing::is_mutation(&method, &uri) {
+                    let mut count = arrived.lock().unwrap();
+                    *count += 1;
+                    release.notify_all();
+                    let (count, _) = release
+                        .wait_timeout_while(count, FIXTURE_IO_TIMEOUT, |n| *n < writers)
+                        .unwrap();
+                    assert_eq!(*count, writers, "expected simultaneous signed writes");
+                }
                 match &reply {
                     Reply::JsonRoutes(routes) => {
                         let value = &routes.iter().find(|(path, _)| *path == first[1]).unwrap().1;
@@ -285,6 +305,14 @@ impl TlsFixture {
                 }
                 let _ = stream.flush();
             }
+        };
+        let worker = std::thread::spawn(move || match reply {
+            Reply::SimultaneousWrites { address, writers } => std::thread::scope(|scope| {
+                for _ in 0..writers {
+                    scope.spawn(|| serve(Reply::Proxy(address)));
+                }
+            }),
+            other => serve(other),
         });
         Self {
             _root: root,

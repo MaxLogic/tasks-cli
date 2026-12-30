@@ -228,14 +228,7 @@ impl RemoteClient {
         request_id: Option<Uuid>,
     ) -> Result<ApiOutput, AppError> {
         let store = PendingStore::new(root)?;
-        let _lock = store.lock()?;
-        if !store.list()?.is_empty() {
-            return Err(AppError::Remote {
-                code: "pending_write",
-                message: "a previous write needs reconciliation; run tasks remote pending".into(),
-                request_id: None,
-            });
-        }
+        let _lock = store.begin_write()?;
         let mut request = PendingWrite::binary(self.server_id, self.credential_id, target, body)?;
         if let Some(id) = request_id {
             request.request_id = id;
@@ -272,10 +265,7 @@ impl RemoteClient {
         retain: bool,
     ) -> Result<ApiOutput, AppError> {
         let store = PendingStore::new(root)?;
-        let _lock = store.lock()?;
-        if !store.list()?.is_empty() {
-            return Err(AppError::Remote { code:"pending_write", message:"a previous write needs reconciliation; run tasks remote pending before another mutation".into(), request_id:None });
-        }
+        let _lock = store.begin_write()?;
         let mut request = PendingWrite::new(
             self.server_id,
             self.credential_id,
