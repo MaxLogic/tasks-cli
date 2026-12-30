@@ -1561,18 +1561,14 @@ function Invoke-VerifyWindows {
     $commit = $null
     $dirty = $null
     try {
-        $commitResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'rev-parse', 'HEAD') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        if ($commitResult.ExitCode -eq 0) {
-            $commit = $commitResult.StdOut.Trim()
-        }
-        $statusResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'status', '--porcelain') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        $dirty = -not [string]::IsNullOrWhiteSpace($statusResult.StdOut)
-        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $statusResult.StdOut
+        $identity = Get-SourceIdentity -RepositoryRoot $repositoryFull
+        $commit = $identity.Commit
+        $dirty = $identity.Dirty
+        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $identity.Status
     }
     catch {
         $dirty = $null
+        $findings.Add("Source status unavailable. $($_.Exception.Message)")
     }
 
     $viewerExePath = Join-Path -Path $viewerFull -ChildPath 'build/windows/x64/runner/Release/tasks_viewer.exe'

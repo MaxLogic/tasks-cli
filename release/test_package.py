@@ -1,15 +1,29 @@
 """Archive integrity tests; the package command separately smoke-tests the real CLI."""
 
 from pathlib import Path
+import json
 import os
 import tarfile
 import tempfile
 import unittest
 
-from package import archive_directory, check_hashes, extract_archive, write_hashes
+from package import archive_directory, check_hashes, extract_archive, package, write_hashes
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_refuse_dirty_or_unverified_viewer_source_before_staging(self):
+        commit = "a" * 40
+        for flag in ({"source_dirty": True}, {"source_dirty": None}, {"source_dirty": 0},
+                     {"source_dirty": "false"}, {}):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                metadata = {"launch_test": "passed", "source_commit": commit, **flag}
+                (root / "bundle-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+                write_hashes(root)
+                with self.assertRaisesRegex(ValueError, "clean"):
+                    package("viewer", "windows", root, root / "dist", commit)
+                self.assertEqual(list((root / "dist").iterdir()), [])
+
     def test_round_trip_preserves_contents_and_hashes(self):
         with tempfile.TemporaryDirectory(prefix="tasks-release-test-") as temporary:
             root = Path(temporary)

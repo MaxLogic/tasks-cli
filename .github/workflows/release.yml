@@ -164,8 +164,8 @@ jobs:
           $env:PATH += ";$env:ProgramFiles/Git/usr/bin"
           python release/with-postgres.py pwsh -NoProfile -File viewer/tool/verify-windows.ps1 -FlutterRoot "$env:RUNNER_TEMP/flutter" -PackageOutputRoot "$env:GITHUB_WORKSPACE/target/public-viewer" -GoldenBaseline windows-server-2022 -SkipReleaseUia -EvidenceRoot "$env:GITHUB_WORKSPACE/viewer/target/evidence/viewer/public-release"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git diff --exit-code
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          . ./viewer/tool/tool-paths.ps1
+          Assert-ViewerReleaseSource -RepositoryRoot $env:GITHUB_WORKSPACE -Commit $env:GITHUB_SHA
       - name: Upload viewer debug symbols to Sentry
         if: ${{ github.event_name != 'pull_request' }}
         env:

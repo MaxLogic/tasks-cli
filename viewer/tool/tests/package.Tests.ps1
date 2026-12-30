@@ -471,6 +471,64 @@ Describe 'package.ps1 launch probe' {
     }
 }
 
+Describe 'viewer release source' {
+    BeforeEach {
+        $script:Root = New-PackageTestRoot
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
+        & git -C $script:Root init --quiet
+        & git -C $script:Root config core.autocrlf true
+        $attrs = Join-Path $repo '.gitattributes'
+        if (Test-Path -LiteralPath $attrs) { Copy-Item -LiteralPath $attrs -Destination $script:Root }
+        $script:Generated = Join-Path $script:Root 'viewer/windows/flutter'
+        New-Item -ItemType Directory -Path $script:Generated -Force | Out-Null
+        $script:Names = @('generated_plugin_registrant.cc', 'generated_plugin_registrant.h', 'generated_plugins.cmake')
+        foreach ($name in $script:Names) {
+            [IO.File]::WriteAllText((Join-Path $script:Generated $name), "generated`n")
+        }
+        & git -C $script:Root add .
+        & git -C $script:Root -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m initial
+        $script:Commit = & git -C $script:Root rev-parse HEAD
+        foreach ($name in $script:Names) { Remove-Item -LiteralPath (Join-Path $script:Generated $name) }
+        & git -C $script:Root checkout-index --index --all
+        $LASTEXITCODE | Should -Be 0
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeFalse
+    }
+    AfterEach { Remove-Item -LiteralPath $script:Root -Recurse -Force }
+
+    It 'keeps the Windows checkout clean after Flutter writes LF and ignored build outputs' {
+        foreach ($name in $script:Names) {
+            [IO.File]::ReadAllText((Join-Path $script:Generated $name)) | Should -BeExactly "generated`n"
+            [IO.File]::WriteAllText((Join-Path $script:Generated $name), "generated`n")
+        }
+        Add-Content -LiteralPath (Join-Path $script:Root '.git/info/exclude') -Value '/target/'
+        New-Item -ItemType Directory -Path (Join-Path $script:Root 'target') | Out-Null
+        Set-Content -LiteralPath (Join-Path $script:Root 'target/result') -Value 'output'
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeFalse
+        Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit $script:Commit
+    }
+
+    It 'preserves and rejects <_> changes even when untracked files are hidden in Git config' -ForEach @('tracked', 'staged', 'untracked') {
+        & git -C $script:Root config status.showUntrackedFiles no
+        $path = if ($_ -eq 'untracked') { Join-Path $script:Root 'extra.dart' } else { Join-Path $script:Generated $script:Names[0] }
+        Set-Content -LiteralPath $path -Value 'user change'
+        if ($_ -eq 'staged') { & git -C $script:Root add . }
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeTrue
+        { Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit $script:Commit } | Should -Throw '*dirty*'
+        Get-Content -LiteralPath $path | Should -Be 'user change'
+    }
+
+    It 'rejects a different source commit and missing Git metadata' {
+        { Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit ('0' * 40) } | Should -Throw '*commit*'
+        { Assert-ViewerReleaseSource -RepositoryRoot (Join-Path $script:Root 'missing') -Commit $script:Commit } | Should -Throw '*Git*'
+    }
+
+    It 'rejects an unreadable index even when Git can resolve HEAD' {
+        [IO.File]::WriteAllText((Join-Path $script:Root '.git/index'), 'broken fixture')
+        (& git -C $script:Root rev-parse --verify HEAD) | Should -Be $script:Commit
+        { Get-SourceIdentity -RepositoryRoot $script:Root } | Should -Throw '*check the source tree*'
+    }
+}
+
 Describe 'package.ps1 source fingerprint' {
     BeforeEach {
         $script:Root = New-PackageTestRoot

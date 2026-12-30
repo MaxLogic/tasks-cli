@@ -163,6 +163,8 @@ def package(component, platform, source, output, commit):
             metadata = json.loads((source / "bundle-metadata.json").read_text())
             if metadata["launch_test"] != "passed" or metadata["source_commit"] != commit:
                 raise ValueError("Viewer bundle was not launch-tested at the requested commit")
+            if metadata.get("source_dirty") is not False:
+                raise ValueError("Viewer bundle requires a verified clean source checkout")
             shutil.copytree(source, stage, dirs_exist_ok=True)
             notices = stage / "data/flutter_assets/NOTICES.Z"
             (stage / "THIRD_PARTY_NOTICES-flutter.txt").write_bytes(gzip.decompress(notices.read_bytes()))
