@@ -191,10 +191,12 @@ class ProjectController extends ChangeNotifier {
     Future<SelectionPage<ProjectItem>> read(
       int offset,
       String? token,
-      String query,
-    ) async {
+      String query, [
+      String? locateId,
+    ]) async {
       final page = await _reader.fetchProjects(
         q.copyWith(
+          locateId: locateId,
           query: query,
           offset: offset,
           snapshot: token,
@@ -202,6 +204,9 @@ class ProjectController extends ChangeNotifier {
         ),
       );
       return SelectionPage(
+        offset: page.offset,
+        limit: page.limit,
+        location: page.location,
         items: page.items,
         total: page.totalCount,
         snapshot: page.snapshot,
@@ -218,6 +223,11 @@ class ProjectController extends ChangeNotifier {
       direction: q.direction,
       emptySearch: q.query.trim().isEmpty,
       read: (offset, token) => read(offset, token, q.query),
+      locate:
+          _reader is SelectionLookupReader &&
+              (_reader as SelectionLookupReader).supportsSelectionLookup
+          ? (id, offset) => read(offset, null, q.query, id)
+          : null,
       membership: (id) => read(0, null, id),
     );
   }

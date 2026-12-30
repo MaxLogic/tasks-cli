@@ -417,6 +417,58 @@ void main() {
   });
 
   group('handshake', () {
+    test('the info flag gates typed selection lookup on both lists', () async {
+      final launcher = ScriptedLauncher();
+      final client = await probedClient(launcher);
+      expect(client.supportsSelectionLookup, isFalse);
+      launcher.replyWith(
+        infoDocument().replaceFirst(
+          '"backend"',
+          '"selection_lookup":true,"backend"',
+        ),
+      );
+      await client.probe(force: true);
+      expect(client.supportsSelectionLookup, isTrue);
+      Object? sentId() =>
+          (jsonDecode(utf8.decode(launcher.launches.last.handle.stdinBytes))
+              as Map)['locate_id'];
+      launcher.replyWith(
+        tasksDocument().replaceFirst(
+          '"items"',
+          '"location":{"id":42,"index":0},"items"',
+        ),
+      );
+      final tasks = await client.fetchTasks(
+        projectUuid,
+        const TaskQuery(locateId: 42),
+      );
+      expect(tasks.location, (id: 42, index: 0));
+      expect(sentId(), 42);
+      launcher.replyWith(
+        projectsDocument().replaceFirst(
+          '"items"',
+          '"location":{"id":"$projectUuid","index":0},"items"',
+        ),
+      );
+      final projects = await client.fetchProjects(
+        const ProjectQuery(locateId: projectUuid),
+      );
+      expect(projects.location, (id: projectUuid, index: 0));
+      expect(sentId(), projectUuid);
+      for (final malformed in ['{"id":"42","index":0}', '{"id":42}', 'null']) {
+        launcher.replyWith(
+          tasksDocument().replaceFirst(
+            '"items"',
+            '"location":$malformed,"items"',
+          ),
+        );
+        await expectLater(
+          client.fetchTasks(projectUuid, const TaskQuery(locateId: 42)),
+          throwsA(isA<ViewerMalformedResponseFailure>()),
+        );
+      }
+    });
+
     test('a probe is required before any data command', () async {
       final launcher = ScriptedLauncher();
       final client = buildClient(launcher: launcher);

@@ -198,6 +198,26 @@ viewer never retries a conflicting write by itself. After a lost response,
 directory and signing key available. Drafts survive service failures and
 restarts. If no client directory is configured, choose one in Settings.
 
+## Keeping your place
+
+When you sort, filter or refresh either list, the viewer asks for the page
+containing the selected ID. If the ID still matches, the highlight follows it.
+Keyboard focus follows the row only when you were already in that list.
+If a filter hides a task you are editing, your draft stays open.
+
+Upgrade the server first, then the viewer and its bundled CLI. No schema
+change is required. With an older server the viewer searches a limited
+number of pages and can leave a distant selection outside the loaded rows.
+
+For protocol clients, `viewer info` advertises `selection_lookup: true`.
+Send `locate_id` with `viewer tasks` (positive project-local number) or
+`viewer projects` (UUID). For example, a response with
+`"location":{"id":399,"index":1299}` starts at offset 1200 with a limit of 100.
+The zero-based index applies to that snapshot and sort order. A null index
+means the ID is absent from the filtered result. The server then returns
+the requested fallback page, clamped to the last available page. Omit
+`locate_id` for ordinary offset paging under the same token.
+
 ## Statistics shown for a project
 
 PostgreSQL computes statistics for the requested projects. The CLI combines

@@ -406,11 +406,13 @@ class TaskController extends ChangeNotifier {
     Future<SelectionPage<TaskItem>> read(
       int offset,
       String? token,
-      String query,
-    ) async {
+      String query, [
+      int? locateId,
+    ]) async {
       final page = await _reader.fetchTasks(
         projectId,
         TaskQuery(
+          locateId: locateId,
           query: query,
           scope: q.scope,
           statuses: q.statuses,
@@ -426,6 +428,9 @@ class TaskController extends ChangeNotifier {
       );
       key = page.projectKey;
       return SelectionPage(
+        offset: page.offset,
+        limit: page.limit,
+        location: page.location,
         items: page.items,
         total: page.totalCount,
         snapshot: page.snapshot,
@@ -447,6 +452,11 @@ class TaskController extends ChangeNotifier {
       direction: q.direction,
       emptySearch: q.query.isEmpty,
       read: (offset, token) => read(offset, token, q.query),
+      locate:
+          _reader is SelectionLookupReader &&
+              (_reader as SelectionLookupReader).supportsSelectionLookup
+          ? (id, offset) => read(offset, null, q.query, id)
+          : null,
       membership: (id) => read(0, null, viewerCanonicalTaskId(id, key)),
     );
   }

@@ -18,6 +18,7 @@ class Fixture {
   final ModelStore store;
   late final PagedSelectionCore<TaskItem, int> core;
   PagedSelectionSpec<TaskItem, int> spec({
+    Future<SelectionPage<TaskItem>> Function(int, int)? locate,
     String query = '',
     TaskSort sort = TaskSort.id,
     SortDirection direction = SortDirection.ascending,
@@ -48,6 +49,7 @@ class Fixture {
     }
 
     return PagedSelectionSpec(
+      locate: locate,
       filterKey: '$query/$priorities',
       sortKey: sort,
       direction: direction,
@@ -76,6 +78,138 @@ const locked = ViewerCliErrorFailure(
   exitCode: 4,
 );
 void main() {
+  test(
+    'late lookup for an earlier selection cannot publish absence or an error',
+    () async {
+      for (final failLate in [false, true]) {
+        final f = Fixture();
+        addTearDown(f.close);
+        await f.start();
+        final epoch = f.core.resultEpoch;
+        final requests = <int>[];
+        final item = f.core.itemAt(151)!;
+        await f.core.reload(
+          f.spec(
+            locate: (id, offset) async {
+              requests.add(id);
+              if (id == 151) {
+                f.core.select(152);
+                if (failLate) throw locked;
+                return const SelectionPage(
+                  items: [],
+                  offset: 0,
+                  limit: 100,
+                  total: 0,
+                  location: (id: 151, index: null),
+                  snapshot: 'late',
+                  sampledAtMs: 1,
+                );
+              }
+              return SelectionPage(
+                items: [item],
+                offset: 0,
+                limit: 100,
+                total: 1,
+                location: (id: 152, index: 0),
+                snapshot: 'latest',
+                sampledAtMs: 2,
+              );
+            },
+          ),
+        );
+        expect(requests, [151, 152]);
+        expect(f.core.resultEpoch, epoch + 1);
+        expect(f.core.refreshFailure, isNull);
+        expect(f.core.snapshotToken, 'latest');
+        expect(f.core.selectedIndex, 0);
+        expect(f.core.selectedId, 152);
+      }
+    },
+  );
+  test('lookup rejects invalid identity, rank, page, or snapshot before publication', () async {
+    final f = Fixture();
+    addTearDown(f.close);
+    await f.start();
+    final confirmed = f.core.published;
+    for (final bad in [
+      'id',
+      'absent',
+      'index',
+      'offset',
+      'items',
+      'snapshot',
+      'missing',
+    ]) {
+      await f.core.reload(
+        f.spec(
+          locate: (id, offset) async => SelectionPage(
+            items: [f.core.itemAt(bad == 'items' ? 151 : 150)!],
+            offset: bad == 'offset' ? 100 : 0,
+            limit: 100,
+            total: 1,
+            location: bad == 'missing'
+                ? null
+                : (
+                    id: bad == 'id' ? 1 : id,
+                    index: bad == 'absent'
+                        ? null
+                        : bad == 'index'
+                        ? 1
+                        : 0,
+                  ),
+            snapshot: bad == 'snapshot' ? null : 'new',
+            sampledAtMs: 3,
+          ),
+        ),
+      );
+      expect(f.core.published, same(confirmed), reason: bad);
+      expect(
+        f.core.refreshFailure,
+        isA<ViewerMalformedResponseFailure>(),
+        reason: bad,
+      );
+      expect(f.core.selectedId, 151);
+    }
+  });
+  test(
+    'stale lookup retries once and preserves saved detail outside the result',
+    () async {
+      final f = Fixture();
+      addTearDown(f.close);
+      await f.start();
+      var reads = 0;
+      final spec = f.spec(
+        locate: (id, offset) async {
+          expect(offset, 100);
+          if (++reads != 4) {
+            throw const ViewerCliErrorFailure(
+              code: 'stale_snapshot',
+              message: 'changed',
+              exitCode: 4,
+            );
+          }
+          return const SelectionPage(
+            items: [],
+            limit: 100,
+            total: 0,
+            location: (id: 151, index: null),
+            snapshot: 'latest',
+            sampledAtMs: 2,
+          );
+        },
+      );
+      final old = f.core.published;
+      await f.core.reload(spec, savedId: 151);
+      expect(reads, 2);
+      expect(f.core.published, same(old));
+      expect(f.core.notice, contains('changing'));
+      await f.core.reload(spec);
+      expect(reads, 4);
+      expect(f.core.selectedIndex, isNull);
+      expect(f.core.selectedItem?.id, 151);
+      expect(f.core.retainedText, contains('Saved task'));
+    },
+  );
   test('refresh and reverse use one anchor read', () async {
     final f = Fixture();
     addTearDown(f.close);

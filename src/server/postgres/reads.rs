@@ -637,16 +637,38 @@ fn viewer_page(
     // sorted index and stop at the limit without spooling the whole project.
     const COLUMNS: &str =
         "t.project_id,t.id,t.title,t.status,t.priority,t.version,t.created_ms,t.updated_ms";
-    let (materialize, fields, source) =
-        if count.is_none() && !needle.is_empty() && task_id.is_none() {
-            (
-                "MATERIALIZED",
-                "t.id",
-                "filtered f JOIN tasks t ON t.project_id=$1 AND t.id=f.id",
-            )
-        } else {
-            ("NOT MATERIALIZED", COLUMNS, "filtered t")
-        };
+    // Rank only on an explicit lookup. Spool IDs and ordinals, never bodies.
+    // The rank, count and bounded page share one evaluation of every filter.
+    let (materialize, fields, page) = if q.locate_id.is_some() {
+        let total = if count.is_some() { "$10" } else { "count(*)" };
+        (
+            "MATERIALIZED",
+            format!("t.id, row_number() OVER (ORDER BY {order}) - 1 AS pos"),
+            format!(
+                "stats AS (SELECT {total} AS total, max(pos) FILTER (WHERE id=$11) AS idx FROM filtered),
+                 bounds AS (SELECT total, idx, coalesce(idx,least($9,greatest(0,total-1))) / $8 * $8 AS off FROM stats),
+                 page AS (SELECT {COLUMNS} FROM
+                    (SELECT id FROM filtered WHERE pos >= (SELECT off FROM bounds)
+                       AND pos < (SELECT off FROM bounds) + $8 LIMIT $8) f
+                    JOIN tasks t ON t.project_id=$1 AND t.id=f.id)"
+            ),
+        )
+    } else {
+        let (materialize, fields, source) =
+            if count.is_none() && !needle.is_empty() && task_id.is_none() {
+                (
+                    "MATERIALIZED",
+                    "t.id",
+                    "filtered f JOIN tasks t ON t.project_id=$1 AND t.id=f.id",
+                )
+            } else {
+                ("NOT MATERIALIZED", COLUMNS, "filtered t")
+            };
+        (materialize, fields.to_owned(), format!(
+            "bounds AS (SELECT coalesce($10,(SELECT count(*) FROM filtered)) AS total, $11 AS idx, $9 AS off),
+             page AS (SELECT {COLUMNS} FROM {source} ORDER BY {order} LIMIT $8 OFFSET $9)"
+        ))
+    };
     let sql = format!(
         r#"WITH filtered AS {materialize} (
         SELECT {fields}
@@ -658,12 +680,12 @@ fn viewer_page(
              SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=f.label))
            AND ({readiness})
            AND (octet_length($2)=0 OR CASE WHEN $3 IS NOT NULL THEN t.id=$3 ELSE {SUBSTRING} END)
-        ), page AS (SELECT {COLUMNS} FROM {source} ORDER BY {order} LIMIT $8 OFFSET $9)
-        SELECT c.total, t.*,
+        ), {page}
+        SELECT c.total, c.idx, c.off, t.*,
            ARRAY(SELECT l.label FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C") AS labels,
            (SELECT count(*) FROM task_attachments a WHERE a.project_id=t.project_id AND a.task_id=t.id AND a.detached_event_id IS NULL) AS attachments,
            deps.*
-        FROM (SELECT coalesce($10,(SELECT count(*) FROM filtered)) AS total) c
+        FROM bounds c
         LEFT JOIN page t ON true
         LEFT JOIN LATERAL (
           SELECT count(*) AS dependency_count,
@@ -686,12 +708,18 @@ fn viewer_page(
             (&integer(q.limit)?, Type::INT8),
             (&integer(q.offset)?, Type::INT8),
             (&count, Type::INT8),
+            (&q.locate_id.map(integer).transpose()?, Type::INT8),
         ],
     )?;
-    let total_count = rows
+    let meta = rows
         .first()
-        .ok_or_else(|| bad("viewer result missing count"))?
-        .try_get::<_, i64>("total")? as u64;
+        .ok_or_else(|| bad("viewer result missing count"))?;
+    let total_count = meta.try_get::<_, i64>("total")? as u64;
+    let offset = meta.try_get::<_, i64>("off")? as u64;
+    let index = meta.try_get::<_, Option<i64>>("idx")?.map(|i| i as u64);
+    let location = q
+        .locate_id
+        .map(|id| viewer::SelectionLocation { id, index });
     let snapshot = viewer::tasks_token(pid, &identity, event, total_count, &q);
     let mut items = Vec::with_capacity(rows.len());
     let mut bytes = 0;
@@ -728,13 +756,14 @@ fn viewer_page(
             updated_ms: row.try_get("updated_ms")?,
         });
     }
-    let end = q.offset + items.len() as u64;
+    let end = offset + items.len() as u64;
     Ok(ViewerTasksPayload {
         protocol_version: viewer::PROTOCOL_VERSION,
+        location,
         project_key: key.map(str::to_owned),
         items,
         total_count,
-        offset: q.offset,
+        offset,
         limit: q.limit,
         has_more: end < total_count,
         next_offset: (end < total_count).then_some(end),

@@ -62,6 +62,9 @@ final class ListFocus<K> {
 
 final class SelectionPage<T> {
   const SelectionPage({
+    this.offset = 0,
+    this.limit,
+    this.location,
     required this.items,
     required this.total,
     required this.snapshot,
@@ -69,6 +72,9 @@ final class SelectionPage<T> {
     this.projectKey,
   });
   final List<T> items;
+  final int offset;
+  final int? limit;
+  final SelectionLocation<Object?>? location;
   final int total;
   final String? snapshot;
   final int sampledAtMs;
@@ -84,11 +90,13 @@ final class PagedSelectionSpec<T, K> {
     required this.emptySearch,
     required this.read,
     required this.membership,
+    this.locate,
   });
   final Object filterKey, sortKey, direction;
   final bool emptySearch;
   final Future<SelectionPage<T>> Function(int offset, String? token) read;
   final Future<SelectionPage<T>> Function(K id) membership;
+  final Future<SelectionPage<T>> Function(K id, int fallbackOffset)? locate;
 }
 
 final class PagedResult<T, K> {
@@ -408,7 +416,11 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   Future<void> _runJob(_Job<T, K> job) async {
     for (var attempt = 0; attempt < 2 && _current(job.generation); attempt++) {
       try {
-        await _stage(job);
+        if (job.spec.locate == null) {
+          await _stageLegacy(job);
+        } else {
+          await _stageLookup(job, prefetch: attempt == 0);
+        }
         return;
       } on ViewerCancelledFailure {
         return;
@@ -434,7 +446,70 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
   }
 
-  Future<void> _stage(_Job<T, K> job) async {
+  /// One request returns both membership and the exact page. Only a new
+  /// user selection can supersede the target without changing the generation.
+  Future<void> _stageLookup(_Job<T, K> job, {required bool prefetch}) async {
+    final kind = kindFor(job.spec);
+    while (_current(job.generation)) {
+      final id = selectedId;
+      final focus = listFocus?.call();
+      final fallback = kind == ReloadKind.refilter || id == null
+          ? 0
+          : (focus?.key == id ? focus?.index : null) ?? selectedIndex ?? 0;
+      final SelectionPage<T> page;
+      try {
+        page = id == null
+            ? await job.spec.read(0, null)
+            : await job.spec.locate!(id, fallback ~/ pageSize * pageSize);
+      } on ViewerFailure {
+        if (id == selectedId) rethrow;
+        prefetch = false;
+        continue;
+      }
+      if (!_current(job.generation)) return;
+      if (id != selectedId) {
+        prefetch = false;
+        continue;
+      }
+      final index = page.location?.index;
+      final nearest = page.total > 0 ? fallback.clamp(0, page.total - 1) : 0;
+      final offset = (index ?? nearest) ~/ pageSize * pageSize;
+      final inPage = page.items.indexWhere((row) => keyOf(row) == id);
+      if (page.location?.id != id ||
+          page.total < 0 ||
+          page.offset != offset ||
+          page.limit != pageSize ||
+          page.items.length != (page.total - offset).clamp(0, pageSize) ||
+          (page.snapshot?.isEmpty ?? true) ||
+          (index != null && (index < 0 || index >= page.total)) ||
+          (inPage < 0 ? null : offset + inPage) != index) {
+        throw const ViewerMalformedResponseFailure(
+          'Inconsistent selection page',
+        );
+      }
+      final current = listFocus?.call();
+      final focused =
+          id != null &&
+          current?.ownsFocus == true &&
+          current?.key == id &&
+          current?.index != null;
+      _publish(
+        job,
+        kind,
+        page,
+        offset ~/ pageSize,
+        {offset ~/ pageSize: page.items},
+        index == null ? _Location.absent : _Location.located,
+        focused,
+        nearest,
+        prefetch: prefetch,
+      );
+      return;
+    }
+  }
+
+  // Authorities predating selection_lookup reject unknown request keys.
+  Future<void> _stageLegacy(_Job<T, K> job) async {
     final kind = kindFor(job.spec);
     final old = _published;
     final oldIndex = selectedIndex;
@@ -574,8 +649,23 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
             : (focus.index ?? oldIndex ?? 0).clamp(0, total - 1);
       }
     }
-    final pinned = id != null && (isSelectionPinned?.call(id) ?? false);
     if (located != null) outcome = _Location.located;
+    _publish(job, kind, first, anchorPage, pages, outcome, focused, fallback);
+  }
+
+  void _publish(
+    _Job<T, K> job,
+    ReloadKind kind,
+    SelectionPage<T> first,
+    int anchorPage,
+    Map<int, List<T>> pages,
+    _Location outcome,
+    bool focused,
+    int? fallback, {
+    bool prefetch = true,
+  }) {
+    final id = selectedId;
+    final pinned = id != null && (isSelectionPinned?.call(id) ?? false);
     final before = retainedText;
     final fallbackRow = fallback == null
         ? null
@@ -590,8 +680,8 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     );
     final result = PagedResult<T, K>(
       job.spec,
-      total,
-      token,
+      first.total,
+      first.snapshot,
       first.sampledAtMs,
       {},
       projectKey: first.projectKey,
@@ -631,7 +721,9 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
       _announce(retainedText!);
     }
     _notify();
-    if (!job.afterPatch && _owedRefresh == null) _prefetchNear(selectedIndex);
+    if (prefetch && !job.afterPatch && _owedRefresh == null) {
+      _prefetchNear(selectedIndex);
+    }
   }
 
   void _reindex() {
