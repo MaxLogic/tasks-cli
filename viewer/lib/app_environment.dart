@@ -117,6 +117,10 @@ class ViewerEnvironment {
     );
   }
 
+  /// Use the same CLI/profile pair for the editor guard and the reader swap.
+  bool changesConnection(ViewerSettingsDraft draft) =>
+      draft.dataRoot != dataRoot || draft.cliPath != tasksExe;
+
   /// Same launch pointed at the paths saved from Settings.
   ViewerEnvironment withPaths({String? dataRoot, String? tasksExe}) =>
       ViewerEnvironment(

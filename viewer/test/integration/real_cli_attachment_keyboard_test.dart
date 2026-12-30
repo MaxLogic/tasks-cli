@@ -217,7 +217,9 @@ Future<AnnouncementController> mount(
         home: ViewerWorkspaceHost(
           environment: h.environment,
           initialSettings: initialSettings,
-          onSettingsChanged: onSettingsChanged,
+          onSettingsChanged: onSettingsChanged == null
+              ? null
+              : (draft, {required fromDialog}) => onSettingsChanged(draft),
           viewerClipboard: support.FakeViewerClipboard(text: clipboardText),
           attachmentDialogs: h.dialogs,
           readers: ViewerDataReader(

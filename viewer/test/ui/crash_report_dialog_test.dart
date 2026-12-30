@@ -9,6 +9,7 @@ import 'package:tasks_viewer/app_environment.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/launch_args.dart';
 import 'package:tasks_viewer/platform/crash_reporting.dart';
+import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/crash_report_dialog.dart';
 
 class _RecordingBackend implements CrashReportBackend {
@@ -114,6 +115,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      final connection = tester
+          .widget<ViewerShell>(find.byType(ViewerShell))
+          .environment;
       // Trigger a Dart error held in ask mode.
       reporter.handleBeforeSend(
         SentryEvent(
@@ -143,6 +147,12 @@ void main() {
       expect(backend.sentEvents, hasLength(1));
       expect(reporter.mode, ViewerCrashReportingMode.always);
       expect(persisted?.crashReporting, ViewerCrashReportingMode.always);
+      expect(persisted!.cliPath, isNull);
+      expect(persisted!.dataRoot, isNull);
+      expect(
+        tester.widget<ViewerShell>(find.byType(ViewerShell)).environment,
+        same(connection),
+      );
     },
   );
 

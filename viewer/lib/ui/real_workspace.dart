@@ -254,7 +254,7 @@ class ViewerWorkspaceHost extends StatelessWidget {
   final ViewerDataReader readers;
   final AnnouncementController announcements;
   final ViewerSettingsDraft? initialSettings;
-  final ValueChanged<ViewerSettingsDraft>? onSettingsChanged;
+  final ViewerSettingsChanged? onSettingsChanged;
   final void Function(ProjectStateFilter, ProjectSort, SortDirection)?
   onProjectPreferencesChanged;
 

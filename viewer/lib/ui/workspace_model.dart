@@ -714,16 +714,9 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     return true;
   }
 
-  /// Settings asked for another task store (spec.md section 7).
-  ///
-  /// Swapping the reader bundle belongs to the settings slice; this call owns
-  /// the guard, so a requested change can never quietly drop a draft.
-  Future<bool> requestStoreChange(String? dataRoot) async {
-    if (dataRoot == environment.dataRoot) {
-      return true;
-    }
-    return requestLeave(EditorLeaveReason.storeChange);
-  }
+  /// Settings requested a different CLI or client profile (spec.md section 7).
+  Future<bool> requestStoreChange() =>
+      requestLeave(EditorLeaveReason.storeChange);
 
   // --------------------------------------------------------------- plumbing
 

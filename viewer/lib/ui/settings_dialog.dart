@@ -57,10 +57,10 @@ class SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _cliPath = TextEditingController(
-    text: widget.initial.cliPath ?? widget.environment.tasksExe ?? '',
+    text: widget.environment.tasksExe ?? widget.initial.cliPath ?? '',
   );
   late final TextEditingController _dataRoot = TextEditingController(
-    text: widget.initial.dataRoot ?? widget.environment.dataRoot ?? '',
+    text: widget.environment.dataRoot ?? widget.initial.dataRoot ?? '',
   );
   late final TextEditingController _projectsWidth = TextEditingController(
     text: '${widget.initial.projectsPanePercent}',

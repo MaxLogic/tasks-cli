@@ -584,7 +584,9 @@ Future<RealViewerHarness> pumpRealViewer(
         ),
         announcements: announcements,
         initialSettings: settings,
-        onSettingsChanged: onSettingsChanged,
+        onSettingsChanged: onSettingsChanged == null
+            ? null
+            : (draft, {required fromDialog}) => onSettingsChanged(draft),
         viewerClipboard: clipboard,
         drafts: drafts,
         closeGuard: closeGuard,

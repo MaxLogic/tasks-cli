@@ -99,6 +99,12 @@ class ViewerRegionHandles {
   }
 }
 
+/// Only the Settings dialog can change the active CLI or client profile.
+typedef ViewerSettingsChanged = void Function(
+  ViewerSettingsDraft draft, {
+  required bool fromDialog,
+});
+
 /// Callbacks the shell runs when a global command needs real work.
 ///
 /// A null callback means the operation does not exist yet in this build; the
@@ -154,15 +160,12 @@ class ViewerShellActions {
   final VoidCallback? onTestConnection;
   final ValueChanged<ViewerRegion>? onRegionChanged;
 
-  /// Asked before the window accepts a settings draft that names a different
-  /// task store. False means the change was refused (a dirty editor said
-  /// Cancel), so the rest of the draft is refused with it. The reader swap
-  /// itself happens in the settings slice; this only keeps the guard here.
-  final Future<bool> Function(String? dataRoot)? onStoreChangeRequested;
+  /// Asked before replacing the CLI or profile. Refusal cancels the draft.
+  final Future<bool> Function()? onStoreChangeRequested;
 
   /// Reports saved preferences to the application root so the window theme and
   /// text scale follow Settings without a restart.
-  final ValueChanged<ViewerSettingsDraft>? onSettingsChanged;
+  final ViewerSettingsChanged? onSettingsChanged;
 }
 
 /// Services the workspace is allowed to use.
@@ -420,7 +423,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     setState(
       () => _settings = _settings.copyWith(skippedConfirmations: skipped),
     );
-    widget.actions.onSettingsChanged?.call(_settings);
+    widget.actions.onSettingsChanged?.call(_settings, fromDialog: false);
   }
 
   @override
@@ -971,6 +974,8 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
   Future<void> openSettings() => _openSettings(firstSetup: false);
 
   Future<void> _openSettings({required bool firstSetup}) async {
+    final previousMode = widget.announcements.mode;
+    final previousVolume = widget.announcements.volume;
     final draft = await showModal<ViewerSettingsDraft>(
       CommandScope.settings,
       (context) => SettingsDialog(
@@ -981,23 +986,22 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
         firstSetup: firstSetup,
       ),
     );
-    if (draft == null) {
-      return;
-    }
-    if (draft.dataRoot != _settings.dataRoot) {
-      final guard = widget.actions.onStoreChangeRequested;
-      if (guard != null) {
-        final allowed = await guard(draft.dataRoot);
-        if (!mounted) {
-          return;
-        }
-        if (!allowed) {
-          announce(
-            'Store change cancelled. Settings were not saved.',
-            dynamic: true,
-          );
-          return;
-        }
+    if (!mounted) return;
+    // The dialog previews voice changes live. Use the original voice while
+    // asking about a dirty editor and keep it if either dialog is cancelled.
+    widget.announcements.setMode(previousMode);
+    widget.announcements.setVolume(previousVolume);
+    if (draft == null) return;
+    final guard = widget.actions.onStoreChangeRequested;
+    if (guard != null && widget.environment.changesConnection(draft)) {
+      final allowed = await guard();
+      if (!mounted) return;
+      if (!allowed) {
+        announce(
+          'Store change cancelled. Settings were not saved.',
+          dynamic: true,
+        );
+        return;
       }
     }
     setState(() {
@@ -1005,7 +1009,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     });
     widget.announcements.setMode(draft.announcementMode);
     widget.announcements.setVolume(draft.bellaVolume);
-    widget.actions.onSettingsChanged?.call(draft);
+    widget.actions.onSettingsChanged?.call(draft, fromDialog: true);
     announce('Settings saved.', clipId: 'settings_saved');
   }
 
@@ -1111,7 +1115,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
             crashReporting: ViewerCrashReportingMode.always,
           );
           setState(() => _settings = updated);
-          widget.actions.onSettingsChanged?.call(updated);
+          widget.actions.onSettingsChanged?.call(updated, fromDialog: false);
           await reporter.sendPendingReport(report);
           await reporter.applyMode(ViewerCrashReportingMode.always);
           announce(
@@ -1363,7 +1367,8 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
           ),
         );
       },
-      onResizeEnd: () => widget.actions.onSettingsChanged?.call(_settings),
+      onResizeEnd: () =>
+          widget.actions.onSettingsChanged?.call(_settings, fromDialog: false),
     );
   }
 

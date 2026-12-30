@@ -196,11 +196,12 @@ class _TasksViewerAppState extends State<TasksViewerApp>
     );
   }
 
-  /// Applies one saved draft: live preferences, a store change, then disk.
-  void _applySettings(ViewerSettingsDraft draft) {
+  /// Automatic preference saves retain the stored paths, which can differ
+  /// from the active launch arguments or discovered defaults. Only Settings
+  /// can request a new connection after guarding the editor.
+  void _applySettings(ViewerSettingsDraft draft, {required bool fromDialog}) {
     final connectionChanged =
-        draft.dataRoot != _environment.dataRoot ||
-        draft.cliPath != _environment.tasksExe;
+        fromDialog && _environment.changesConnection(draft);
     setState(() {
       _settings = draft;
       if (connectionChanged) {
@@ -217,8 +218,10 @@ class _TasksViewerAppState extends State<TasksViewerApp>
       }
     });
     unawaited(_persistSettings(draft));
-    unawaited(_applyStartupPreference(draft));
-    unawaited(_applyCrashReportingPreference(draft));
+    if (fromDialog) {
+      unawaited(_applyStartupPreference(draft));
+      unawaited(_applyCrashReportingPreference(draft));
+    }
   }
 
   void _applyProjectPreferences(

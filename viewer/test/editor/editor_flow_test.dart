@@ -1395,9 +1395,7 @@ void main() {
     ) async {
       final (harness, writer) = await openDirtyEditor(tester);
 
-      final Future<bool> change = harness.model.requestStoreChange(
-        r'C:\other\data',
-      );
+      final Future<bool> change = harness.model.requestStoreChange();
       await tester.pumpAndSettle();
 
       expect(
