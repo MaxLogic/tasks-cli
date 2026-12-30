@@ -164,6 +164,100 @@ Future<void> _openDecision(WidgetTester tester) async {
 }
 
 void main() {
+  for (final change in ['saved', 'task closed', 'project completed']) {
+    testWidgets('Return retains an origin outside its filters: $change', (
+      tester,
+    ) async {
+      final (:h, :store, :reports) = await _workspace(tester);
+      final original = store.projects.first.projectId;
+      final project = change == 'project completed';
+      if (change == 'saved') {
+        await pressKey(tester, LogicalKeyboardKey.f4);
+        h.model.editor.setField(EditorField.status, 'done');
+        await pressControl(tester, LogicalKeyboardKey.keyS);
+        expect(h.model.tasks!.retainedText, startsWith('Saved task'));
+        await pressKey(tester, LogicalKeyboardKey.f2);
+      } else if (project) {
+        await pressKey(tester, LogicalKeyboardKey.f1);
+      }
+      await _openDecision(tester);
+      expect(h.model.selectedProjectId, reports.destination);
+      if (project) {
+        for (final id in store.records[original]!.keys.toList()) {
+          store.mutate(original, id, status: 'done');
+        }
+      } else if (change != 'saved') {
+        store.mutate(original, 2, status: 'done');
+      }
+      await pressControl(tester, LogicalKeyboardKey.keyR);
+      await pressAlt(tester, LogicalKeyboardKey.keyB);
+      expect(h.model.selectedProjectId, original);
+      expect(h.model.selectedProjectName, 'Project 001');
+      expect(h.model.projectList.query, 'Project 001');
+      expect(h.model.projectList.stateFilter, ProjectStateFilter.hasOpen);
+      expect(h.model.tasks!.scope, TaskScope.open);
+      expect(h.model.tasks!.query, 'needle');
+      expect(h.model.tasks!.selectedTaskId, 2);
+      expect(h.model.tasks!.selectedIndex, isNull);
+      expect(
+        h.model.tasks!.selectedItem?.version,
+        h.model.detail!.detail?.version,
+      );
+      expect(h.model.detail!.detail?.id, 2);
+      expect(h.model.detail!.detail?.status, 'done');
+      if (project) {
+        expect(h.model.projectList.selectedIndex, isNull);
+        expect(h.model.projectList.retainedText, contains('Project 001'));
+      }
+      final list = h.list(project ? ViewerRegion.projects : ViewerRegion.tasks);
+      expect(list.hasListFocus, isTrue);
+      expect(list.focusedRowIndex, isNull);
+      expect(h.liveText, contains('no longer matches'));
+      if (change == 'saved') {
+        expect(h.model.tasks!.retainedText, startsWith('Saved task'));
+      }
+    });
+  }
+  testWidgets('a temporary visit preserves the destination project filters', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester);
+    final projects = h.model.projectList;
+    projects.setQuery('');
+    unawaited(projects.submitQuery());
+    await tester.pumpAndSettle();
+    h.model.selectProjectIndex(1);
+    await tester.pumpAndSettle();
+    h.model.tasks!.setSort(TaskSort.title);
+    h.model.tasks!.setQuery('hay');
+    unawaited(h.model.tasks!.submitQuery());
+    await tester.pumpAndSettle();
+    h.model.selectProjectIndex(0);
+    await tester.pumpAndSettle();
+    expect(h.model.savedTaskStateFor(reports.destination)!.query, 'hay');
+    await _openDecision(tester);
+    expect(h.model.tasks!.query, '');
+    expect(h.model.selectedProjectId, reports.destination);
+    await pressControl(tester, LogicalKeyboardKey.keyR);
+    await pressAlt(tester, LogicalKeyboardKey.keyB);
+    expect(h.model.selectedProjectId, store.projects.first.projectId);
+    h.model.selectProjectIndex(1);
+    await tester.pumpAndSettle();
+    expect(h.model.tasks!.query, 'hay');
+    expect(h.model.tasks!.sort, TaskSort.title);
+  });
+  testWidgets('Return does not substitute another task for a missing ID', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester);
+    await _openDecision(tester);
+    store.records[store.projects.first.projectId]!.remove(2);
+    await pressControl(tester, LogicalKeyboardKey.keyR);
+    await pressAlt(tester, LogicalKeyboardKey.keyB);
+    expect(find.textContaining('unavailable'), findsWidgets);
+    expect(h.model.selectedProjectId, reports.destination);
+    expect(h.model.canReturnFromReport, isTrue);
+  });
   testWidgets('a saved draft is offered after closing the report', (
     tester,
   ) async {

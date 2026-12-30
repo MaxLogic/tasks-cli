@@ -149,11 +149,18 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   int? _appliedTaskId;
   final Set<String> _offeredDrafts = <String>{};
   bool _leaving = false;
-  ({ProjectQuery query, String? project, TaskListState? tasks})? _reportReturn;
+  ({ProjectQuery query, String? project, TaskListState? tasks, bool saved})?
+  _reportReturn;
+  bool _temporaryTaskList = false;
   bool _openingReportTask = false;
   bool _applyingReportLocation = false;
   bool get applyingReportLocation => _applyingReportLocation;
   bool get canReturnFromReport => _reportReturn != null;
+  String get reportReturnNotice => [
+    'Returned to the previous location.',
+    if (projectList.retainedText case final notice?) '$notice.',
+    if (_tasks?.retainedText case final notice?) '$notice.',
+  ].join(' ');
   bool get _readingWorkspace =>
       projectList.isReading ||
       (_tasks?.isReading ?? false) ||
@@ -460,8 +467,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     bool Function() stillOpen,
   ) async {
     const changed = 'The workspace changed. Try again.';
-    const unavailable =
-        'The task is unavailable or no longer matches the saved filters.';
+    const unavailable = 'The task is unavailable.';
     final back = _reportReturn;
     if (row == null && back == null) return 'There is no previous location.';
     if (_openingReportTask ||
@@ -490,6 +496,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
         query: projectList.buildQuery(offset: 0),
         project: selectedProjectId,
         tasks: _tasks?.captureState(),
+        saved: _tasks?.selection.savedOrigin ?? false,
       );
       final projectsEpoch = projectList.resultEpoch,
           tasksEpoch = _tasks?.resultEpoch;
@@ -510,7 +517,11 @@ class ViewerWorkspaceModel extends ChangeNotifier {
               sort: from.query.sort,
               direction: from.query.direction,
             );
-      var publish = await projectList.prepareNavigation(query, project);
+      var publish = await projectList.prepareNavigation(
+        query,
+        project,
+        returning: row == null ? current : null,
+      );
       if (!current()) return changed;
       if (publish == null && row != null) {
         // Archived projects are deliberately excluded from "All projects".
@@ -521,14 +532,18 @@ class ViewerWorkspaceModel extends ChangeNotifier {
       }
       if (!current()) return changed;
       if (publish == null) {
-        return 'The project is unavailable or no longer matches the saved filters.';
+        return 'The project is unavailable.';
       }
       if (project != null) {
         final destination = row == null
             ? back!.tasks!
             : TaskListState(scope: TaskScope.all, selectedTaskId: row.id);
         staged = TaskController(projectId: project, reader: readers.tasks);
-        final found = await staged.prepareNavigation(destination);
+        final found = await staged.prepareNavigation(
+          destination,
+          returning: row == null ? current : null,
+          savedOrigin: row == null && back!.saved,
+        );
         if (!current()) return changed;
         if (!found) return unavailable;
         final id = destination.selectedTaskId;
@@ -556,6 +571,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
                   initialDetail: initial,
                 ),
         );
+        _temporaryTaskList = row != null;
         staged = null;
         _reportReturn = row == null ? null : from;
         publish();
@@ -815,6 +831,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   /// Swaps the per-project controllers and re-reads the new project.
   void _activateProject(String? projectId) {
     _saveTaskState();
+    _temporaryTaskList = false;
     if (projectId == null) {
       _replaceTaskControllers(null, null, null);
       return;
@@ -838,6 +855,8 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   }
 
   void _saveTaskState() {
+    // An All tasks report visit must not replace this project's own filters.
+    if (_temporaryTaskList) return;
     final id = _appliedProjectId;
     final tasks = _tasks;
     if (id == null || tasks == null) {

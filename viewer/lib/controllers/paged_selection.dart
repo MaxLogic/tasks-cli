@@ -519,6 +519,8 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     PagedSelectionSpec<T, K> spec,
     K? id, {
     bool Function(T)? available,
+    Iterable<PagedSelectionSpec<T, K>> Function()? outsideFilters,
+    bool savedOrigin = false,
   }) async {
     final locate = spec.locate;
     if (locate == null) {
@@ -530,26 +532,42 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
     final page = id == null ? await spec.read(0, null) : await locate(id, 0);
     _validateLookup(page, id, 0);
+    T? selected;
+    final absent = id != null && page.location?.index == null;
     if (id != null) {
       final index = page.location?.index;
-      if (index == null ||
-          (available != null && !available(page.items[index - page.offset]))) {
-        return null;
+      if (index != null) {
+        selected = page.items[index - page.offset];
+      } else if (outsideFilters != null) {
+        // Only Return may keep an out-of-filter identity. Confirm it still
+        // exists and keep its current summary, never a stale cached row.
+        for (final wider in outsideFilters()) {
+          final lookup = wider.locate;
+          if (lookup == null) return null;
+          final result = await lookup(id, 0);
+          _validateLookup(result, id, 0);
+          if (result.location?.index case final position?) {
+            selected = result.items[position - result.offset];
+            break;
+          }
+        }
       }
+      if (selected == null || !(available?.call(selected) ?? true)) return null;
     }
     final anchor = page.offset ~/ pageSize;
     return () {
       _requestedSpec = spec;
       _transition(_SelectionEvent.projectSwitch, id: id);
-      _selectedItem = null;
+      if (savedOrigin) _transition(_SelectionEvent.saved, id: id);
+      _selectedItem = selected;
       final job = _Job(spec, ++_generation, false, null, false);
       _publish(
         job,
-        ReloadKind.restore,
+        absent ? ReloadKind.refresh : ReloadKind.restore,
         page,
         anchor,
         {anchor: page.items},
-        _Location.located,
+        absent ? _Location.absent : _Location.located,
         false,
         null,
         prefetch: false,

@@ -109,6 +109,7 @@ class ViewerShellActions {
     this.report,
     this.navigateReport,
     this.canReturnFromReport,
+    this.reportReturnNotice,
     this.onReportFocused,
     this.onRefresh,
     this.onEditTask,
@@ -135,6 +136,7 @@ class ViewerShellActions {
   final ReportReader? report;
   final ReportNavigation? navigateReport;
   final bool Function()? canReturnFromReport;
+  final String Function()? reportReturnNotice;
   final VoidCallback? onReportFocused;
   final VoidCallback? onEditTask;
   final VoidCallback? onMarkDone;
@@ -957,7 +959,8 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     }
     announce(
       returning
-          ? 'Returned to the previous location.'
+          ? widget.actions.reportReturnNotice?.call() ??
+                'Returned to the previous location.'
           : 'Opened task. Press Ctrl+R, then Alt+B to return.',
       dynamic: true,
     );

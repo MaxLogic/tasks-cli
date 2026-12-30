@@ -299,6 +299,7 @@ class ViewerWorkspaceHost extends StatelessWidget {
               report: readers.report,
               navigateReport: model.navigateReport,
               canReturnFromReport: () => model.canReturnFromReport,
+              reportReturnNotice: () => model.reportReturnNotice,
               onReportFocused: model.offerCurrentDraft,
               onRefresh: () => unawaited(model.refresh()),
               onBack: () {

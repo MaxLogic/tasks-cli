@@ -178,6 +178,9 @@ location, including the project and task filters, sorting, selection and
 focus. Opening another report task replaces that location. Both directions
 ask about unsaved edits. Cancel keeps the draft open. A failed lookup leaves
 the current workspace intact and lets you retry from the report.
+If the original task no longer matches your filters, Return keeps its
+current details visible and explains why the row is missing. A temporary
+visit leaves the other project's remembered filters intact.
 
 ## Compare and restore task history
 

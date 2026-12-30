@@ -187,11 +187,27 @@ class ProjectController extends ChangeNotifier {
     unawaited(reload());
   }
 
-  Future<VoidCallback?> prepareNavigation(ProjectQuery q, String? id) async {
+  Future<VoidCallback?> prepareNavigation(
+    ProjectQuery q,
+    String? id, {
+    bool Function()? returning,
+  }) async {
+    Iterable<PagedSelectionSpec<ProjectItem, String>> outsideFilters() sync* {
+      for (final state in [
+        ProjectStateFilter.all,
+        ProjectStateFilter.archived,
+      ]) {
+        if (q.query.isEmpty && q.state == state) continue;
+        if (returning?.call() != true) return;
+        yield _spec(ProjectQuery(state: state));
+      }
+    }
+
     final publish = await _core.prepareNavigation(
       _spec(q),
       id,
       available: (project) => project.isAvailable,
+      outsideFilters: returning == null ? null : outsideFilters,
     );
     if (publish == null) return null;
     return () {

@@ -402,11 +402,22 @@ class TaskController extends ChangeNotifier {
   String? get projectKey => _core.published?.projectKey;
 
   /// Only used on the detached controller for a pending workspace switch.
-  Future<bool> prepareNavigation(TaskListState state) async {
+  Future<bool> prepareNavigation(
+    TaskListState state, {
+    bool Function()? returning,
+    bool savedOrigin = false,
+  }) async {
     restoreState(state);
+    final filtered = _spec();
     final publish = await _core.prepareNavigation(
-      _spec(),
+      filtered,
       state.selectedTaskId,
+      savedOrigin: savedOrigin,
+      outsideFilters: () sync* {
+        if (returning?.call() != true) return;
+        final all = _spec(const TaskQuery(scope: TaskScope.all));
+        if (filtered.filterKey != all.filterKey) yield all;
+      },
     );
     if (publish == null) return false;
     publish();
@@ -414,8 +425,8 @@ class TaskController extends ChangeNotifier {
   }
 
   int? _restoreHint;
-  PagedSelectionSpec<TaskItem, int> _spec() {
-    final q = buildQuery(offset: 0);
+  PagedSelectionSpec<TaskItem, int> _spec([TaskQuery? query]) {
+    final q = query ?? buildQuery(offset: 0);
     var key = projectKey;
     Future<SelectionPage<TaskItem>> read(
       int offset,
