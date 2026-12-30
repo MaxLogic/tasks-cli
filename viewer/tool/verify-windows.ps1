@@ -1003,6 +1003,39 @@ function Assert-BundleHash {
     return [pscustomobject]@{ Checked = $checked; Findings = @($findings) }
 }
 
+function Invoke-ViewerUiaCheck {
+    # Use the same isolated, silent profile for the local and downloaded bundles.
+    param(
+        [Parameter(Mandatory)]$Fixture,
+        [Parameter(Mandatory)][string]$BundleRoot,
+        [Parameter(Mandatory)][string]$FixtureCli,
+        [Parameter(Mandatory)][string]$ProbeToolPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+    $manifest = Get-Content -LiteralPath $Fixture.ManifestPath -Raw | ConvertFrom-Json
+    $alpha = $manifest.projects[0]
+    $settingsFile = Join-Path $Fixture.SettingsRoot 'viewer-settings.json'
+    '{"schema_version":1,"announcement_mode":"nvdaOnly","bella_volume_percent":0}' |
+        Out-File -LiteralPath $settingsFile -Encoding utf8 -NoClobber
+    $arguments = @('-NoProfile', '-File', $ProbeToolPath,
+        '-BundleRoot', $BundleRoot, '-FixtureCli', $FixtureCli, '-DataRoot', $Fixture.Root,
+        '-SettingsRoot', $Fixture.SettingsRoot, '-ExpectedProjectName', "$($alpha.name) ($($alpha.project_key))",
+        '-ExpectedOpenCount', [string]$Fixture.AlphaOpen, '-ExpectedTotalCount', [string]$Fixture.AlphaTotal,
+        '-TimeoutSeconds', [string]$TimeoutSeconds)
+    # At most two startup waits (bare-FLUTTERVIEW retry), Settings readiness,
+    # alert delivery and normal close, plus cleanup.
+    return Invoke-CapturedProcess -FilePath (Get-Command pwsh -ErrorAction Stop).Source `
+        -Arguments $arguments -WorkingDirectory $WorkingDirectory -TimeoutSeconds (5 * $TimeoutSeconds + 30)
+}
+
+function Test-ViewerUiaProof {
+    param([Parameter(Mandatory)]$Proof)
+    return $Proof.Ok -and $Proof.SettingsChecks.Ok -and $Proof.Shutdown.ExitCode -eq 0 -and
+        ($Proof.AccessibilityBackend -eq 'UIA' -or
+            ($Proof.AccessibilityBackend -eq 'MSAA' -and $Proof.Shutdown.HeldAlert))
+}
+
 function Format-GateLog {
     <#
     .SYNOPSIS
@@ -1475,31 +1508,9 @@ function Invoke-VerifyWindows {
                 -CliExecutable $hookCli `
                 -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
                 -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
-            $fixtureManifest = Get-Content -LiteralPath $uiaFixture.ManifestPath -Raw | ConvertFrom-Json
-            $uiaAlphaProject = $fixtureManifest.projects[0]
-            # The Projects pane row renders ProjectItem.displayName ("name (KEY)"),
-            # per viewer/spec.md section 11 ("Project rows and the selected-project
-            # summary show the key next to the name"); match the same keyed label
-            # here rather than the bare name.
-            $uiaExpectedProjectName = "$($uiaAlphaProject.name) ($($uiaAlphaProject.project_key))"
-            $uiaCommand = (Get-Command -Name 'pwsh' -ErrorAction Stop).Source
-            # Use an isolated, silent profile for the MSAA alert lifetime test.
-            $settingsFile = Join-Path $uiaFixture.SettingsRoot 'viewer-settings.json'
-            '{"schema_version":1,"announcement_mode":"nvdaOnly","bella_volume_percent":0}' |
-                Out-File -LiteralPath $settingsFile -Encoding utf8 -NoClobber
-            $uiaArguments = @('-NoProfile', '-File', $UiaProbeToolPath,
-                '-BundleRoot', $packageResult.OutputRoot,
-                '-FixtureCli', $hookCli,
-                '-DataRoot', $uiaFixtureResolved,
-                '-SettingsRoot', $uiaFixture.SettingsRoot,
-                '-ExpectedProjectName', $uiaExpectedProjectName,
-                '-ExpectedOpenCount', [string]$uiaFixture.AlphaOpen,
-                '-ExpectedTotalCount', [string]$uiaFixture.AlphaTotal,
-                '-TimeoutSeconds', [string]$UiaTimeoutSeconds)
-            # At most two startup waits (bare-FLUTTERVIEW retry) and one Settings
-            # readiness wait, one alert wait and one normal close, plus cleanup.
-            $uiaResult = Invoke-CapturedProcess -FilePath $uiaCommand -Arguments $uiaArguments `
-                -WorkingDirectory $viewerFull -TimeoutSeconds (5 * $UiaTimeoutSeconds + 30)
+            $uiaResult = Invoke-ViewerUiaCheck -Fixture $uiaFixture -BundleRoot $packageResult.OutputRoot `
+                -FixtureCli $hookCli -ProbeToolPath $UiaProbeToolPath -WorkingDirectory $viewerFull `
+                -TimeoutSeconds $UiaTimeoutSeconds
             $uiaLog = Write-GateLog -EvidenceRoot $evidence -Name '12-release-uia.txt' `
                 -Text (Format-GateLog -Command 'pwsh -NoProfile -File viewer/tool/verify-release-uia.ps1 (packaged release)' -Result $uiaResult)
             if ($uiaResult.TimedOut -or $uiaResult.ExitCode -ne 0) {
@@ -1512,9 +1523,7 @@ function Invoke-VerifyWindows {
             $builtAppImage = if ([string]::IsNullOrWhiteSpace($selectedPackageSource)) {
                 Join-Path $viewerFull 'build/windows/x64/runner/Release/data/app.so'
             } else { Join-Path $selectedPackageSource 'data/app.so' }
-            if (-not $uiaProof.Ok -or -not $uiaProof.SettingsChecks.Ok -or
-                $uiaProof.Shutdown.ExitCode -ne 0 -or
-                ($uiaProof.AccessibilityBackend -eq 'MSAA' -and -not $uiaProof.Shutdown.HeldAlert) -or
+            if (-not (Test-ViewerUiaProof $uiaProof) -or
                 $uiaProof.ViewerSha256 -ne $packageResult.ViewerExeSha256 -or
                 $uiaProof.CliSha256 -ne $packageResult.CliExeSha256 -or
                 $uiaProof.FixtureCliSha256 -ne (Get-FileSha256 -Path $hookCli) -or
