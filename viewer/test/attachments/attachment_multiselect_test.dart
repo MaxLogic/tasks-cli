@@ -3,14 +3,14 @@ import 'dart:io';
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/gestures.dart';
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/ui/accessible_virtual_list.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 
+import '../support/viewer_test_support.dart' show visualTooltip;
 import 'attachment_contract_test.dart' as att;
 
 Future<void> modified(
@@ -309,7 +309,7 @@ void main() {
         expect(inside(1, 'multi-selection-check'), findsOneWidget);
         expect(inside(1, 'multi-lead-marker'), findsNothing);
         for (final action in ['View', 'Save as']) {
-          expect(find.byTooltip('$action file-2.log'), findsOneWidget);
+          expect(visualTooltip('$action file-2.log'), findsOneWidget);
           final target = find.widgetWithText(
             TextButton,
             '$action (${action == 'View' ? 'Alt+W' : 'Alt+S'})',

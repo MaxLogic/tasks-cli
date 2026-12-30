@@ -6,8 +6,7 @@ library;
 
 import 'dart:math' as math;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'accessible_virtual_list.dart';
 import 'viewer_icons.dart';

@@ -7,8 +7,7 @@ library;
 
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'platform/motion_preference.dart';
 import 'platform/viewer_window.dart';
@@ -316,6 +315,7 @@ class _TasksViewerAppState extends State<TasksViewerApp>
             contrastLevel: highContrast ? 1 : 0,
           ),
           dividerTheme: DividerThemeData(thickness: highContrast ? 2 : 1),
+          dialogTheme: const DialogThemeData(barrierColor: Colors.black54),
           // The viewer's type scale: 13px secondary text stays readable on a
           // dense ultrawide layout, titles step down so three pane headings
           // fit. Row extents read these sizes (viewerRowExtent).

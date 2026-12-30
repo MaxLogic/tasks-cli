@@ -7,8 +7,7 @@ library;
 import 'dart:math' as math;
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -27,6 +26,16 @@ import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/prototype_workspace.dart';
 import 'package:tasks_viewer/ui/real_workspace.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
+
+/// The button already has a spoken name. Its visual tooltip deliberately
+/// omits RawTooltip.semanticsTooltip, which flutter_test normally searches.
+Finder visualTooltip(String message) => find.byWidgetPredicate(
+  (widget) =>
+      widget is Tooltip &&
+      widget.excludeFromSemantics == true &&
+      widget.message == message,
+  description: 'visual tooltip "$message"',
+);
 
 /// One playback request recorded by [RecordingClipPlayer].
 class RecordedClip {
