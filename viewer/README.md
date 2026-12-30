@@ -167,6 +167,18 @@ the current task, even when the row records an older change. Escape returns
 to the report. Escape again returns to the workspace with any unsaved edit
 intact. This view requires a CLI and server that support `tasks report`.
 
+To work on a task, select its report row and press **Alt+O**. The viewer
+checks the project and task IDs, opens the current task in **All tasks**
+and focuses its row. This also works for a completed task or an archived
+project. If the task changed while opening, refresh the report and try again.
+Older servers without selection lookup still support the Enter preview.
+
+Press **Ctrl+R**, then **Alt+B** to return. The viewer remembers one previous
+location, including the project and task filters, sorting, selection and
+focus. Opening another report task replaces that location. Both directions
+ask about unsaved edits. Cancel keeps the draft open. A failed lookup leaves
+the current workspace intact and lets you retry from the report.
+
 ## Compare and restore task history
 
 In Task details, press Alt+V to focus History. Rows include the fields that

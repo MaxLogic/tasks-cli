@@ -161,6 +161,7 @@ class _ViewerWorkspaceProviderState extends State<ViewerWorkspaceProvider>
     _savedProjectState = projects.stateFilter;
     _savedProjectSort = projects.sort;
     _savedProjectDirection = projects.direction;
+    if (_model.applyingReportLocation) return;
     widget.onProjectPreferencesChanged?.call(
       _savedProjectState,
       _savedProjectSort,
@@ -296,6 +297,9 @@ class ViewerWorkspaceHost extends StatelessWidget {
             crashReporter: crashReporter,
             actions: ViewerShellActions(
               report: readers.report,
+              navigateReport: model.navigateReport,
+              canReturnFromReport: () => model.canReturnFromReport,
+              onReportFocused: model.offerCurrentDraft,
               onRefresh: () => unawaited(model.refresh()),
               onBack: () {
                 if (model.canGoBack) {

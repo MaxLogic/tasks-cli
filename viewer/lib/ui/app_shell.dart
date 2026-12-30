@@ -18,7 +18,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../app_environment.dart';
 import '../controllers/announcement_controller.dart';
-import '../data/models.dart' show ReportReader;
+import '../data/models.dart' show ReportNavigation, ReportReader;
 import '../data/settings_draft.dart';
 import '../platform/crash_reporting.dart';
 import '../platform/viewer_startup.dart';
@@ -107,6 +107,9 @@ class ViewerRegionHandles {
 class ViewerShellActions {
   const ViewerShellActions({
     this.report,
+    this.navigateReport,
+    this.canReturnFromReport,
+    this.onReportFocused,
     this.onRefresh,
     this.onEditTask,
     this.onMarkDone,
@@ -130,6 +133,9 @@ class ViewerShellActions {
 
   final VoidCallback? onRefresh;
   final ReportReader? report;
+  final ReportNavigation? navigateReport;
+  final bool Function()? canReturnFromReport;
+  final VoidCallback? onReportFocused;
   final VoidCallback? onEditTask;
   final VoidCallback? onMarkDone;
   final VoidCallback? onEnrichClipboard;
@@ -378,6 +384,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
   );
 
   ViewerRegion _activeRegion = ViewerRegion.projects;
+  ({ViewerRegion region, FocusNode? control})? _reportFocus;
   ViewerRegion _lastCollectionRegion = ViewerRegion.projects;
   ViewerRegion _revealedRegion = ViewerRegion.projects;
   int _modalDepth = 0;
@@ -913,11 +920,20 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
       return;
     }
     final key = GlobalKey<ReportDialogState>();
-    await showModal<void>(
+    final region = _activeRegion;
+    final origin = (
+      region: region,
+      control: handlesFor(region).list.hasListFocus
+          ? null
+          : FocusManager.instance.primaryFocus,
+    );
+    final returning = await showModal<bool>(
       CommandScope.report,
       (context) => ReportDialog(
         key: key,
         reader: reader,
+        navigate: widget.actions.navigateReport,
+        canReturn: widget.actions.canReturnFromReport?.call() ?? false,
         preview: (row) => showModal<void>(
           CommandScope.reportPreview,
           (context) => ReportPreview(reader: reader, row: row),
@@ -925,6 +941,28 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
       ),
       onCommand: (id) => key.currentState?.handle(id) ?? KeyEventResult.ignored,
     );
+    if (!mounted || returning == null) return;
+    final previous = _reportFocus;
+    _reportFocus = returning ? null : origin;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || hasOpenModal) return;
+    final target = returning
+        ? previous?.region ?? ViewerRegion.projects
+        : ViewerRegion.tasks;
+    final node = returning ? previous?.control : null;
+    if (node != null && node.context != null && node.canRequestFocus) {
+      _requestFocusAfterReveal(target, node);
+    } else {
+      _focusRegion(target);
+    }
+    announce(
+      returning
+          ? 'Returned to the previous location.'
+          : 'Opened task. Press Ctrl+R, then Alt+B to return.',
+      dynamic: true,
+    );
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) widget.actions.onReportFocused?.call();
   }
 
   @override
@@ -978,8 +1016,9 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     assert(isDialogScope(scope), 'showModal needs a dialog scope.');
     final previousFocus = FocusManager.instance.primaryFocus;
     _modalDepth++;
+    T? result;
     try {
-      return await showDialog<T>(
+      result = await showDialog<T>(
         context: context,
         barrierDismissible: false,
         animationStyle: viewerDialogAnimationStyle(context),
@@ -996,9 +1035,15 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
           child: builder(dialogContext),
         ),
       );
+      return result;
     } finally {
       _modalDepth--;
-      if (previousFocus != null && previousFocus.canRequestFocus) {
+      if (scope == CommandScope.report && result != null && mounted) {
+        // Navigation replaces the old rows. Park focus on their stable
+        // ancestor until _openReport can focus the newly built selection.
+        // Restoring a disappearing row can make Flutter select another one.
+        handlesFor(_activeRegion).regionFocus.requestFocus();
+      } else if (previousFocus != null && previousFocus.canRequestFocus) {
         previousFocus.requestFocus();
       }
       _schedulePendingCrashReportCheck();

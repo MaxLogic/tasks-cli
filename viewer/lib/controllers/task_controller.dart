@@ -144,6 +144,7 @@ class TaskController extends ChangeNotifier {
   int get loadedRowCount => _core.loadedRowCount;
   int? get sampledAtMs => _core.sampledAtMs;
   bool get isLoading => _core.isLoading;
+  bool get isReading => _core.isReading;
   int get resultEpoch => _core.resultEpoch;
   bool get hasRows => totalCount > 0;
   bool get hasConfirmedData => _core.published != null;
@@ -399,6 +400,19 @@ class TaskController extends ChangeNotifier {
   }
 
   String? get projectKey => _core.published?.projectKey;
+
+  /// Only used on the detached controller for a pending workspace switch.
+  Future<bool> prepareNavigation(TaskListState state) async {
+    restoreState(state);
+    final publish = await _core.prepareNavigation(
+      _spec(),
+      state.selectedTaskId,
+    );
+    if (publish == null) return false;
+    publish();
+    return true;
+  }
+
   int? _restoreHint;
   PagedSelectionSpec<TaskItem, int> _spec() {
     final q = buildQuery(offset: 0);

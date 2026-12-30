@@ -13,9 +13,17 @@ import 'viewer_controls.dart';
 import 'viewer_format.dart';
 
 class ReportDialog extends StatefulWidget {
-  const ReportDialog({super.key, required this.reader, required this.preview});
+  const ReportDialog({
+    super.key,
+    required this.reader,
+    required this.preview,
+    this.navigate,
+    this.canReturn = false,
+  });
   final ReportReader reader;
   final Future<void> Function(ReportRow) preview;
+  final ReportNavigation? navigate;
+  final bool canReturn;
 
   @override
   State<ReportDialog> createState() => ReportDialogState();
@@ -29,6 +37,42 @@ class ReportDialogState extends State<ReportDialog> {
   int _changesOffset = 0;
   int _decisionsOffset = 0;
   int _generation = 0;
+  bool _navigating = false;
+  String? _notice;
+
+  List<ReportRow> get _rows =>
+      (_decisions ? _page?.decisions : _page?.changes) ?? const [];
+
+  Future<void> _navigate({required bool returning}) async {
+    final navigate = widget.navigate;
+    if (_navigating || navigate == null) return;
+    if (returning && !widget.canReturn) {
+      setState(() => _notice = 'There is no previous location.');
+      return;
+    }
+    if (!returning && _rows.isEmpty) return;
+    final selected = _list.selectedIndex ?? 0;
+    final row = returning ? null : _rows[selected];
+    final route = ModalRoute.of(context);
+    bool current() =>
+        mounted &&
+        route?.isCurrent == true &&
+        (returning || (_list.selectedIndex ?? 0) == selected);
+    setState(() {
+      _navigating = true;
+      _notice = returning ? 'Restoring previous location…' : 'Opening task…';
+    });
+    final error = await navigate(row, current);
+    if (!mounted) return;
+    if (error == null && current()) {
+      Navigator.pop(context, returning);
+      return;
+    }
+    setState(() {
+      _navigating = false;
+      _notice = error;
+    });
+  }
 
   @override
   void initState() {
@@ -44,7 +88,12 @@ class ReportDialogState extends State<ReportDialog> {
   }
 
   KeyEventResult handle(String id) {
+    if (_navigating && id.startsWith('report.')) return KeyEventResult.handled;
     switch (id) {
+      case 'report.open':
+        unawaited(_navigate(returning: false));
+      case 'report.return':
+        unawaited(_navigate(returning: true));
       case 'report.changes':
         _select(false);
       case 'report.decisions':
@@ -59,14 +108,17 @@ class ReportDialogState extends State<ReportDialog> {
 
   void _focusRows() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && ModalRoute.isCurrentOf(context) == true) {
+      if (mounted && !_navigating && ModalRoute.isCurrentOf(context) == true) {
         _list.focusRegion();
       }
     });
   }
 
   void _select(bool decisions) {
-    setState(() => _decisions = decisions);
+    setState(() {
+      _notice = null;
+      _decisions = decisions;
+    });
     _focusRows();
   }
 
@@ -75,6 +127,7 @@ class ReportDialogState extends State<ReportDialog> {
     setState(() {
       _page = null;
       _failure = null;
+      _notice = null;
     });
     try {
       final result = await widget.reader.fetchReport(
@@ -106,8 +159,7 @@ class ReportDialogState extends State<ReportDialog> {
   @override
   Widget build(BuildContext context) {
     final page = _page;
-    final rows =
-        (_decisions ? page?.decisions : page?.changes) ?? const <ReportRow>[];
+    final rows = _rows;
     final offset = _decisions ? _decisionsOffset : _changesOffset;
     final more =
         (_decisions ? page?.decisionsMore : page?.changesMore) ?? false;
@@ -147,20 +199,24 @@ class ReportDialogState extends State<ReportDialog> {
                       spacing: 12,
                       children: [
                         TextButton(
-                          onPressed: () => _select(false),
+                          onPressed: _navigating ? null : () => _select(false),
                           child: const Text('Activity (Alt+A)'),
                         ),
                         TextButton(
-                          onPressed: () => _select(true),
+                          onPressed: _navigating ? null : () => _select(true),
                           child: const Text('Decisions (Alt+D)'),
                         ),
                         TextButton(
-                          onPressed: () => unawaited(_load()),
+                          onPressed: _navigating
+                              ? null
+                              : () => unawaited(_load()),
                           child: const Text('Refresh (F5)'),
                         ),
                       ],
                     ),
-                    if (page != null)
+                    if (_notice case final notice?)
+                      Semantics(liveRegion: true, child: Text(notice))
+                    else if (page != null)
                       Semantics(
                         liveRegion: true,
                         child: Text(
@@ -205,7 +261,9 @@ class ReportDialogState extends State<ReportDialog> {
                       label: '${title(rows[i])}. ${subtitle(rows[i])}',
                       value: viewerRowPosition(i, rows.length),
                     ),
-                    onActivate: (i) => unawaited(widget.preview(rows[i])),
+                    onActivate: _navigating
+                        ? null
+                        : (i) => unawaited(widget.preview(rows[i])),
                     activateOnDoubleTap: true,
                     rowBuilder: (context, i, selected) => Container(
                       color: selected
@@ -241,23 +299,41 @@ class ReportDialogState extends State<ReportDialog> {
                   spacing: 12,
                   children: [
                     TextButton(
-                      onPressed: page != null && offset > 0
+                      onPressed: !_navigating && page != null && offset > 0
                           ? () => _move(-ReportPage.limit)
                           : null,
                       child: const Text('Previous page'),
                     ),
                     TextButton(
-                      onPressed: more ? () => _move(ReportPage.limit) : null,
+                      onPressed: !_navigating && more
+                          ? () => _move(ReportPage.limit)
+                          : null,
                       child: const Text('Next page'),
                     ),
                     TextButton(
-                      onPressed: rows.isEmpty
+                      onPressed: _navigating || rows.isEmpty
                           ? null
                           : () => unawaited(
                               widget.preview(rows[_list.selectedIndex ?? 0]),
                             ),
                       child: const Text('View current task (Enter)'),
                     ),
+                    if (widget.navigate != null)
+                      TextButton(
+                        onPressed: _navigating || rows.isEmpty
+                            ? null
+                            : () => unawaited(_navigate(returning: false)),
+                        child: const Text('Open task (Alt+O)'),
+                      ),
+                    if (widget.canReturn)
+                      TextButton(
+                        onPressed: _navigating
+                            ? null
+                            : () => unawaited(_navigate(returning: true)),
+                        child: const Text(
+                          'Return to previous location (Alt+B)',
+                        ),
+                      ),
                     TextButton(
                       autofocus: true,
                       onPressed: () => Navigator.pop(context),

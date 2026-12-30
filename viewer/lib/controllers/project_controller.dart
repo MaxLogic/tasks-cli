@@ -98,6 +98,7 @@ class ProjectController extends ChangeNotifier {
   int get loadedRowCount => _core.loadedRowCount;
   int? get sampledAtMs => _core.sampledAtMs;
   bool get isLoading => _core.isLoading;
+  bool get isReading => _core.isReading;
   int get resultEpoch => _core.resultEpoch;
   bool get hasRows => totalCount > 0;
   bool get hasConfirmedData => _core.published != null;
@@ -186,8 +187,24 @@ class ProjectController extends ChangeNotifier {
     unawaited(reload());
   }
 
-  PagedSelectionSpec<ProjectItem, String> _spec() {
-    final q = buildQuery(offset: 0);
+  Future<VoidCallback?> prepareNavigation(ProjectQuery q, String? id) async {
+    final publish = await _core.prepareNavigation(
+      _spec(q),
+      id,
+      available: (project) => project.isAvailable,
+    );
+    if (publish == null) return null;
+    return () {
+      _debounceTimer?.cancel();
+      _query = q.query;
+      _stateFilter = q.state;
+      _sort = q.sort;
+      _direction = q.direction;
+      publish();
+    };
+  }
+
+  PagedSelectionSpec<ProjectItem, String> _spec(ProjectQuery q) {
     Future<SelectionPage<ProjectItem>> read(
       int offset,
       String? token,
@@ -235,7 +252,7 @@ class ProjectController extends ChangeNotifier {
   Future<void> refresh({bool userInitiated = true, String? savedId}) {
     _debounceTimer?.cancel();
     return _core.reload(
-      _spec(),
+      _spec(buildQuery(offset: 0)),
       userInitiated: userInitiated,
       savedId: savedId,
     );

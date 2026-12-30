@@ -2,12 +2,20 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tasks_viewer/data/editor_models.dart';
 import 'package:tasks_viewer/data/models.dart';
+import 'package:tasks_viewer/data/settings_draft.dart';
+import 'package:tasks_viewer/data/settings_store.dart';
+import 'package:tasks_viewer/ui/app_shell.dart';
+import 'package:tasks_viewer/ui/editor_dialogs.dart';
 import 'package:tasks_viewer/ui/report_dialog.dart';
 
+import '../support/model_store.dart';
 import '../support/viewer_test_support.dart';
 
 class _Reports implements ReportReader {
+  String destination = 'two';
+  int taskId = 1;
   final reads = <(int, int)>[];
   final cancelled = <String>[];
   ReportRow? opened;
@@ -44,9 +52,9 @@ class _Reports implements ReportReader {
       ],
       decisions: [
         (
-          projectId: 'two',
+          projectId: destination,
           projectName: 'Second',
-          id: 1,
+          id: taskId,
           displayId: 'TWO-001',
           title: 'Older decision $decisionsOffset',
           change: null,
@@ -69,7 +77,308 @@ class _Reports implements ReportReader {
   }
 }
 
+class _VisitStore extends ModelStore {
+  _VisitStore({super.supportsSelectionLookup = true})
+    : super(count: 12, delay: Duration.zero);
+  Completer<void>? hold;
+
+  @override
+  List<ProjectItem> orderedProjects(ProjectQuery q) => super
+      .orderedProjects(q)
+      .where(
+        (p) => q.state == ProjectStateFilter.archived || p.archivedAtMs == null,
+      )
+      .toList();
+
+  @override
+  Future<TaskDetail> fetchTaskDetail(String projectId, int taskId) async {
+    if (hold case final pending?) await pending.future;
+    return super.fetchTaskDetail(projectId, taskId);
+  }
+}
+
+Future<({RealViewerHarness h, _VisitStore store, _Reports reports})> _workspace(
+  WidgetTester tester, {
+  bool lookup = true,
+  bool recovery = false,
+  Size surface = const Size(1600, 900),
+}) async {
+  final store = _VisitStore(supportsSelectionLookup: lookup);
+  addTearDown(store.close);
+  final reports = _Reports()
+    ..destination = store.projects.last.projectId
+    ..taskId = 2;
+  store.mutate(reports.destination, 2, title: 'Other project', status: 'done');
+  final drafts = MemoryDraftSink();
+  if (recovery) {
+    final task = store.records[reports.destination]![reports.taskId]!;
+    final fields = TaskEditFields.fromDetail(task);
+    final draft = ViewerRecoveryDraft(
+      dataRoot: viewerTestEnvironment().dataRoot!,
+      projectId: reports.destination,
+      taskId: 'T-002',
+      baseVersion: task.version,
+      baseFields: fields.toJson(),
+      draftFields: fields.copyWith(title: 'Pending work').toJson(),
+      updatedMs: task.updatedMs,
+    );
+    drafts.drafts[draft.draftId] = draft;
+  }
+  final h = await pumpRealViewer(
+    tester,
+    surface: surface,
+    reads: store,
+    report: reports,
+    update: store.writer,
+    drafts: drafts,
+    settings: const ViewerSettingsDraft(
+      projectSort: ProjectSort.name,
+      projectDirection: SortDirection.ascending,
+    ),
+  );
+  final projects = h.model.projectList;
+  projects.setQuery('Project 001');
+  unawaited(projects.submitQuery());
+  await tester.pumpAndSettle();
+  h.model.selectProjectIndex(0);
+  await tester.pumpAndSettle();
+  final tasks = h.model.tasks!;
+  tasks.setSort(TaskSort.id);
+  tasks.setQuery('needle');
+  unawaited(tasks.submitQuery());
+  await tester.pumpAndSettle();
+  await pressKey(tester, LogicalKeyboardKey.f2);
+  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pumpAndSettle();
+  expect(h.model.selectedProjectId, store.projects.first.projectId);
+  expect(h.model.tasks!.selectedTaskId, 2);
+  expect(h.model.detail!.detail?.id, 2);
+  expect(h.list(ViewerRegion.tasks).focusedRowIndex, 0);
+  return (h: h, store: store, reports: reports);
+}
+
+Future<void> _openDecision(WidgetTester tester) async {
+  await pressControl(tester, LogicalKeyboardKey.keyR);
+  await pressAlt(tester, LogicalKeyboardKey.keyD);
+  await pressAlt(tester, LogicalKeyboardKey.keyO);
+}
+
 void main() {
+  testWidgets('a saved draft is offered after closing the report', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester, recovery: true);
+    await _openDecision(tester);
+    expect(h.model.selectedProjectId, reports.destination);
+    expect(find.text('Restore draft'), findsOneWidget);
+    expect(find.byType(ReportDialog), findsNothing);
+    await pressAlt(tester, LogicalKeyboardKey.keyR);
+    expect(h.model.editor.draft?.title, 'Pending work');
+    expect(store.writer.requests, isEmpty);
+    expect(h.handles(ViewerRegion.details).regionFocus.hasFocus, isTrue);
+  });
+  testWidgets('saving before opening commits once to the original project', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester);
+    await pressKey(tester, LogicalKeyboardKey.f4);
+    await tester.enterText(textFieldWithLabel('Title (Alt+T)'), 'Saved first');
+    await _openDecision(tester);
+    await pressAlt(tester, LogicalKeyboardKey.keyS);
+    expect(store.writer.projectIds, [store.projects.first.projectId]);
+    expect(
+      store.records[store.projects.first.projectId]![2]!.title,
+      'Saved first',
+    );
+    expect(h.model.selectedProjectId, reports.destination);
+    expect(h.model.detail!.detail!.title, 'Other project');
+  });
+  testWidgets('a failed catalog row cannot open even with a readable task', (
+    tester,
+  ) async {
+    final (:h, :store, reports: _) = await _workspace(tester);
+    store.projects[1] = testProjectItem(2, unavailable: true);
+    await _openDecision(tester);
+    expect(find.textContaining('unavailable'), findsWidgets);
+    expect(h.model.selectedProjectId, store.projects.first.projectId);
+    expect(find.byType(ReportDialog), findsOneWidget);
+  });
+  testWidgets('opens an archived project and returns focus to Projects', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester);
+    store.projects[1] = testProjectItem(2, archivedAtMs: 42);
+    await pressKey(tester, LogicalKeyboardKey.f1);
+    await _openDecision(tester);
+    expect(h.model.selectedProjectId, reports.destination);
+    expect(h.model.projectList.stateFilter, ProjectStateFilter.archived);
+    expect(
+      h.list(ViewerRegion.tasks).focusedRowIndex,
+      h.model.tasks!.selectedIndex,
+    );
+    await pressControl(tester, LogicalKeyboardKey.keyR);
+    await pressAlt(tester, LogicalKeyboardKey.keyB);
+    expect(h.model.selectedProjectId, store.projects.first.projectId);
+    expect(h.list(ViewerRegion.projects).focusedRowIndex, 0);
+    expect(h.model.tasks!.selectedTaskId, 2);
+  });
+  testWidgets(
+    'Escape discards a late destination without cancelling current reads',
+    (tester) async {
+      final (:h, :store, reports: _) = await _workspace(tester);
+      final old = h.model.tasks;
+      store.hold = Completer<void>();
+      await _openDecision(tester);
+      expect(find.text('Opening task…'), findsOneWidget);
+      await pressKey(tester, LogicalKeyboardKey.escape);
+      store.cancelledScopes.clear();
+      store.hold!.complete();
+      await tester.pumpAndSettle();
+      expect(h.model.tasks, same(old));
+      expect(h.model.detail!.detail?.id, 2);
+      expect(store.cancelledScopes, isEmpty);
+      expect(h.list(ViewerRegion.tasks).focusedRowIndex, 0);
+    },
+  );
+  testWidgets('a newer task blocks a mismatched detail until a fresh request', (
+    tester,
+  ) async {
+    final (:h, :store, :reports) = await _workspace(tester);
+    final old = h.model.tasks;
+    store.hold = Completer<void>();
+    await _openDecision(tester);
+    store.mutate(reports.destination, 2, title: 'Later');
+    store.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('changed while opening'), findsOneWidget);
+    expect(h.model.tasks, same(old));
+    await pressAlt(tester, LogicalKeyboardKey.keyO);
+    expect(h.model.detail!.detail!.title, 'Later');
+    expect(h.model.editor.base!.title, 'Later');
+    expect(
+      h.model.tasks!.selectedItem?.version,
+      h.model.detail!.detail!.version,
+    );
+  });
+  testWidgets(
+    'return survives a failed lookup and restores filter focus in a narrow window',
+    (tester) async {
+      final (:h, :store, :reports) = await _workspace(
+        tester,
+        surface: const Size(770, 720),
+      );
+      await pressControl(tester, LogicalKeyboardKey.keyF);
+      expect(h.handles(ViewerRegion.tasks).filterFocus.hasFocus, isTrue);
+      await _openDecision(tester);
+      expect(h.model.selectedProjectId, reports.destination);
+      expect(
+        h.list(ViewerRegion.tasks).focusedRowIndex,
+        h.model.tasks!.selectedIndex,
+      );
+      await pressControl(tester, LogicalKeyboardKey.keyR);
+      store.failure = (_) => const ViewerTimeoutFailure(Duration(seconds: 1));
+      await pressAlt(tester, LogicalKeyboardKey.keyB);
+      expect(find.textContaining('Could not open this location'), findsWidgets);
+      expect(h.model.selectedProjectId, reports.destination);
+      store.failure = null;
+      await pressAlt(tester, LogicalKeyboardKey.keyB);
+      expect(h.model.selectedProjectId, store.projects.first.projectId);
+      expect(h.handles(ViewerRegion.tasks).filterFocus.hasFocus, isTrue);
+      expect(h.model.tasks!.query, 'needle');
+    },
+  );
+  testWidgets(
+    'an older server retains preview and explains how to open a task',
+    (tester) async {
+      final (:h, :store, :reports) = await _workspace(tester, lookup: false);
+      await _openDecision(tester);
+      expect(find.textContaining('newer server'), findsWidgets);
+      await pressKey(tester, LogicalKeyboardKey.enter);
+      expect(reports.opened?.projectId, reports.destination);
+      await pressKey(tester, LogicalKeyboardKey.escape);
+      await pressKey(tester, LogicalKeyboardKey.escape);
+      expect(h.model.selectedProjectId, store.projects.first.projectId);
+    },
+  );
+  testWidgets(
+    'Open task uses both IDs and return restores filters, focus and details',
+    (tester) async {
+      final (:h, :store, :reports) = await _workspace(tester);
+      final original = h.model.detail!.detail!;
+      await _openDecision(tester);
+      expect(find.byType(ReportDialog), findsNothing);
+      expect(h.model.selectedProjectId, reports.destination);
+      expect(h.model.tasks!.selectedTaskId, 2);
+      expect(h.model.tasks!.scope, TaskScope.all);
+      expect(h.model.detail!.detail!.title, 'Other project');
+      expect(
+        h.list(ViewerRegion.tasks).focusedRowIndex,
+        h.model.tasks!.selectedIndex,
+      );
+      expect(h.liveText, contains('Alt+B'));
+      await pressControl(tester, LogicalKeyboardKey.keyR);
+      expect(
+        find.bySemanticsLabel(RegExp('Return to previous location')),
+        findsOneWidget,
+      );
+      await pressAlt(tester, LogicalKeyboardKey.keyB);
+      expect(find.byType(ReportDialog), findsNothing);
+      expect(h.model.selectedProjectId, store.projects.first.projectId);
+      expect(h.model.projectList.query, 'Project 001');
+      expect(h.model.projectList.stateFilter, ProjectStateFilter.hasOpen);
+      expect(h.model.tasks!.query, 'needle');
+      expect(h.model.tasks!.sort, TaskSort.id);
+      expect(h.model.tasks!.selectedTaskId, 2);
+      expect(h.model.detail!.detail!.title, original.title);
+      expect(h.list(ViewerRegion.tasks).focusedRowIndex, 0);
+      expect(h.liveText, contains('Returned'));
+    },
+  );
+  testWidgets(
+    'Cancel leaving an editor on Open task and Return preserves the draft',
+    (tester) async {
+      final (:h, :store, :reports) = await _workspace(tester);
+      for (final returning in [false, true]) {
+        if (returning) await _openDecision(tester);
+        await pressKey(tester, LogicalKeyboardKey.f4);
+        await tester.enterText(textFieldWithLabel('Title (Alt+T)'), 'Unsaved');
+        await pressControl(tester, LogicalKeyboardKey.keyR);
+        if (!returning) await pressAlt(tester, LogicalKeyboardKey.keyD);
+        await pressAlt(
+          tester,
+          returning ? LogicalKeyboardKey.keyB : LogicalKeyboardKey.keyO,
+        );
+        expect(find.byType(ViewerUnsavedChangesDialog), findsOneWidget);
+        await pressKey(tester, LogicalKeyboardKey.escape);
+        expect(find.byType(ReportDialog), findsOneWidget);
+        await pressKey(tester, LogicalKeyboardKey.escape);
+        expect(
+          h.model.selectedProjectId,
+          returning ? reports.destination : store.projects.first.projectId,
+        );
+        expect(h.model.editor.draft?.title, 'Unsaved');
+        expect(store.writer.requests, isEmpty);
+        await h.model.editor.discardDraft();
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+  testWidgets(
+    'an unavailable task leaves the original workspace and report intact',
+    (tester) async {
+      final (:h, :store, :reports) = await _workspace(tester);
+      reports.taskId = 99;
+      await _openDecision(tester);
+      expect(find.byType(ReportDialog), findsOneWidget);
+      expect(find.textContaining('unavailable'), findsWidgets);
+      expect(h.model.selectedProjectId, store.projects.first.projectId);
+      expect(h.model.tasks!.query, 'needle');
+      expect(h.model.tasks!.selectedTaskId, 2);
+      expect(h.model.detail!.detail!.title, isNot('Other project'));
+      await pressKey(tester, LogicalKeyboardKey.escape);
+      expect(h.list(ViewerRegion.tasks).focusedRowIndex, 0);
+    },
+  );
   testWidgets(
     'report pages, task preview and refresh stay independent of the workspace',
     (tester) async {

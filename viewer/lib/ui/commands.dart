@@ -1050,6 +1050,24 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     description: 'Focus all outstanding decisions in the cross-project report.',
     activators: [_alt(LogicalKeyboardKey.keyD)],
   ),
+  CommandSpec(
+    id: 'report.open',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Open task',
+    description:
+        'Open the selected report task in the workspace and focus its row.',
+    activators: [_alt(LogicalKeyboardKey.keyO)],
+  ),
+  CommandSpec(
+    id: 'report.return',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Return to previous location',
+    description:
+        'Restore the workspace selection and filters from before Open task.',
+    activators: [_alt(LogicalKeyboardKey.keyB)],
+  ),
   // -------------------------------------------------------------- settings
   CommandSpec(
     id: 'settings.cliPath',

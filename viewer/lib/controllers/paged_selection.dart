@@ -200,6 +200,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   _PageRequest? _activePage;
   final List<_PageRequest> _queue = [];
   bool get isLoading => _nextJob != null || _activeJob != null;
+  bool get isReading => isLoading || _activePage != null || _queue.isNotEmpty;
   List<int> get cachedPageIndexes =>
       List.unmodifiable(_published?._use ?? <int>[]);
   int get cachedPageCount => _published?._pages.length ?? 0;
@@ -471,22 +472,8 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
         prefetch = false;
         continue;
       }
-      final index = page.location?.index;
-      final nearest = page.total > 0 ? fallback.clamp(0, page.total - 1) : 0;
-      final offset = (index ?? nearest) ~/ pageSize * pageSize;
-      final inPage = page.items.indexWhere((row) => keyOf(row) == id);
-      if (page.location?.id != id ||
-          page.total < 0 ||
-          page.offset != offset ||
-          page.limit != pageSize ||
-          page.items.length != (page.total - offset).clamp(0, pageSize) ||
-          (page.snapshot?.isEmpty ?? true) ||
-          (index != null && (index < 0 || index >= page.total)) ||
-          (inPage < 0 ? null : offset + inPage) != index) {
-        throw const ViewerMalformedResponseFailure(
-          'Inconsistent selection page',
-        );
-      }
+      final nearest = _validateLookup(page, id, fallback);
+      final anchor = page.offset ~/ pageSize;
       final current = listFocus?.call();
       final focused =
           id != null &&
@@ -497,15 +484,77 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
         job,
         kind,
         page,
-        offset ~/ pageSize,
-        {offset ~/ pageSize: page.items},
-        index == null ? _Location.absent : _Location.located,
+        anchor,
+        {anchor: page.items},
+        page.location?.index == null ? _Location.absent : _Location.located,
         focused,
         nearest,
         prefetch: prefetch,
       );
       return;
     }
+  }
+
+  int _validateLookup(SelectionPage<T> page, K? id, int fallback) {
+    final index = page.location?.index;
+    final nearest = page.total > 0 ? fallback.clamp(0, page.total - 1) : 0;
+    final offset = (index ?? nearest) ~/ pageSize * pageSize;
+    final inPage = page.items.indexWhere((row) => keyOf(row) == id);
+    if (page.location?.id != id ||
+        page.total < 0 ||
+        page.offset != offset ||
+        page.limit != pageSize ||
+        page.items.length != (page.total - offset).clamp(0, pageSize) ||
+        (page.snapshot?.isEmpty ?? true) ||
+        (index != null && (index < 0 || index >= page.total)) ||
+        (inPage < 0 ? null : offset + inPage) != index) {
+      throw const ViewerMalformedResponseFailure('Inconsistent selection page');
+    }
+    return nearest;
+  }
+
+  /// Read without changing this list. The workspace commits both lists only
+  /// after it has verified the task detail and the navigation is still current.
+  Future<VoidCallback?> prepareNavigation(
+    PagedSelectionSpec<T, K> spec,
+    K? id, {
+    bool Function(T)? available,
+  }) async {
+    final locate = spec.locate;
+    if (locate == null) {
+      throw const ViewerCliErrorFailure(
+        code: 'server_upgrade_required',
+        message: 'Open task requires a newer server. Press Enter to preview.',
+        exitCode: 5,
+      );
+    }
+    final page = id == null ? await spec.read(0, null) : await locate(id, 0);
+    _validateLookup(page, id, 0);
+    if (id != null) {
+      final index = page.location?.index;
+      if (index == null ||
+          (available != null && !available(page.items[index - page.offset]))) {
+        return null;
+      }
+    }
+    final anchor = page.offset ~/ pageSize;
+    return () {
+      _requestedSpec = spec;
+      _transition(_SelectionEvent.projectSwitch, id: id);
+      _selectedItem = null;
+      final job = _Job(spec, ++_generation, false, null, false);
+      _publish(
+        job,
+        ReloadKind.restore,
+        page,
+        anchor,
+        {anchor: page.items},
+        _Location.located,
+        false,
+        null,
+        prefetch: false,
+      );
+    };
   }
 
   // Authorities predating selection_lookup reject unknown request keys.
@@ -903,7 +952,9 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _generation++;
-    cancelRead();
+    // A prepared controller can share the active workspace's reader.
+    // Only cancel a read started by this controller.
+    if (_activeJob != null || _activePage != null) cancelRead();
     _activeJob?.done.complete();
     _nextJob?.done.complete();
     _nextJob = null;

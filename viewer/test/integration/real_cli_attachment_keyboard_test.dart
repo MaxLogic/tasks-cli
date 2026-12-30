@@ -225,6 +225,7 @@ Future<AnnouncementController> mount(
             projects: h.client,
             tasks: h.client,
             detail: h.client,
+            report: h.client,
             update: h.client,
             probe: h.client.probe,
           ),

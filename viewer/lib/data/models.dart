@@ -2020,6 +2020,12 @@ abstract interface class ReportReader {
   void cancelScope(String scopeKey);
 }
 
+/// A null row returns to the previous workspace location.
+typedef ReportNavigation = Future<String?> Function(
+  ReportRow? row,
+  bool Function() stillOpen,
+);
+
 typedef ReportChange = ({
   int eventId,
   int version,
