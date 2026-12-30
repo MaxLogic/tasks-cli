@@ -1233,7 +1233,7 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
         for (project, id, title, body) in [
             (FIRST, 1i64, "z", "a\0Żółć %_\\000 FoO"),
             (FIRST, 2, "A", "AŻółć %_\\000 foo"),
-            (FIRST, 3, "FOO", "unrelated"),
+            (FIRST, 3, "FOO 東京", "unrelated"),
             (SECOND, 1, "other FOO", "a\0Żółć %_\\000 foo"),
         ] {
             db.execute(
@@ -1244,19 +1244,35 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
         }
     });
     let page = |request| ok(f.viewer(request))["data"].take();
-    for (needle, count) in [
-        ("A\0Ż", 1),
-        ("\0", 1),
-        ("żółć", 0),
-        ("Ż", 2),
-        (r"\000", 2),
-        ("%_", 2),
-        ("AŻ", 1),
-        ("xyz", 0),
+    let ids = |page: &serde_json::Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (needle, expected) in [
+        ("A\0Ż", &[1][..]),
+        ("\0", &[1]),
+        ("żółć", &[]),
+        ("Ż", &[1, 2]),
+        ("東京", &[3]),
+        (r"\000", &[1, 2]),
+        ("%_", &[1, 2]),
+        ("AŻ", &[2]),
+        ("fOo", &[1, 2, 3]),
+        ("xyz", &[]),
     ] {
-        let result = page(json!({"query":needle}));
-        assert_eq!(result["total_count"], count, "{needle:?}");
-        assert_eq!(result["items"].as_array().unwrap().len(), count);
+        let result = page(json!({"query":needle,"sort":"id"}));
+        assert_eq!(result["total_count"], expected.len(), "{needle:?}");
+        assert_eq!(ids(&result), expected, "viewer {needle:?}");
+        let search = send(f.query(json!({"operation":"search","text":needle})), 200);
+        assert_eq!(
+            ids(&search["output"]["data"]),
+            expected,
+            "search {needle:?}"
+        );
     }
     let first = page(json!({"query":"fOo","sort":"title","limit":1}));
     assert_eq!(first["total_count"], 3);
@@ -1270,15 +1286,7 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
     assert_eq!(beyond["total_count"], 3);
     assert_eq!(beyond["items"], json!([]));
     let literal = f.exec(&["search", r"%_\000 FOO"]);
-    assert_eq!(
-        literal["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["id"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [1, 2]
-    );
+    assert_eq!(ids(&literal), [1, 2]);
 }
 
 #[test]

@@ -38,10 +38,20 @@ const RUNNABLE: &str = "t.status IN ('todo','in-progress')
 // Fold only ASCII under "C". Keep the needle as bytea, including embedded
 // NULs. Text conversion is fast for ordinary UTF-8. Only the exceptional
 // bodies need the reversible escape encoding for NULs and backslashes.
-pub(super) const SUBSTRING: &str = r#"(position($2::bytea in convert_to(lower(t.title COLLATE "C"),'UTF8'))>0 OR
+const FOLDED_SUBSTRING: &str = r#"(position($2::bytea in convert_to(lower(t.title COLLATE "C"),'UTF8'))>0 OR
     position($2::bytea in CASE WHEN position(decode('00','hex') in t.body)=0
       THEN convert_to(lower(convert_from(t.body,'UTF8') COLLATE "C"),'UTF8')
       ELSE decode(lower(encode(t.body,'escape') COLLATE "C"),'escape') END)>0)"#;
+
+pub(super) fn substring(needle: &[u8]) -> &'static str {
+    // ASCII folding changes only letters into other letters. Without any
+    // in the needle, search the stored bytes directly, including NULs.
+    if needle.iter().any(u8::is_ascii_alphabetic) {
+        FOLDED_SUBSTRING
+    } else {
+        "(position($2::bytea in convert_to(t.title,'UTF8'))>0 OR position($2::bytea in t.body)>0)"
+    }
+}
 
 pub(super) fn integer(n: u64) -> Result<i64> {
     i64::try_from(n)
@@ -679,7 +689,7 @@ fn viewer_page(
            AND NOT EXISTS(SELECT FROM unnest($7) f(label) WHERE NOT EXISTS(
              SELECT FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id AND l.label=f.label))
            AND ({readiness})
-           AND (octet_length($2)=0 OR CASE WHEN $3 IS NOT NULL THEN t.id=$3 ELSE {SUBSTRING} END)
+           AND (octet_length($2)=0 OR CASE WHEN $3 IS NOT NULL THEN t.id=$3 ELSE {literal} END)
         ), {page}
         SELECT c.total, c.idx, c.off, t.*,
            ARRAY(SELECT l.label FROM task_labels l WHERE l.project_id=t.project_id AND l.task_id=t.id ORDER BY l.label COLLATE "C") AS labels,
@@ -693,7 +703,8 @@ fn viewer_page(
             count(*) FILTER(WHERE t.status NOT IN ('done','cancelled') AND p.status = 'to-verify') AS verifying
           FROM dependencies d JOIN tasks p ON (p.project_id,p.id)=(d.project_id,d.depends_on_id)
           WHERE d.project_id=t.project_id AND d.task_id=t.id
-        ) deps ON true ORDER BY {order}"#
+        ) deps ON true ORDER BY {order}"#,
+        literal = substring(&needle),
     );
     let rows = db.query_typed(
         &sql,
