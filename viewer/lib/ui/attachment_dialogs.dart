@@ -252,6 +252,7 @@ class AttachmentPanelState extends State<AttachmentPanel> {
   Future<void> detach() async {
     final returnToList = list.hasListFocus;
     final previousFocus = FocusManager.instance.primaryFocus;
+    final previousRegion = widget.api?.activeRegion;
     final before = List<AttachmentSummary>.of(c.task.attachments);
     final indices = list.selectedIndices.toList()..sort();
     final selected = [for (final i in indices) before[i]];
@@ -262,6 +263,13 @@ class AttachmentPanelState extends State<AttachmentPanel> {
     }
     final controller = c;
     void restoreFocus(bool succeeded) {
+      if (!mounted || controller != c || !controller.current) return;
+      // Flutter parks focus on the root scope while Windows is inactive.
+      // Read the suspended target before layout disposes the detached row.
+      final manager = FocusManager.instance;
+      final suspended = manager.primaryFocus == manager.rootScope
+          ? FocusScope.of(context).focusedChild
+          : null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || controller != c || !controller.current) return;
         int? nearest;
@@ -281,14 +289,15 @@ class AttachmentPanelState extends State<AttachmentPanel> {
           list.selectIndex(nearest);
         }
 
-        // A removed row can leave focus on its scope. Keep the survivor
-        // selected, but never pull focus back from another control or dialog.
+        // A mouse click can start Detach with focus in another pane. Only
+        // yield to a control or region the user chose during the operation.
         final api = widget.api;
-        if (api != null &&
-            (api.hasOpenModal || api.activeRegion != ViewerRegion.details)) {
+        if (api?.hasOpenModal == true || api?.activeRegion != previousRegion) {
           return;
         }
-        final primary = FocusManager.instance.primaryFocus;
+        final primary = manager.primaryFocus == manager.rootScope
+            ? suspended
+            : manager.primaryFocus;
         if (primary != null &&
             primary is! FocusScopeNode &&
             primary != previousFocus &&
