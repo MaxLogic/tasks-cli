@@ -124,6 +124,7 @@ class Program {
                 return 2;
             }
             if (root != Environment.GetEnvironmentVariable("FAKE_PACKAGE_CLIENT")) return 93;
+            if (mode == "disconnected") return 5;
             string version = mode == "incompatible" ? "9" : mode == "string" ? "\"1\"" : "1";
             string backend = mode == "backend" ? "unexpected" : "remote";
             string schema = mode == "schema" ? "\"1\"" : "1";
@@ -432,6 +433,16 @@ Describe 'package.ps1 launch probe' {
         $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 30
         $result.Ok | Should -BeFalse
         ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeFalse
+    }
+
+    It 'rejects a disconnected test client even when the missing-profile check passed' {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'synthetic'
+        $env:FAKE_PACKAGE_INFO = 'disconnected'
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeTrue
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').ExitCode | Should -Be 5
     }
 
     It 'rejects an incompatible hosted response (<_>) even when the missing-profile check passed' -ForEach @('incompatible', 'backend', 'string', 'schema') {
