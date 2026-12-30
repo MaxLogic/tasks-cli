@@ -766,15 +766,15 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   }
 
   /// Preserve the confirmed row even if refreshing its snapshot fails.
-  void patch(
+  Future<void> patch(
     T Function(T) transform, {
     bool needsRefresh = false,
     int? refreshHint,
-  }) {
+  }) async {
     if (_disposed) return;
     if (isLoading) {
       _owedRefresh = (id: selectedId, hint: refreshHint, spec: _requestedSpec);
-      return;
+      return _waitForReloads();
     }
     final p = _published;
     if (p == null) return;
@@ -792,11 +792,19 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
           restoreHint: refreshHint,
         ),
       );
-      return;
+      return _waitForReloads();
     }
     _generation++;
     cancelRead();
     _notify();
+  }
+
+  // A queued reload may replace an earlier one, or owe a post-write read.
+  // Announce completion only once a new jump can use the published snapshot.
+  Future<void> _waitForReloads() async {
+    while (!_disposed && isLoading) {
+      await (_nextJob ?? _activeJob)!.done.future;
+    }
   }
 
   @override
@@ -804,6 +812,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     _disposed = true;
     _generation++;
     cancelRead();
+    _activeJob?.done.complete();
     _nextJob?.done.complete();
     _nextJob = null;
     for (final r in [..._queue, ?_activePage]) {

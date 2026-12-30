@@ -201,6 +201,35 @@ void main() {
     },
   );
 
+  test(
+    'closing a project releases a write even if its reader ignores cancel',
+    () async {
+      final reader = FakeTaskReader(catalogResponder(1));
+      final controller = buildTaskController(reader);
+      await controller.reload();
+      reader.manualMode = true;
+      var settled = false;
+      final write = controller
+          .applyAttachmentWrite(
+            support.testTaskDetail(1, version: 2),
+            1,
+            baseVersion: 1,
+          )
+          .then((_) => settled = true);
+      await pumpEventQueue();
+      expect(settled, isFalse);
+      // Simulate a child process that has not responded to cancellation yet.
+      reader._cancel = null;
+      controller.dispose();
+      await pumpEventQueue();
+      expect(settled, isTrue);
+      reader.manual.single.complete(syntheticPage(1, offset: 0, limit: 100));
+      await write;
+      await pumpEventQueue();
+      expect(reader.requests, hasLength(2));
+    },
+  );
+
   test('no-op detach patches its unchanged base without a refresh', () async {
     final reader = FakeTaskReader(catalogResponder(1));
     final controller = buildTaskController(reader);
@@ -321,7 +350,10 @@ void main() {
         }
         final cancellations = reader.cancelledScopes.length;
         mutation.complete(support.testTaskDetail(1, version: 2));
-        await write;
+        var settled = false;
+        unawaited(write.then((_) => settled = true));
+        await pumpEventQueue();
+        expect(settled, isFalse);
         expect(controller.isLoading, isTrue);
         expect(reader.cancelledScopes.length, cancellations);
         if (!filterChange) expect(controller.itemAt(0)!.version, 1);
@@ -336,7 +368,9 @@ void main() {
           syntheticPage(1, offset: 0, limit: 100, items: [authoritative]),
         );
         if (refresh != null) await refresh;
+        await write;
         await pumpEventQueue();
+        expect(settled, isTrue);
         expect(controller.isLoading, isFalse);
         expect(controller.totalCount, 1);
         expect(controller.itemAt(0)!.title, 'Edited while uploading');

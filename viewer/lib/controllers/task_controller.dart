@@ -379,7 +379,7 @@ class TaskController extends ChangeNotifier {
 
   /// A committed attachment changes the event-based snapshot, even if the
   /// row stays in place. A no-op detach can still reuse the current token.
-  void applyAttachmentWrite(
+  Future<void> applyAttachmentWrite(
     TaskDetail detail,
     int count, {
     required int baseVersion,
@@ -387,7 +387,7 @@ class TaskController extends ChangeNotifier {
     final index = indexOfTask(detail.id);
     final older = index != null && itemAt(index)!.version < baseVersion;
     final moved = detail.id == selectedTaskId && _sort == TaskSort.updated;
-    _core.patch(
+    return _core.patch(
       (row) => row.id == detail.id && row.version == baseVersion
           ? row.withAttachmentWrite(detail, count)
           : row,

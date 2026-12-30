@@ -442,16 +442,20 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     return true;
   }
 
-  void applyAttachmentWrite(
+  Future<void> applyAttachmentWrite(
     String projectId,
     TaskDetail updated,
     int count,
     int baseVersion, {
     required bool historyVisible,
-  }) {
+  }) async {
     if (selectedProjectId != projectId) return;
     _detail?.applyAttachmentWrite(updated, historyVisible: historyVisible);
-    _tasks?.applyAttachmentWrite(updated, count, baseVersion: baseVersion);
+    await _tasks?.applyAttachmentWrite(
+      updated,
+      count,
+      baseVersion: baseVersion,
+    );
   }
 
   /// Re-reads what a confirmed write changed: the task and its list row.

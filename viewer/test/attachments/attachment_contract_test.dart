@@ -1173,10 +1173,11 @@ void main() {
         launcher: launcher,
         executableExists: (_) => true,
       );
-      final backend = support.fakeWorkspaceReads(
+      final backend = GatedWorkspaceReads(
         tasks: {
           '00000000-0000-4000-8000-000000000001': [
             support.testTaskItem(42).withAttachmentWrite(task(), 1),
+            for (var id = 43; id <= 246; id++) support.testTaskItem(id),
           ],
         },
       );
@@ -1220,9 +1221,9 @@ void main() {
           updatedMs: 1234,
           attachments: count == 0 ? [] : task().attachments,
         );
-        backend.tasks[model.selectedProjectId!] = [
-          support.testTaskItem(42).withAttachmentWrite(updated, count),
-        ];
+        backend.tasks[model.selectedProjectId!]![0] = support
+            .testTaskItem(42)
+            .withAttachmentWrite(updated, count);
       }
 
       publishRow(8, 0);
@@ -1244,7 +1245,19 @@ void main() {
       expect(model.editor.base!.version, 8);
       calls = launcher.calls.length;
       publishRow(9, 1);
-      await controller.paste((_) async => true);
+      backend.taskReadStarted = Completer<void>();
+      backend.releaseTaskRead = Completer<void>();
+      final paste = controller.paste((_) async => true);
+      await tester.pumpAndSettle();
+      expect(backend.taskReadStarted!.isCompleted, isTrue);
+      expect(model.detail!.detail!.version, 9);
+      expect(controller.busy, isTrue);
+      expect(controller.notice, isNot(startsWith('Attached')));
+      backend.releaseTaskRead!.complete();
+      await tester.pumpAndSettle();
+      expect(await paste, isTrue);
+      expect(controller.busy, isFalse);
+      expect(controller.notice, startsWith('Attached'));
       await tester.pumpAndSettle();
       // The launcher sees inspect, write and acknowledgement, never show.
       expect(launcher.calls.length, calls + 3);
@@ -1260,6 +1273,11 @@ void main() {
       await support.pressAlt(tester, LogicalKeyboardKey.digit3);
       expect(launcher.calls.length, calls + 1);
       expect(launcher.calls.last, contains('history'));
+      await support.pressKey(tester, LogicalKeyboardKey.f2);
+      await support.pressKey(tester, LogicalKeyboardKey.end);
+      await tester.pumpAndSettle();
+      expect(model.tasks!.selectedTaskId, 246);
+      expect(model.tasks!.pageFailure, isNull);
       await tester.pumpWidget(const SizedBox());
       announcements.dispose();
     },

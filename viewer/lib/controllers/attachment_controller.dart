@@ -29,7 +29,11 @@ class AttachmentController extends ChangeNotifier {
   final String projectId;
   TaskDetail task;
   final Future<void> Function() refresh;
-  final void Function(TaskDetail, int attachmentCount, int baseVersion)?
+  final FutureOr<void> Function(
+    TaskDetail,
+    int attachmentCount,
+    int baseVersion,
+  )?
   applyWrite;
   final void Function(String) announce;
   final AttachmentFileDialogs dialogs;
@@ -139,7 +143,7 @@ class AttachmentController extends ChangeNotifier {
       );
       var applied = false;
       try {
-        applied = _applyWriteReply(reply.data, command.first, base);
+        applied = await _applyWriteReply(reply.data, command.first, base);
       } on ViewerMalformedResponseFailure {
         // The mutation envelope is already confirmed (and remote receipts may
         // be acknowledged). An unusable optional page needs a read, not replay.
@@ -171,11 +175,11 @@ class AttachmentController extends ChangeNotifier {
     return true;
   }
 
-  bool _applyWriteReply(
+  Future<bool> _applyWriteReply(
     Map<String, Object?> data,
     String operation,
     TaskDetail base,
-  ) {
+  ) async {
     final state = data['attachment_state'];
     // Old CLIs and incomplete pages retain the existing authoritative reload.
     if (state == null) return false;
@@ -214,7 +218,7 @@ class AttachmentController extends ChangeNotifier {
       attachments: items,
     );
     if (current) task = updated;
-    applyWrite?.call(updated, count, base.version);
+    await applyWrite?.call(updated, count, base.version);
     return true;
   }
 
