@@ -253,9 +253,9 @@ a refresh.
 
 ## Building and verifying from source
 
-Pinned toolchain: Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64
-(`viewer/pubspec.lock` is committed). The Windows host that produced the
-current evidence also runs Rust 1.100.1.
+CI uses Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64.
+Use the committed `viewer/pubspec.lock` and the Rust version in
+[`rust-toolchain.toml`](../rust-toolchain.toml).
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving
