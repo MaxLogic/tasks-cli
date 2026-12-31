@@ -1,7 +1,6 @@
 //! Best-effort invocation context. No transcript, arguments or environment dump.
 use crate::model::{Attribution, AttributionSource};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -281,8 +280,10 @@ pub struct HookContext {
 
 pub fn context_path(root: &Path, harness: &str, session: &str, agent: Option<&str>) -> PathBuf {
     let identity = serde_json::json!([harness, session, agent]).to_string();
-    root.join("contexts")
-        .join(format!("{:x}.json", Sha256::digest(identity.as_bytes())))
+    root.join("contexts").join(format!(
+        "{}.json",
+        crate::markdown::sha256(identity.as_bytes())
+    ))
 }
 
 fn now_ms() -> i64 {

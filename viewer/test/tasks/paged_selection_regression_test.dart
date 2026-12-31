@@ -1,6 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/data/editor_models.dart';
@@ -18,6 +17,203 @@ import 'package:tasks_viewer/ui/editor_dialogs.dart';
 import 'package:tasks_viewer/ui/viewer_controls.dart';
 
 void main() {
+  for (final (scenario, from, expectedIndex, expectedId) in [
+    ('remove middle', 150, 150, 152),
+    ('remove final page', 200, 199, 200),
+    ('refilter', 150, 0, 2),
+  ]) {
+    testWidgets('lookup focused fallback after $scenario', (tester) async {
+      final d = ModelViewerDriver(
+        tester,
+        ModelStore(
+          supportsSelectionLookup: true,
+          count: 201,
+          delay: const Duration(milliseconds: 50),
+        ),
+      );
+      await d.mount();
+      await d.select(ViewerRegion.tasks, from);
+      final tasks = d.h.model.tasks!;
+      expect(tasks.selectedTaskId, from + 1);
+      // Check the atomic publication before Flutter can refocus row zero.
+      final epoch = tasks.resultEpoch;
+      final published = <int?>[];
+      void record() {
+        if (tasks.resultEpoch != epoch && published.isEmpty) {
+          published.add(tasks.selectedTaskId);
+        }
+      }
+
+      tasks.addListener(record);
+      d.store.reads.clear();
+      d.store.taskRequests.clear();
+      if (scenario == 'refilter') {
+        tasks.setQuery('needle');
+        await d.start(tasks.submitQuery());
+      } else {
+        await pressKey(tester, LogicalKeyboardKey.keyD);
+        await d.settle();
+        expect(d.store.writer.requests, hasLength(1));
+      }
+      expect(d.store.taskRequests.first.locateId, from + 1);
+      tasks.removeListener(record);
+      expect(published, [expectedId]);
+      expect(d.store.taskRequests.length, lessThanOrEqualTo(2));
+      expect(tasks.selectedTaskId, expectedId);
+      expect(d.h.list(ViewerRegion.tasks).selectedIndex, expectedIndex);
+      expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, expectedIndex);
+      expect(d.h.model.detail!.detail?.id, expectedId);
+      await d.close();
+    });
+  }
+  test(
+    'lookup restores a saved task with an obsolete hint across every ordering',
+    () async {
+      final store = ModelStore(
+        count: 1600,
+        projectCount: 1,
+        supportsSelectionLookup: true,
+        delay: Duration.zero,
+      );
+      addTearDown(store.close);
+      final id = store.projects.single.projectId;
+      final tasks = TaskController(reader: store, projectId: id);
+      addTearDown(tasks.dispose);
+      for (final sort in TaskSort.values) {
+        for (final direction in SortDirection.values) {
+          store.reads.clear();
+          store.taskRequests.clear();
+          tasks.restoreState(
+            TaskListState(
+              sort: sort,
+              direction: direction,
+              selectedTaskId: 1596,
+              selectedIndexHint: 2000,
+              query: 'needle',
+            ),
+          );
+          await tasks.reload();
+          for (var i = 0; i < 10 && store.activeReads > 0; i++) {
+            await Future<void>.delayed(Duration.zero);
+          }
+          expect(store.activeReads, 0);
+          final expected = store
+              .orderedTasks(id, tasks.buildQuery(offset: 0))
+              .indexWhere((row) => row.id == 1596);
+          expect(expected, greaterThanOrEqualTo(0));
+          expect(tasks.selectedIndex, expected);
+          expect(tasks.selectedItem?.id, 1596);
+          expect(store.taskRequests.first.locateId, 1596);
+          expect(store.reads.length, inInclusiveRange(1, 2));
+          if (store.taskRequests.length > 1) {
+            expect(store.taskRequests.last.locateId, isNull);
+            expect(store.taskRequests.last.snapshot, tasks.snapshotToken);
+          }
+          expect(store.overlaps, 0);
+        }
+      }
+    },
+  );
+  testWidgets(
+    'lookup keeps a dirty task pinned and returns its highlight when visible again',
+    (tester) async {
+      final d = ModelViewerDriver(
+        tester,
+        ModelStore(
+          supportsSelectionLookup: true,
+          count: 405,
+          delay: const Duration(milliseconds: 50),
+        ),
+      );
+      await d.mount();
+      await d.select(ViewerRegion.tasks, 350);
+      await pressKey(tester, LogicalKeyboardKey.f4);
+      await d.settle();
+      await tester.enterText(textFieldWithLabel('Title (Alt+T)'), 'Unsaved');
+      final model = d.h.model, tasks = model.tasks!;
+      d.store.reads.clear();
+      tasks.setQuery('needle');
+      await d.start(tasks.submitQuery());
+      expect(tasks.selectedTaskId, 351);
+      expect(tasks.selectedIndex, isNull);
+      expect(tasks.retainedText, contains('no longer matches'));
+      expect(d.store.reads.where((r) => r.scope == 'tasks').length, 1);
+      d.store.reads.clear();
+      tasks.setQuery('');
+      await d.start(tasks.submitQuery());
+      expect(tasks.selectedIndex, 350);
+      expect(tasks.retainedText, isNull);
+      expect(model.editor.draft?.title, 'Unsaved');
+      expect(d.store.reads.where((r) => r.scope == 'tasks').length, 1);
+      await d.close();
+    },
+  );
+  testWidgets(
+    'lookup restores a distant selection, highlight, focus and details',
+    (tester) async {
+      final d = ModelViewerDriver(
+        tester,
+        ModelStore(
+          supportsSelectionLookup: true,
+          count: 1600,
+          delay: const Duration(milliseconds: 50),
+        ),
+      );
+      await d.mount();
+      await d.select(ViewerRegion.tasks, 398);
+      final tasks = d.h.model.tasks!;
+      d.store.reads.clear();
+      tasks.setSort(TaskSort.priority);
+      await d.settle();
+      expect(
+        d.store.reads.where((r) => r.scope == 'tasks').length,
+        lessThanOrEqualTo(2),
+      );
+      expect(tasks.selectedTaskId, 399);
+      expect(tasks.selectedIndex, 1299);
+      expect(d.h.list(ViewerRegion.tasks).selectedIndex, 1299);
+      expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, 1299);
+      expect(d.h.model.detail!.detail!.id, 399);
+      await d.close();
+    },
+  );
+  testWidgets(
+    'lookup proves project absent when a text filter leaves multiple pages',
+    (tester) async {
+      final d = ModelViewerDriver(
+        tester,
+        ModelStore(
+          supportsSelectionLookup: true,
+          count: 2,
+          projectCount: 1105,
+          delay: const Duration(milliseconds: 50),
+        ),
+      );
+      await d.mount();
+      await d.select(ViewerRegion.projects, 400);
+      final field = textFieldWithLabel('Search projects (Ctrl+F)');
+      await tester.tap(field);
+      await d.settle();
+      final projects = d.h.model.projectList;
+      final old = projects.selectedProjectId;
+      expect(old, isNotNull);
+      expect(d.h.list(ViewerRegion.projects).hasListFocus, isFalse);
+      d.store.reads.clear();
+      await tester.enterText(field, 'Project 1');
+      await d.start(projects.submitQuery());
+      expect(projects.totalCount, 206);
+      expect(
+        d.store.reads.where((r) => r.scope == 'projects').length,
+        lessThanOrEqualTo(2),
+      );
+      expect(projects.selectedProjectId, isNull);
+      expect(d.store.projectRequests.last.locateId, old);
+      expect(projects.selectedItem, isNull);
+      expect(d.h.list(ViewerRegion.projects).selectedIndex, isNull);
+      expect(d.h.model.tasks, isNull);
+      await d.close();
+    },
+  );
   testWidgets(
     'UX1 Projects sorted and unlocated selection keeps summary and Tasks binding',
     (tester) async {

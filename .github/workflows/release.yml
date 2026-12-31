@@ -28,11 +28,12 @@ jobs:
             platform: linux
             executable: tasks
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
     env:
+      CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/release-build
       TASKS_BUILD_COMMIT: ${{ github.sha }}
     steps:
@@ -58,13 +59,33 @@ jobs:
         run: |
           cargo fmt --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($features in @('remote', 'server')) {
+            $graph = cargo tree --locked -e normal,build --features $features
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if ($graph -match '(rusqlite|libsqlite3-sys) ') { throw "SQLite dependency in $features" }
+          }
           cargo clippy --locked --all-targets --features server
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --no-fail-fast --jobs 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --bin tasks --jobs 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --features server --bin tasks-server --jobs 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test hosted CLI and server on PostgreSQL 19
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/hosted-tests
+          TASKS_NO_SENTRY: '1'
+        run: |
           cargo test --locked --features server,test-hooks --no-fail-fast --jobs 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --release --locked --bin tasks --jobs 2
+          # The live clipboard, previous-release clients and large manual probes are separate gates.
+          python release/with-postgres.py cargo test --locked --features server,test-hooks --no-fail-fast --jobs 2 -- `
+            --ignored --test-threads=2 --skip manual_real_clipboard_attachment_capture `
+            --skip historical_protocol_1_binary_refuses_without_mutation --skip protocol2_rollout_old_client_new_server `
+            --skip release_log_probe --skip l2_real_256_mib_zero_stream
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python release/with-postgres.py python -m unittest discover -s integration/tests -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Upload CLI debug symbols to Sentry
         if: ${{ github.event_name != 'pull_request' }}
@@ -140,10 +161,11 @@ jobs:
           Set-TimeZone -Id 'Central European Standard Time'
           Get-TimeZone
           # Hosted Server 2022 returns bare FLUTTERVIEW; desktop proof runs on Windows 11 before publication.
-          pwsh -NoProfile -File viewer/tool/verify-windows.ps1 -FlutterRoot "$env:RUNNER_TEMP/flutter" -PackageOutputRoot "$env:GITHUB_WORKSPACE/target/public-viewer" -GoldenBaseline windows-server-2022 -SkipReleaseUia -EvidenceRoot "$env:GITHUB_WORKSPACE/viewer/target/evidence/viewer/public-release"
+          $env:PATH += ";$env:ProgramFiles/Git/usr/bin"
+          python release/with-postgres.py pwsh -NoProfile -File viewer/tool/verify-windows.ps1 -FlutterRoot "$env:RUNNER_TEMP/flutter" -PackageOutputRoot "$env:GITHUB_WORKSPACE/target/public-viewer" -GoldenBaseline windows-server-2022 -SkipReleaseUia -EvidenceRoot "$env:GITHUB_WORKSPACE/viewer/target/evidence/viewer/public-release"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git diff --exit-code
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          . ./viewer/tool/tool-paths.ps1
+          Assert-ViewerReleaseSource -RepositoryRoot $env:GITHUB_WORKSPACE -Commit $env:GITHUB_SHA
       - name: Upload viewer debug symbols to Sentry
         if: ${{ github.event_name != 'pull_request' }}
         env:

@@ -37,6 +37,8 @@ import 'package:tasks_viewer/data/cli_client.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/launch_args.dart';
 
+import 'hosted_fixture.dart';
+
 const String _logTag = '[slice6-real-cli]';
 
 /// Titles seeded through `tasks create`.
@@ -238,7 +240,16 @@ final class _Slice6Harness {
     final root = Directory.systemTemp.createTempSync(
       'tasks-viewer-slice6-int-$stamp-',
     );
+    addTearDown(() {
+      if (root.existsSync()) {
+        root.deleteSync(recursive: true);
+        print('$_logTag removed temp data root ${root.path}');
+      }
+    });
+
     final store = _join(root.path, 'store');
+    final hosted = await HostedFixture.start(client: store);
+    addTearDown(hosted.close);
     final project = _join(root.path, 'project');
     final settings = _join(root.path, 'settings');
     Directory(project).createSync(recursive: true);
@@ -286,13 +297,6 @@ final class _Slice6Harness {
     final projectId = _envelopeData(init)['project_id'];
     expect(projectId, isA<String>());
     print('$_logTag seeded synthetic project $projectId in the temp store');
-
-    addTearDown(() {
-      if (root.existsSync()) {
-        root.deleteSync(recursive: true);
-        print('$_logTag removed temp data root ${root.path}');
-      }
-    });
 
     return _Slice6Harness(
       root: root,

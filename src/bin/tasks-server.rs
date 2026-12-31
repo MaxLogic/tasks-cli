@@ -3,17 +3,15 @@
 use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tasks_cli::server::{
-    maintenance,
+    postgres,
     transport::{ConnectionControl, ServiceState, TransferListener},
-    OwnedServer, Registration,
+    Registration,
 };
 use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(about = "Private task service; terminate HTTPS at a trusted reverse proxy")]
 struct Cli {
-    #[arg(long)]
-    data_root: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -30,7 +28,6 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Admin {
-    ImportPostgres,
     Init,
     Migrate,
     Info,
@@ -41,22 +38,6 @@ enum Admin {
     Revoke {
         credential_id: Uuid,
     },
-    Backup {
-        #[arg(long)]
-        out: PathBuf,
-    },
-    Restore {
-        #[arg(long)]
-        backup: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-    },
-    ImportProject {
-        #[arg(long)]
-        database: PathBuf,
-        #[arg(long)]
-        name: String,
-    },
 }
 fn main() {
     let _telemetry = tasks_cli::telemetry::init_server();
@@ -66,105 +47,56 @@ fn main() {
     }
 }
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let config = std::env::var_os("TASKS_PG_CONFIG").map(PathBuf::from);
+    let config = std::env::var_os("TASKS_PG_CONFIG")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or(
+            "TASKS_PG_CONFIG is required. Set it to the private PostgreSQL 19 connection file",
+        )?;
     match cli.command {
-        Command::Admin { command } => {
-            if matches!(command, Admin::ImportPostgres) {
-                let report = tasks_cli::server::postgres::import(
-                    &cli.data_root,
-                    config.as_deref().ok_or("TASKS_PG_CONFIG required")?,
-                )?;
+        Command::Admin { command } => match command {
+            Admin::Init => {
+                let id = postgres::initialize(&config)?;
+                println!("{}", serde_json::json!({"server_id":id}));
+            }
+            Admin::Migrate => {
+                let report = postgres::migrate(&config)?;
                 println!("{report}");
-                return Ok(());
             }
-            if let Some(file) = &config {
-                if matches!(command, Admin::Init) {
-                    let temporary = tempfile::tempdir()?;
-                    let server = OwnedServer::initialize(temporary.path())?;
-                    let id = server.server_id();
-                    drop(server);
-                    tasks_cli::server::postgres::import(temporary.path(), file)?;
-                    println!("{}", serde_json::json!({"server_id":id}));
-                    return Ok(());
-                }
-                if !matches!(
-                    command,
-                    Admin::Info | Admin::Register { .. } | Admin::Revoke { .. }
-                ) {
-                    return Err("use pg_dump and pg_restore for PostgreSQL maintenance".into());
-                }
-            }
-            if matches!(command, Admin::Migrate) {
-                let result = OwnedServer::migrate_all(&cli.data_root)?;
-                println!("{}", serde_json::to_string(&result)?);
-                return Ok(());
-            }
-            if matches!(command, Admin::Init) {
-                let server = OwnedServer::initialize(&cli.data_root)?;
+            Admin::Info => {
+                let server = postgres::open(&config)?;
                 println!("{}", serde_json::json!({"server_id":server.server_id()}));
-                return Ok(());
             }
-            if let Admin::Restore { backup, out } = command {
-                let result = maintenance::restore(&backup, &out)?;
-                println!("{}", serde_json::to_string(&result)?);
-                return Ok(());
+            Admin::Register { registration_file } => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::open(registration_file)?
+                    .take(16_385)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > 16_384 {
+                    return Err("registration file exceeds 16 KiB".into());
+                }
+                let registration: Registration = serde_json::from_slice(&bytes).map_err(|_| {
+                    "invalid enrollment JSON; export a public registration from client setup"
+                })?;
+                let server = postgres::open(&config)?;
+                let credential = server.register(&registration)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"server_id":server.server_id(),"credential_id":credential})
+                );
             }
-            let server = if let Some(file) = config {
-                tasks_cli::server::postgres::open(&cli.data_root, &file)?
-            } else {
-                OwnedServer::open(&cli.data_root)?
-            };
-            match command {
-                Admin::Info => println!("{}", serde_json::json!({"server_id":server.server_id()})),
-                Admin::Register { registration_file } => {
-                    use std::io::Read;
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(registration_file)?
-                        .take(16_385)
-                        .read_to_end(&mut bytes)?;
-                    if bytes.len() > 16_384 {
-                        return Err("registration file exceeds 16 KiB".into());
-                    }
-                    let registration: Registration = serde_json::from_slice(&bytes)
-                        .map_err(|_| "invalid enrollment JSON; export a public registration from client setup")?;
-                    let credential = server.register(&registration)?;
-                    println!(
-                        "{}",
-                        serde_json::json!({"server_id":server.server_id(),"credential_id":credential})
-                    );
-                }
-                Admin::Revoke { credential_id } => {
-                    server.revoke(credential_id)?;
-                    println!(
-                        "{}",
-                        serde_json::json!({"credential_id":credential_id,"revoked":true})
-                    );
-                }
-                Admin::Backup { out } => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&maintenance::backup(&server, &out)?)?
-                    );
-                }
-                Admin::ImportProject { database, name } => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&maintenance::import_project(
-                            &server, &database, &name
-                        )?)?
-                    );
-                }
-                Admin::ImportPostgres | Admin::Init | Admin::Migrate | Admin::Restore { .. } => {}
+            Admin::Revoke { credential_id } => {
+                let server = postgres::open(&config)?;
+                server.revoke(credential_id)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"credential_id":credential_id,"revoked":true})
+                );
             }
-        }
+        },
         Command::Serve { listen } => {
-            let server = if let Some(file) = config {
-                tasks_cli::server::postgres::open(&cli.data_root, &file)?
-            } else if cfg!(debug_assertions) || cfg!(feature = "test-hooks") {
-                OwnedServer::open(&cli.data_root)?
-            } else {
-                return Err("TASKS_PG_CONFIG is required to serve".into());
-            };
+            let server = postgres::open(&config)?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .max_blocking_threads(8)
@@ -187,8 +119,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 match tokio::time::timeout(Duration::from_secs(30),service).await {
                     Ok(result)=>{result??;Ok(())},
                     Err(_)=> {
-                        // Exit terminates this service's own outstanding workers. SQLite
-                        // recovery, rather than an assumed rollback, owns write outcome.
+                        // Reconcile outstanding requests through PostgreSQL receipts on restart.
                         eprintln!("shutdown deadline exceeded; inspect pending request outcomes after restart");
                         std::process::exit(5);
                     },

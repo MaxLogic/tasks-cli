@@ -1,11 +1,15 @@
 mod support;
 use serde_json::Value;
+#[cfg(feature = "server")]
 use std::process::Command;
 use tasks_cli::model::TaskStatus;
-use tasks_cli::store::{create_project_db, Store};
+
+#[cfg(feature = "server")]
 use tempfile::TempDir;
+#[cfg(feature = "server")]
 use uuid::Uuid;
 
+#[cfg(feature = "server")]
 fn cli(binary: &str) -> Command {
     let mut command = support::process::command(binary);
     command
@@ -19,47 +23,67 @@ fn cli(binary: &str) -> Command {
     command
 }
 
-fn fixture() -> (TempDir, Uuid, Store) {
-    let root = tempfile::tempdir().expect("temporary directory");
+#[cfg(feature = "server")]
+fn fixture() -> (support::hosted::Host, TempDir, Uuid) {
+    let root = tempfile::tempdir().unwrap();
     let project = Uuid::new_v4();
-    create_project_db(root.path(), &project).expect("database");
-    let store = Store::open_rw(root.path(), &project.to_string()).expect("open");
-    (root, project, store)
+    let host = support::hosted::Host::new(root.path(), project);
+    (host, root, project)
 }
 
+#[cfg(feature = "server")]
+fn create(root: &TempDir, project: Uuid, title: &str, body: &str, extra: &[&str]) -> String {
+    let file = root.path().join("body.md");
+    std::fs::write(&file, body).unwrap();
+    let pid = project.to_string();
+    let mut args = vec![
+        "--project",
+        &pid,
+        "create",
+        "--status",
+        "todo",
+        "--title",
+        title,
+        "--body-file",
+        file.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    support::remote_fixture::ok(support::remote_fixture::run(root.path(), &args))["data"]
+        ["event_id"]
+        .to_string()
+}
+
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn selected_history_event_must_belong_to_requested_task() {
-    let (_root, _project, mut store) = fixture();
-    let (_, _, first_event) = store
-        .create_task("first", "first body", TaskStatus::Ready, Vec::new())
-        .expect("first");
-    let (_, _, second_event) = store
-        .create_task("second", "second body", TaskStatus::Ready, Vec::new())
-        .expect("second");
-    let first_event = first_event.expect("first event");
-    let second_event = second_event.expect("second event");
-    let selected = store
-        .history(1, None, 20, Some(first_event))
-        .expect("selected event")
-        .1
-        .expect("event");
-    assert_eq!(selected.task_id, Some(1));
-    assert!(store.history(1, None, 20, Some(second_event)).is_err());
-    assert!(store.history(2, None, 20, Some(first_event)).is_err());
+    let (_host, root, project) = fixture();
+    let first = create(&root, project, "first", "first body", &[]);
+    let second = create(&root, project, "second", "second body", &[]);
+    let selected = |task: &str, event: &str| {
+        support::remote_fixture::run(
+            root.path(),
+            &[
+                "--project",
+                &project.to_string(),
+                "history",
+                task,
+                "--event",
+                event,
+            ],
+        )
+    };
+    assert!(selected("1", &first).status.success());
+    assert!(!selected("1", &second).status.success());
+    assert!(!selected("2", &first).status.success());
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn selected_history_text_and_json_include_the_same_snapshot() {
-    let (root, project, mut store) = fixture();
-    let (_, _, event) = store
-        .create_task(
-            "complete title",
-            "complete body Ω",
-            TaskStatus::Ready,
-            Vec::new(),
-        )
-        .expect("task");
-    let event = event.expect("event").to_string();
+    let (_host, root, project) = fixture();
+    let event = create(&root, project, "complete title", "complete body Ω", &[]);
     let project_text = project.to_string();
     let binary = env!("CARGO_BIN_EXE_tasks");
     let common = [
@@ -98,40 +122,21 @@ fn selected_history_text_and_json_include_the_same_snapshot() {
     assert_eq!(snapshot["body"], "complete body Ω");
 }
 
+#[cfg(feature = "server")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn compare_and_restore_selectively_preserve_history_and_reject_stale_writes() {
-    use tasks_cli::model::{Priority, TaskUpdate};
-    let (root, project, mut store) = fixture();
-    store
-        .create_task("prerequisite", "", TaskStatus::Ready, vec![])
-        .unwrap();
-    let (_, _, event) = store
-        .create_task_with_priority_labels(
-            "before",
-            "original Ω\r\nbody",
-            TaskStatus::Ready,
-            vec![1],
-            vec!["old".into()],
-            Priority::P0,
-        )
-        .unwrap();
-    let event = event.unwrap().to_string();
-    let (_, _, _, changed) = store
-        .update_task(
-            2,
-            1,
-            TaskUpdate {
-                title: Some("after".into()),
-                body: Some("new".into()),
-                status: Some(TaskStatus::Blocked),
-                priority: Some(Priority::P3),
-                labels: Some(vec![]),
-                deps: Some(vec![]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let changed = changed.unwrap().to_string();
+    let (_host, root, project) = fixture();
+    create(&root, project, "prerequisite", "", &[]);
+    let event = create(
+        &root,
+        project,
+        "before",
+        "original Ω\r\nbody",
+        &["--deps", "1", "--priority", "P0", "--labels", "old"],
+    );
+    let file = root.path().join("new.md");
+    std::fs::write(&file, "new").unwrap();
     let run = |args: &[&str]| {
         cli(env!("CARGO_BIN_EXE_tasks"))
             .arg("--data-root")
@@ -150,6 +155,23 @@ fn compare_and_restore_selectively_preserve_history_and_reject_stale_writes() {
         );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
     };
+    let changed = ok(&[
+        "update",
+        "2",
+        "--expect-version",
+        "1",
+        "--title",
+        "after",
+        "--body-file",
+        file.to_str().unwrap(),
+        "--status",
+        "blocked",
+        "--priority",
+        "P3",
+        "--clear-labels",
+        "--clear-deps",
+    ])["event_id"]
+        .to_string();
     let original = ok(&["history", "2", "--event", &event]);
     let compare = [
         "compare",

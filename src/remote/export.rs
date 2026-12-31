@@ -26,79 +26,6 @@ pub enum ExportFrame {
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stream(project: Uuid, bytes: &[u8]) -> Vec<u8> {
-        let frames = [
-            ExportFrame::Begin {
-                protocol_version: 1,
-                project_id: project,
-            },
-            ExportFrame::Chunk {
-                data: STANDARD.encode(bytes),
-            },
-            ExportFrame::End {
-                task_count: 3,
-                byte_count: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
-            },
-        ];
-        frames
-            .into_iter()
-            .flat_map(|frame| {
-                let mut line = serde_json::to_vec(&frame).unwrap();
-                line.push(b'\n');
-                line
-            })
-            .collect()
-    }
-
-    #[test]
-    fn complete_stream_checks_identity_count_digest_and_terminal_frame() {
-        let project = Uuid::new_v4();
-        let bytes = "complete Ω\r\n".as_bytes();
-        let mut output = Vec::new();
-        let summary =
-            consume(&mut stream(project, bytes).as_slice(), &mut output, project).unwrap();
-        assert_eq!(output, bytes);
-        assert_eq!(summary.task_count, 3);
-        assert_eq!(summary.byte_count, bytes.len() as u64);
-    }
-
-    #[test]
-    fn truncation_tampering_wrong_project_and_oversized_frames_are_refused() {
-        let project = Uuid::new_v4();
-        let good = stream(project, b"exact");
-        let mut cases = vec![
-            good[..good.len() - 1].to_vec(),
-            good[..good.iter().position(|b| *b == b'\n').unwrap() + 1].to_vec(),
-            stream(Uuid::new_v4(), b"exact"),
-        ];
-        let mut trailing = good.clone();
-        trailing.extend_from_slice(b"{}\n");
-        cases.push(trailing);
-        cases.push(
-            String::from_utf8(good.clone())
-                .unwrap()
-                .replace("\"byte_count\":5", "\"byte_count\":6")
-                .into_bytes(),
-        );
-        cases.push(
-            String::from_utf8(good)
-                .unwrap()
-                .replace(&STANDARD.encode(b"exact"), &STANDARD.encode(b"other"))
-                .into_bytes(),
-        );
-        cases.push(vec![b'x'; MAX_FRAME_BYTES + 1]);
-        cases.push(stream(project, &vec![b'x'; CHUNK_BYTES + 1]));
-        for invalid in cases {
-            assert!(consume(&mut invalid.as_slice(), &mut Vec::new(), project).is_err());
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExportSummary {
     pub task_count: u64,
@@ -163,7 +90,7 @@ pub fn consume(
                 byte_count,
                 sha256,
             }) => {
-                let actual = format!("{:x}", digest.finalize());
+                let actual = crate::format_hash(&digest.finalize());
                 if byte_count != count || sha256 != actual || frame(reader)?.is_some() {
                     return Err(ExportError::Invalid);
                 }
@@ -174,6 +101,79 @@ pub fn consume(
                 });
             }
             _ => return Err(ExportError::Invalid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(project: Uuid, bytes: &[u8]) -> Vec<u8> {
+        let frames = [
+            ExportFrame::Begin {
+                protocol_version: 1,
+                project_id: project,
+            },
+            ExportFrame::Chunk {
+                data: STANDARD.encode(bytes),
+            },
+            ExportFrame::End {
+                task_count: 3,
+                byte_count: bytes.len() as u64,
+                sha256: crate::markdown::sha256(bytes),
+            },
+        ];
+        frames
+            .into_iter()
+            .flat_map(|frame| {
+                let mut line = serde_json::to_vec(&frame).unwrap();
+                line.push(b'\n');
+                line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn complete_stream_checks_identity_count_digest_and_terminal_frame() {
+        let project = Uuid::new_v4();
+        let bytes = "complete Ω\r\n".as_bytes();
+        let mut output = Vec::new();
+        let summary =
+            consume(&mut stream(project, bytes).as_slice(), &mut output, project).unwrap();
+        assert_eq!(output, bytes);
+        assert_eq!(summary.task_count, 3);
+        assert_eq!(summary.byte_count, bytes.len() as u64);
+    }
+
+    #[test]
+    fn truncation_tampering_wrong_project_and_oversized_frames_are_refused() {
+        let project = Uuid::new_v4();
+        let good = stream(project, b"exact");
+        let mut cases = vec![
+            good[..good.len() - 1].to_vec(),
+            good[..good.iter().position(|b| *b == b'\n').unwrap() + 1].to_vec(),
+            stream(Uuid::new_v4(), b"exact"),
+        ];
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"{}\n");
+        cases.push(trailing);
+        cases.push(
+            String::from_utf8(good.clone())
+                .unwrap()
+                .replace("\"byte_count\":5", "\"byte_count\":6")
+                .into_bytes(),
+        );
+        cases.push(
+            String::from_utf8(good)
+                .unwrap()
+                .replace(&STANDARD.encode(b"exact"), &STANDARD.encode(b"other"))
+                .into_bytes(),
+        );
+        cases.push(vec![b'x'; MAX_FRAME_BYTES + 1]);
+        cases.push(stream(project, &vec![b'x'; CHUNK_BYTES + 1]));
+        for invalid in cases {
+            assert!(consume(&mut invalid.as_slice(), &mut Vec::new(), project).is_err());
         }
     }
 }

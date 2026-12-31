@@ -2,8 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/controllers/announcement_controller.dart';
@@ -218,13 +217,16 @@ Future<AnnouncementController> mount(
         home: ViewerWorkspaceHost(
           environment: h.environment,
           initialSettings: initialSettings,
-          onSettingsChanged: onSettingsChanged,
+          onSettingsChanged: onSettingsChanged == null
+              ? null
+              : (draft, {required fromDialog}) => onSettingsChanged(draft),
           viewerClipboard: support.FakeViewerClipboard(text: clipboardText),
           attachmentDialogs: h.dialogs,
           readers: ViewerDataReader(
             projects: h.client,
             tasks: h.client,
             detail: h.client,
+            report: h.client,
             update: h.client,
             probe: h.client.probe,
           ),

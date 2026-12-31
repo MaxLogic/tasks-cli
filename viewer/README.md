@@ -1,20 +1,13 @@
 # Tasks Viewer
 
-A Windows desktop front end for the `tasks` CLI. It reads one shared SQLite
-backlog per project through the CLI's `viewer` command group. Local stores and
-configured remote profiles use the same interface; the viewer never opens a
-task database itself.
+The Windows viewer runs `tasks.exe` for every read and edit. The CLI connects
+to a Tasks server over HTTPS. [Enroll the CLI](../docs/postgresql.md#first-installation)
+before opening the viewer. The viewer checks the server profile and looks
+for pending changes at startup.
 
-The viewer has been tested with the NVDA screen reader. Keyboard navigation,
-full-text reading and editing are part of the application workflow.
-
-The viewer talks to the store only through `tasks.exe`. Reads use the CLI's
-`viewer projects`, `viewer tasks`, `viewer show` and `viewer info` commands.
-Writes use `viewer update` with an expected version; project archive dates use
-`viewer archive` and `viewer archive --unarchive`. Nothing in the viewer creates,
-migrates or repairs a task store.
-The CLI keeps project statistics and archive dates in `viewer-cache.sqlite3`
-under the selected task data root. Preserve this file when moving the store.
+Task edits use `viewer update` with the displayed version. Project archive
+dates and statistics come from PostgreSQL. The CLI keeps its client profile,
+workspace bindings and pending requests on this computer.
 
 ## Requirements
 
@@ -46,7 +39,7 @@ launch:
 
 | Argument | Meaning |
 | --- | --- |
-| `--data-root <absolute path>` | Task store root that holds `registry.json` and `projects/` |
+| `--data-root <absolute path>` | Enrolled client directory containing `client.toml` |
 | `--tasks-exe <absolute path>` | CLI executable to use |
 | `--settings-root <absolute path>` | Directory for `viewer-settings.json` and `recovery-drafts.json` |
 | `--startup` | Auto-start launch; honours a saved `start_with_windows: false` and exits before opening a window |
@@ -59,7 +52,7 @@ querying; if the executable is missing or incompatible it shows a persistent
 setup error, disables data actions, and keeps Settings and Hotkey help usable.
 
 Settings default to `%LOCALAPPDATA%\MaxLogic\tasks-viewer`, separate from the
-task store. Test harnesses pass all three paths plus `--test-mode`.
+client directory. Test harnesses pass all three paths plus `--test-mode`.
 
 Settings pane:
 
@@ -174,6 +167,23 @@ the current task, even when the row records an older change. Escape returns
 to the report. Escape again returns to the workspace with any unsaved edit
 intact. This view requires a CLI and server that support `tasks report`.
 
+To work on a task, select its report row and press **Alt+O**. The viewer
+checks the project and task IDs, opens the current task in **All tasks**
+and focuses its row. This also works for a completed task or an archived
+project. If the task changed while opening, refresh the report and try again.
+Older servers without selection lookup still support the Enter preview.
+
+Press **Ctrl+R**, then **Alt+B** to return. The viewer remembers one previous
+location, including the project and task filters, sorting, selection and
+focus. Opening another report task replaces that location. Both directions
+ask about unsaved edits. Cancel keeps the draft open. A failed lookup leaves
+the current workspace intact and lets you retry from the report.
+If the original task no longer matches your filters, Return keeps its
+current details visible and explains why the row is missing. A temporary
+visit leaves the other project's remembered filters intact. Changes to
+task filters, sort order and selection during a visit last only for that
+visit. Edits you save to a task persist as usual.
+
 ## Compare and restore task history
 
 In Task details, press Alt+V to focus History. Rows include the fields that
@@ -200,20 +210,36 @@ viewer starts from defaults instead of discarding it silently.
 
 Saving is version-checked. A conflicting write from another process keeps the
 typed values, reports the conflict and offers to reload the current task; the
-viewer never retries a conflicting write by itself. For a lost local save
-acknowledgement, reconciliation waits for the owned writer and re-reads the task.
-Remote writes retain their original request receipt; **Check pending change**
-reconciles that request rather than creating a replacement write. Drafts survive
-service failures and restarts.
-A missing data root shows "No task store found" with the
-resolved path, and an unavailable or malformed project database produces its
-own error row without hiding the healthy projects.
+viewer never retries a conflicting write by itself. After a lost response,
+**Check pending change** checks the original receipt. Keep the client
+directory and signing key available. Drafts survive service failures and
+restarts. If no client directory is configured, choose one in Settings.
+
+## Keeping your place
+
+When you sort, filter or refresh either list, the viewer asks for the page
+containing the selected ID. If the ID still matches, the highlight follows it.
+Keyboard focus follows the row only when you were already in that list.
+If a filter hides a task you are editing, your draft stays open.
+
+Upgrade the server first, then the viewer and its bundled CLI. No schema
+change is required. With an older server the viewer searches a limited
+number of pages and can leave a distant selection outside the loaded rows.
+
+For protocol clients, `viewer info` advertises `selection_lookup: true`.
+Send `locate_id` with `viewer tasks` (positive project-local number) or
+`viewer projects` (UUID). For example, a response with
+`"location":{"id":399,"index":1299}` starts at offset 1200 with a limit of 100.
+The zero-based index applies to that snapshot and sort order. A null index
+means the ID is absent from the filtered result. The server then returns
+the requested fallback page, clamped to the last available page. Omit
+`locate_id` for ordinary offset paging under the same token.
 
 ## Statistics shown for a project
 
-Statistics are sampled per project database, one database at a time, and are
-independent between projects rather than one global snapshot. Unavailable
-statistics are never shown as zero.
+PostgreSQL computes statistics for the requested projects. The CLI combines
+these values with the paths bound on this machine. A stale snapshot requires
+a refresh.
 
 | Field | Meaning |
 | --- | --- |
@@ -227,9 +253,9 @@ statistics are never shown as zero.
 
 ## Building and verifying from source
 
-Pinned toolchain: Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64
-(`viewer/pubspec.lock` is committed). The Windows host that produced the
-current evidence also runs Rust 1.100.1.
+CI uses Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64.
+Use the committed `viewer/pubspec.lock` and the Rust version in
+[`rust-toolchain.toml`](../rust-toolchain.toml).
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving
@@ -245,7 +271,7 @@ From `viewer/`:
 flutter pub get
 dart format --output=none --set-exit-if-changed lib test integration_test
 flutter analyze --fatal-infos
-flutter test --reporter expanded
+flutter test --exclude-tags=seededViewer --reporter expanded
 flutter build windows --release
 ```
 
@@ -257,7 +283,10 @@ error states. These headless checks verify the semantics Flutter produces.
 They do not replace the Windows and NVDA walkthroughs required by V10 for
 actual speech, focus order and native bridge behavior.
 
-From the repository root:
+The full verification and measurement scripts require `TASKS_TEST_PG_CONFIG`
+pointing to the private connection file for a dedicated PostgreSQL 19 test
+database. [The test helper](../docs/postgresql.md#testing) can also create a
+temporary cluster for each run. Run the scripts from the repository root.
 
 ```text
 pwsh -NoProfile -File viewer/tool/verify-windows.ps1
@@ -266,7 +295,7 @@ pwsh -NoProfile -File viewer/tool/package.ps1
 ```
 
 `verify-windows.ps1` builds the matching CLI, runs the headless Flutter and
-integration suites, then opens the packaged release against a synthetic store
+integration suites, then opens the packaged release against a test server
 to check its external Windows UI Automation tree. The UIA gate sends no
 keyboard or pointer input and fails if the native project region or row is
 missing. `-IncludeWindowedIntegration` separately opts into the Flutter
@@ -275,8 +304,9 @@ G11 as unavailable because that runtime exposes only a bare `FLUTTERVIEW`.
 Before publication, run `release/verify-viewer.ps1 -BundleRoot <directory> -FixtureCli <test-hooks-exe>` on
 Windows 11 against the downloaded candidate. See [release maintenance](../release/README.md).
 `measure.ps1` seeds deterministic
-fixtures with a recorded seed and times the optimized test-hooks CLI locally.
-These measurements exclude hosted network and PostgreSQL latency.
+projects with a recorded seed. It measures the optimized test-hooks CLI,
+including process startup, loopback HTTPS, PostgreSQL and receipt
+acknowledgement. It does not measure internet latency.
 Each script retains logs under `viewer/target/evidence/viewer/<run-id>/` and
 receives explicit temporary data and settings roots; none of them touch a real
 backlog.

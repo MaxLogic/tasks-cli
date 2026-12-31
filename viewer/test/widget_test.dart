@@ -1,8 +1,7 @@
 /// Application-root tests: theme, in-app text size and the injected shell.
 library;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tasks_viewer/app.dart';
@@ -29,8 +28,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Tasks Viewer'), findsOneWidget);
-    expect(find.byTooltip('Settings (Ctrl+,)'), findsOneWidget);
-    expect(find.byTooltip('Hotkey help (F10)'), findsOneWidget);
+    expect(visualTooltip('Settings (Ctrl+,)'), findsOneWidget);
+    expect(visualTooltip('Hotkey help (F10)'), findsOneWidget);
     expect(find.textContaining('test mode'), findsOneWidget);
     expect(find.textContaining('Configuration ready'), findsNothing);
   });

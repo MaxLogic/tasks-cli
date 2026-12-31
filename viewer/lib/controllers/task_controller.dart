@@ -144,6 +144,7 @@ class TaskController extends ChangeNotifier {
   int get loadedRowCount => _core.loadedRowCount;
   int? get sampledAtMs => _core.sampledAtMs;
   bool get isLoading => _core.isLoading;
+  bool get isReading => _core.isReading;
   int get resultEpoch => _core.resultEpoch;
   bool get hasRows => totalCount > 0;
   bool get hasConfirmedData => _core.published != null;
@@ -377,39 +378,66 @@ class TaskController extends ChangeNotifier {
     unawaited(reload());
   }
 
-  /// Preserve TSK-063 attachment version checks and deferred refresh.
-  void applyAttachmentWrite(
+  /// A committed attachment changes the event-based snapshot, even if the
+  /// row stays in place. A no-op detach can still reuse the current token.
+  Future<void> applyAttachmentWrite(
     TaskDetail detail,
     int count, {
     required int baseVersion,
   }) {
-    final older = cachedPageIndexes.any(
-      (p) => List.generate(
-        pageSize,
-        (i) => itemAt(p * pageSize + i),
-      ).any((r) => r?.id == detail.id && r!.version < baseVersion),
-    );
-    _core.patch(
+    final index = indexOfTask(detail.id);
+    final older = index != null && itemAt(index)!.version < baseVersion;
+    final moved = detail.id == selectedTaskId && _sort == TaskSort.updated;
+    return _core.patch(
       (row) => row.id == detail.id && row.version == baseVersion
           ? row.withAttachmentWrite(detail, count)
           : row,
-      needsRefresh: older,
+      needsRefresh: older || detail.version != baseVersion,
+      refreshHint: moved && totalCount > 0
+          ? (_direction == SortDirection.ascending ? totalCount - 1 : 0)
+          : null,
     );
   }
 
   String? get projectKey => _core.published?.projectKey;
+
+  /// Only used on the detached controller for a pending workspace switch.
+  Future<bool> prepareNavigation(
+    TaskListState state, {
+    bool Function()? returning,
+    bool savedOrigin = false,
+  }) async {
+    restoreState(state);
+    final filtered = _spec();
+    final publish = await _core.prepareNavigation(
+      filtered,
+      state.selectedTaskId,
+      savedOrigin: savedOrigin,
+      outsideFilters: () sync* {
+        if (returning?.call() != true) return;
+        final all = _spec(const TaskQuery(scope: TaskScope.all));
+        if (filtered.filterKey != all.filterKey) yield all;
+      },
+    );
+    if (publish == null) return false;
+    publish();
+    return true;
+  }
+
   int? _restoreHint;
-  PagedSelectionSpec<TaskItem, int> _spec() {
-    final q = buildQuery(offset: 0);
+  PagedSelectionSpec<TaskItem, int> _spec([TaskQuery? query]) {
+    final q = query ?? buildQuery(offset: 0);
     var key = projectKey;
     Future<SelectionPage<TaskItem>> read(
       int offset,
       String? token,
-      String query,
-    ) async {
+      String query, [
+      int? locateId,
+    ]) async {
       final page = await _reader.fetchTasks(
         projectId,
         TaskQuery(
+          locateId: locateId,
           query: query,
           scope: q.scope,
           statuses: q.statuses,
@@ -425,6 +453,9 @@ class TaskController extends ChangeNotifier {
       );
       key = page.projectKey;
       return SelectionPage(
+        offset: page.offset,
+        limit: page.limit,
+        location: page.location,
         items: page.items,
         total: page.totalCount,
         snapshot: page.snapshot,
@@ -446,6 +477,11 @@ class TaskController extends ChangeNotifier {
       direction: q.direction,
       emptySearch: q.query.isEmpty,
       read: (offset, token) => read(offset, token, q.query),
+      locate:
+          _reader is SelectionLookupReader &&
+              (_reader as SelectionLookupReader).supportsSelectionLookup
+          ? (id, offset) => read(offset, null, q.query, id)
+          : null,
       membership: (id) => read(0, null, viewerCanonicalTaskId(id, key)),
     );
   }

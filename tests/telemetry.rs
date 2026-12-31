@@ -19,14 +19,14 @@ fn cli_runs_cleanly_across_telemetry_consent_modes_without_network() {
         let output = command(env!("CARGO_BIN_EXE_tasks"))
             .args(["--data-root"])
             .arg(&data_root)
-            .args(["--format", "json", "viewer", "info"])
+            .args(["--format", "json", "context-setup", "--harness", "codex"])
             .env_remove("TASKS_WINDOWS_EXE")
             .env_remove("TASKS_PROJECT")
             .env_remove("TASKS_SENTRY_ENABLED")
             .env("TASKS_TELEMETRY_SETTINGS", &settings_file)
             .env("TASKS_SENTRY_DSN", "https://deadbeef@127.0.0.1:1/42")
             .output()
-            .expect("run tasks viewer info");
+            .expect("run tasks context-setup");
         assert!(
             output.status.success(),
             "mode={mode} stderr={}",
@@ -43,7 +43,7 @@ fn cli_runs_cleanly_across_telemetry_consent_modes_without_network() {
     let output = command(env!("CARGO_BIN_EXE_tasks"))
         .args(["--data-root"])
         .arg(&data_root)
-        .args(["--format", "json", "viewer", "info"])
+        .args(["--format", "json", "context-setup", "--harness", "codex"])
         .env_remove("TASKS_WINDOWS_EXE")
         .env_remove("TASKS_PROJECT")
         .env("TASKS_TELEMETRY_SETTINGS", &settings_file)
@@ -61,7 +61,7 @@ fn cli_runs_cleanly_across_telemetry_consent_modes_without_network() {
     let output = command(env!("CARGO_BIN_EXE_tasks"))
         .args(["--data-root"])
         .arg(&data_root)
-        .args(["--format", "json", "viewer", "info"])
+        .args(["--format", "json", "context-setup", "--harness", "codex"])
         .env_remove("TASKS_WINDOWS_EXE")
         .env_remove("TASKS_PROJECT")
         .env_remove("TASKS_NO_SENTRY")

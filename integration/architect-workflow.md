@@ -6,15 +6,15 @@ They can read the shared backlog, but do not independently claim the next task
 or mark their assignment done. This convention prevents duplicate assignments;
 the CLI's version checks protect edits. Neither is a filesystem lock on source.
 
-This example uses two Git worktrees and a fresh local store. Run both workers
-on the same OS. The directory names below are examples: choose a new absolute
-directory on a local disk, such as `C:/tasks-demo-unique` on Windows or
-`/tmp/tasks-demo-unique` on Linux. Never reuse your live task data root.
+This example creates a real project on a **dedicated test server**. Use
+two Git worktrees on the same machine and a [separately enrolled test
+client](../docs/postgresql.md#first-installation). Choose a new absolute
+directory for `<demo>`, create `<demo>/repo` and use `<demo>/client` as the
+explicit `--data-root` during `remote configure` and on every command below.
 
-Use `<demo>/store` as the explicit data root on **every** command. Unset
-`TASKS_PROJECT` and `TASKS_WINDOWS_EXE` in the demo terminals so they cannot
-route the fixture to another project or OS. Create `<demo>/repo` first.
-The fixture has no remote profile and sends no requests to a server.
+Unset `TASKS_PROJECT` in the demo terminals. Run
+`tasks --data-root <demo>/client projects` and check the server before
+creating the project. Client directories alone do not isolate server data.
 
 ## Architect: prepare the project and assignments
 
@@ -22,7 +22,7 @@ From `<demo>/repo`:
 
 ```text
 git init
-tasks --data-root <demo>/store init --root <demo>/repo --key DEMO
+tasks --data-root <demo>/client init --root <demo>/repo --key DEMO
 git add .tasks.json
 git commit -m "Initialize demo task identity"
 git worktree add -b demo-worker-a <demo>/worker-a
@@ -41,10 +41,10 @@ Create two UTF-8 body files outside the checkout:
   owned paths and the integration checks the architect will run.
 
 ```text
-tasks --data-root <demo>/store create --title "Update parser" --body-file <demo>/parser.md --status todo
-tasks --data-root <demo>/store create --title "Update caller" --body-file <demo>/caller.md --status todo --deps DEMO-1
-tasks --data-root <demo>/store show DEMO-1 DEMO-2 --rules
-tasks --data-root <demo>/store update DEMO-1 --expect-version 1 --status in-progress
+tasks --data-root <demo>/client create --title "Update parser" --body-file <demo>/parser.md --status todo
+tasks --data-root <demo>/client create --title "Update caller" --body-file <demo>/caller.md --status todo --deps DEMO-1
+tasks --data-root <demo>/client show DEMO-1 DEMO-2 --rules
+tasks --data-root <demo>/client update DEMO-1 --expect-version 1 --status in-progress
 ```
 
 The architect assigns DEMO-001 to worker A, including the observed version,
@@ -56,8 +56,8 @@ on DEMO-001. There are no source changes or tests implicit in these commands.
 Worker A runs from `<demo>/worker-a`; worker B runs from `<demo>/worker-b`:
 
 ```text
-tasks --data-root <demo>/store show DEMO-1 DEMO-2
-tasks --data-root <demo>/store list
+tasks --data-root <demo>/client show DEMO-1 DEMO-2
+tasks --data-root <demo>/client list
 ```
 
 Both see the same project UUID in JSON (`--format json`) and the same task
@@ -71,14 +71,14 @@ Worker A's brief was based on version 2. While A works, the architect clarifies
 the title:
 
 ```text
-tasks --data-root <demo>/store update DEMO-1 --expect-version 2 --title "Update parser and preserve errors"
+tasks --data-root <demo>/client update DEMO-1 --expect-version 2 --title "Update parser and preserve errors"
 ```
 
 This creates version 3. A returns its implementation and focused proof referring
 to version 2. Applying its proposed transition with that old version fails:
 
 ```text
-tasks --data-root <demo>/store update DEMO-1 --expect-version 2 --status to-verify
+tasks --data-root <demo>/client update DEMO-1 --expect-version 2 --status to-verify
 ```
 
 Expected exit code: 4. Stderr reports `expected 2, current 3`; the refused write
@@ -87,9 +87,9 @@ again, checks whether A's work satisfies the clarified scope, and requests more
 work if it does not. After accepting the focused result:
 
 ```text
-tasks --data-root <demo>/store show DEMO-1
-tasks --data-root <demo>/store update DEMO-1 --expect-version 3 --status to-verify
-tasks --data-root <demo>/store list
+tasks --data-root <demo>/client show DEMO-1
+tasks --data-root <demo>/client update DEMO-1 --expect-version 3 --status to-verify
+tasks --data-root <demo>/client list
 ```
 
 DEMO-002 is now runnable because `to-verify` permits dependent work to start.
@@ -100,10 +100,10 @@ commands illustrate the accepted result; they do not constitute proof themselves
 ## Architect: run the verification gate and close in order
 
 ```text
-tasks --data-root <demo>/store update DEMO-2 --expect-version 1 --status in-progress
-tasks --data-root <demo>/store update DEMO-2 --expect-version 2 --status to-verify
-tasks --data-root <demo>/store list --status to-verify
-tasks --data-root <demo>/store update DEMO-2 --expect-version 3 --status done
+tasks --data-root <demo>/client update DEMO-2 --expect-version 1 --status in-progress
+tasks --data-root <demo>/client update DEMO-2 --expect-version 2 --status to-verify
+tasks --data-root <demo>/client list --status to-verify
+tasks --data-root <demo>/client update DEMO-2 --expect-version 3 --status done
 ```
 
 The last command fails with exit 2: DEMO-001 is still `to-verify`. Readiness to
@@ -112,15 +112,17 @@ the required integrated verification against the combined candidate, close the
 prerequisite first:
 
 ```text
-tasks --data-root <demo>/store update DEMO-1 --expect-version 4 --status done
-tasks --data-root <demo>/store update DEMO-2 --expect-version 3 --status done
-tasks --data-root <demo>/store history DEMO-1
-tasks --data-root <demo>/store list --open
+tasks --data-root <demo>/client update DEMO-1 --expect-version 4 --status done
+tasks --data-root <demo>/client update DEMO-2 --expect-version 3 --status done
+tasks --data-root <demo>/client history DEMO-1
+tasks --data-root <demo>/client list --open
 ```
 
 The open list is empty. A cancelled prerequisite still withholds default
 readiness, although the explicit completion guard accepts cancelled prerequisites.
 The architect must review that distinction before accepting a dependent task.
 
-Leave the fixture for inspection or remove only its own worktrees and directory.
-Do not point cleanup at the source repository or a real task store.
+Clean up the demo worktrees with Git. Resolve pending requests before retiring
+the test client. Deleting the directory leaves the project on the server.
+Dispose of the isolated server and database only when their owner no longer
+needs them.

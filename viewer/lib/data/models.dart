@@ -357,6 +357,7 @@ enum ProjectAvailability {
 /// One project request document.
 final class ProjectQuery {
   const ProjectQuery({
+    this.locateId,
     this.query = '',
     this.state = ProjectStateFilter.all,
     this.sort = ProjectSort.name,
@@ -367,6 +368,7 @@ final class ProjectQuery {
   });
 
   final String query;
+  final String? locateId;
   final ProjectStateFilter state;
   final ProjectSort sort;
   final SortDirection direction;
@@ -377,6 +379,7 @@ final class ProjectQuery {
   Map<String, Object?> toJson() => <String, Object?>{
     'query': query,
     'state': state.wireValue,
+    if (locateId != null) 'locate_id': locateId,
     'sort': sort.wireValue,
     'direction': direction.wireValue,
     'offset': offset,
@@ -385,6 +388,7 @@ final class ProjectQuery {
   };
 
   ProjectQuery copyWith({
+    String? locateId,
     String? query,
     ProjectStateFilter? state,
     ProjectSort? sort,
@@ -395,6 +399,7 @@ final class ProjectQuery {
     bool clearSnapshot = false,
   }) {
     return ProjectQuery(
+      locateId: locateId ?? this.locateId,
       query: query ?? this.query,
       state: state ?? this.state,
       sort: sort ?? this.sort,
@@ -573,9 +578,28 @@ final class ProjectItem {
   };
 }
 
+/// Readers without the optional hosted capability keep using offset pages.
+abstract interface class SelectionLookupReader {
+  bool get supportsSelectionLookup;
+}
+
+typedef SelectionLocation<K> = ({K id, int? index});
+
+SelectionLocation<K>? _location<K>(Map<String, Object?> json, String path) {
+  if (!json.containsKey('location')) return null;
+  final at = '$path.location';
+  final value = _requireObject(json['location'], at);
+  final id = value['id'];
+  if (id is! K) {
+    throw ViewerMalformedResponseFailure('Invalid $at.id');
+  }
+  return (id: id, index: _requiredNullableInt(value, 'index', at));
+}
+
 /// One page of the project catalog.
 final class ProjectPage {
   const ProjectPage({
+    this.location,
     required this.protocolVersion,
     required this.items,
     required this.totalCount,
@@ -587,6 +611,7 @@ final class ProjectPage {
   });
 
   final int protocolVersion;
+  final SelectionLocation<String>? location;
   final List<ProjectItem> items;
   final int totalCount;
   final int offset;
@@ -604,6 +629,7 @@ final class ProjectPage {
       '$path.items',
     );
     return ProjectPage(
+      location: _location<String>(json, path),
       protocolVersion: _requireProtocolVersion(json, path),
       items: List<ProjectItem>.unmodifiable(<ProjectItem>[
         for (var index = 0; index < rawItems.length; index++)
@@ -688,18 +714,20 @@ final class ViewerEditableFieldLimits {
 /// The `viewer info` payload: the handshake that must pass before any read.
 final class ViewerInfo {
   const ViewerInfo({
+    this.selectionLookup = false,
     required this.protocolVersion,
     required this.operations,
     required this.statuses,
     required this.priorities,
     required this.editableFields,
     required this.editableFieldLimits,
-    this.backend = 'local',
-    this.receiptRecovery = false,
+    this.backend = 'remote',
+    this.receiptRecovery = true,
     this.attachmentLimits = const {},
   });
 
   final int protocolVersion;
+  final bool selectionLookup;
   final List<String> operations;
   final List<String> statuses;
   final List<String> priorities;
@@ -722,6 +750,9 @@ final class ViewerInfo {
     String path = r'$.data',
   }) {
     return ViewerInfo(
+      selectionLookup:
+          json.containsKey('selection_lookup') &&
+          _requireBool(json, 'selection_lookup', path),
       attachmentLimits: json['attachment_limits'] == null
           ? const {}
           : _requireObject(
@@ -740,12 +771,8 @@ final class ViewerInfo {
         ),
         path: '$path.editable_field_limits',
       ),
-      backend: json['backend'] == null
-          ? 'local'
-          : _requireString(json, 'backend', path),
-      receiptRecovery: json['receipt_recovery'] == null
-          ? false
-          : _requireBool(json, 'receipt_recovery', path),
+      backend: _requireString(json, 'backend', path),
+      receiptRecovery: _requireBool(json, 'receipt_recovery', path),
     );
   }
 }
@@ -1334,6 +1361,7 @@ String _requirePriority(Object? value, String path) {
 /// viewer's working directory.
 final class TaskQuery {
   const TaskQuery({
+    this.locateId,
     this.query = '',
     this.scope = TaskScope.open,
     this.statuses = const <String>[],
@@ -1348,6 +1376,7 @@ final class TaskQuery {
   });
 
   final String query;
+  final int? locateId;
   final TaskScope scope;
   final List<String> statuses;
   final List<String> priorities;
@@ -1362,6 +1391,7 @@ final class TaskQuery {
   Map<String, Object?> toJson() => <String, Object?>{
     'query': query,
     'scope': scope.wireValue,
+    if (locateId != null) 'locate_id': locateId,
     'statuses': statuses,
     'priorities': priorities,
     'labels': labels,
@@ -1474,6 +1504,7 @@ final class TaskItem {
 /// One page of the combined task query.
 final class TaskPage {
   const TaskPage({
+    this.location,
     required this.protocolVersion,
     this.projectKey,
     required this.items,
@@ -1489,6 +1520,7 @@ final class TaskPage {
 
   /// The project's key, or null when it has none (IDs then read T-N).
   final String? projectKey;
+  final SelectionLocation<int>? location;
   final List<TaskItem> items;
   final int totalCount;
   final int offset;
@@ -1506,6 +1538,7 @@ final class TaskPage {
       '$path.items',
     );
     return TaskPage(
+      location: _location<int>(json, path),
       protocolVersion: _requireProtocolVersion(json, path),
       projectKey: _optionalString(json, 'project_key', path),
       items: List<TaskItem>.unmodifiable(<TaskItem>[
@@ -1986,6 +2019,12 @@ abstract interface class ReportReader {
   Future<TaskDetail> fetchReportTask(ReportRow row);
   void cancelScope(String scopeKey);
 }
+
+/// A null row returns to the previous workspace location.
+typedef ReportNavigation = Future<String?> Function(
+  ReportRow? row,
+  bool Function() stillOpen,
+);
 
 typedef ReportChange = ({
   int eventId,

@@ -11,8 +11,7 @@ library;
 import 'dart:io';
 import 'dart:ui' show Tristate;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -428,7 +427,7 @@ void main() {
               const hint = 'Needs T-002, T-003, T-004 and T-005 done first';
               expect(find.text(hint), findsOneWidget);
               if (scene == _Scene.taskMenuHint) {
-                await tester.tap(find.byTooltip('Actions for T-001'));
+                await tester.tap(visualTooltip('Actions for T-001'));
                 await tester.pumpAndSettle();
                 expect(find.text('Mark done (D)'), findsOneWidget);
                 expect(find.text(hint), findsNWidgets(2));

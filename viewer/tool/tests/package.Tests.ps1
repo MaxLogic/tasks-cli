@@ -96,6 +96,7 @@ class Program {
 '@
         $cliSource = @'
 using System;
+using System.IO;
 using System.Linq;
 class Program {
     static int Main(string[] args) {
@@ -104,7 +105,30 @@ class Program {
             return 0;
         }
         if (args.Contains("viewer") && args.Contains("info")) {
-            Console.WriteLine("{\"schema_version\":1,\"project_id\":null,\"data\":{\"protocol_version\":9}}");
+            if (Environment.GetEnvironmentVariable("LOCALAPPDATA") != Environment.CurrentDirectory) return 90;
+            int index = Array.IndexOf(args, "--data-root");
+            if (index < 0 || index + 1 >= args.Length || !args.Contains("json")) return 91;
+            string root = args[index + 1];
+            string mode = Environment.GetEnvironmentVariable("FAKE_PACKAGE_INFO");
+            string empty = Path.Combine(Directory.GetParent(Environment.CurrentDirectory).FullName, "unenrolled");
+            if (root == empty) {
+                if (Directory.Exists(root)) return 92;
+                if (mode == "created") Directory.CreateDirectory(root);
+                if (mode == "success") return 0;
+                if (mode == "malformed") {
+                    Console.Error.WriteLine("not JSON");
+                    return 2;
+                }
+                string message = mode == "other" ? "bad option" : "validation: an enrolled server profile is required; run tasks remote configure --help";
+                Console.Error.WriteLine("{\"schema_version\":1,\"error\":{\"code\":\"validation\",\"message\":\"" + message + "\"}}");
+                return 2;
+            }
+            if (root != Environment.GetEnvironmentVariable("FAKE_PACKAGE_CLIENT")) return 93;
+            if (mode == "disconnected") return 5;
+            string version = mode == "incompatible" ? "9" : mode == "string" ? "\"1\"" : "1";
+            string backend = mode == "backend" ? "unexpected" : "remote";
+            string schema = mode == "schema" ? "\"1\"" : "1";
+            Console.WriteLine("{\"schema_version\":" + schema + ",\"project_id\":null,\"data\":{\"backend\":\"" + backend + "\",\"protocol_version\":" + version + "}}");
             return 0;
         }
         Console.Error.WriteLine("unexpected arguments");
@@ -380,16 +404,55 @@ Describe 'package.ps1 launch probe' {
     AfterEach {
         Remove-Item Env:FAKE_VIEWER_STARTUP_EXIT -ErrorAction SilentlyContinue
         Remove-Item Env:FAKE_VIEWER_SLEEP_SECONDS -ErrorAction SilentlyContinue
+        Remove-Item Env:FAKE_PACKAGE_INFO,Env:FAKE_PACKAGE_CLIENT -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    It 'passes a bundle whose launch paths behave' {
+    It 'checks the enrollment refusal in a fresh root next to the copied bundle' {
         $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 60
         $result.Ok | Should -BeTrue
         @($result.Cases).Count | Should -Be 4
-        $result.ProtocolVersion | Should -Be 9
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').ExitCode | Should -Be 2
+        $result.ProtocolVersion | Should -BeNullOrEmpty
         $result.LaunchRoot | Should -BeLike '*gęślą*'
         $result.LaunchRoot | Should -BeLike '* *'
+    }
+
+    It 'also checks the hosted viewer protocol using only the supplied fixture' {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'enrolled Łódź'
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeTrue
+        @($result.Cases).Count | Should -Be 5
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').ExitCode | Should -Be 0
+        $result.ProtocolVersion | Should -Be 1
+    }
+
+    It 'rejects a broken unenrolled probe (<_>)' -ForEach @('other', 'success', 'created', 'malformed') {
+        $env:FAKE_PACKAGE_INFO = $_
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 30
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeFalse
+    }
+
+    It 'rejects a disconnected test client even when the missing-profile check passed' {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'synthetic'
+        $env:FAKE_PACKAGE_INFO = 'disconnected'
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeTrue
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').ExitCode | Should -Be 5
+    }
+
+    It 'rejects an incompatible hosted response (<_>) even when the missing-profile check passed' -ForEach @('incompatible', 'backend', 'string', 'schema') {
+        $env:FAKE_PACKAGE_CLIENT = Join-Path $script:Root 'synthetic'
+        $env:FAKE_PACKAGE_INFO = $_
+        $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working `
+            -TimeoutSeconds 30 -LaunchClientRoot $env:FAKE_PACKAGE_CLIENT
+        $result.Ok | Should -BeFalse
+        ($result.Cases | Where-Object Name -EQ 'cli-missing-profile').Ok | Should -BeTrue
+        ($result.Cases | Where-Object Name -EQ 'cli-viewer-info').Ok | Should -BeFalse
     }
 
     It 'fails and kills the process when a launch path never returns' {
@@ -405,6 +468,64 @@ Describe 'package.ps1 launch probe' {
         $result = Invoke-BundleLaunchTest -BundleRoot $script:Bundle -WorkingRoot $script:Working -TimeoutSeconds 30
         $result.Ok | Should -BeFalse
         ($result.Cases | Where-Object { $_.Name -eq 'startup-opt-out' }).Ok | Should -BeFalse
+    }
+}
+
+Describe 'viewer release source' {
+    BeforeEach {
+        $script:Root = New-PackageTestRoot
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
+        & git -C $script:Root init --quiet
+        & git -C $script:Root config core.autocrlf true
+        $attrs = Join-Path $repo '.gitattributes'
+        if (Test-Path -LiteralPath $attrs) { Copy-Item -LiteralPath $attrs -Destination $script:Root }
+        $script:Generated = Join-Path $script:Root 'viewer/windows/flutter'
+        New-Item -ItemType Directory -Path $script:Generated -Force | Out-Null
+        $script:Names = @('generated_plugin_registrant.cc', 'generated_plugin_registrant.h', 'generated_plugins.cmake')
+        foreach ($name in $script:Names) {
+            [IO.File]::WriteAllText((Join-Path $script:Generated $name), "generated`n")
+        }
+        & git -C $script:Root add .
+        & git -C $script:Root -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m initial
+        $script:Commit = & git -C $script:Root rev-parse HEAD
+        foreach ($name in $script:Names) { Remove-Item -LiteralPath (Join-Path $script:Generated $name) }
+        & git -C $script:Root checkout-index --index --all
+        $LASTEXITCODE | Should -Be 0
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeFalse
+    }
+    AfterEach { Remove-Item -LiteralPath $script:Root -Recurse -Force }
+
+    It 'keeps the Windows checkout clean after Flutter writes LF and ignored build outputs' {
+        foreach ($name in $script:Names) {
+            [IO.File]::ReadAllText((Join-Path $script:Generated $name)) | Should -BeExactly "generated`n"
+            [IO.File]::WriteAllText((Join-Path $script:Generated $name), "generated`n")
+        }
+        Add-Content -LiteralPath (Join-Path $script:Root '.git/info/exclude') -Value '/target/'
+        New-Item -ItemType Directory -Path (Join-Path $script:Root 'target') | Out-Null
+        Set-Content -LiteralPath (Join-Path $script:Root 'target/result') -Value 'output'
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeFalse
+        Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit $script:Commit
+    }
+
+    It 'preserves and rejects <_> changes even when untracked files are hidden in Git config' -ForEach @('tracked', 'staged', 'untracked') {
+        & git -C $script:Root config status.showUntrackedFiles no
+        $path = if ($_ -eq 'untracked') { Join-Path $script:Root 'extra.dart' } else { Join-Path $script:Generated $script:Names[0] }
+        Set-Content -LiteralPath $path -Value 'user change'
+        if ($_ -eq 'staged') { & git -C $script:Root add . }
+        (Get-SourceIdentity -RepositoryRoot $script:Root).Dirty | Should -BeTrue
+        { Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit $script:Commit } | Should -Throw '*dirty*'
+        Get-Content -LiteralPath $path | Should -Be 'user change'
+    }
+
+    It 'rejects a different source commit and missing Git metadata' {
+        { Assert-ViewerReleaseSource -RepositoryRoot $script:Root -Commit ('0' * 40) } | Should -Throw '*commit*'
+        { Assert-ViewerReleaseSource -RepositoryRoot (Join-Path $script:Root 'missing') -Commit $script:Commit } | Should -Throw '*Git*'
+    }
+
+    It 'rejects an unreadable index even when Git can resolve HEAD' {
+        [IO.File]::WriteAllText((Join-Path $script:Root '.git/index'), 'broken fixture')
+        (& git -C $script:Root rev-parse --verify HEAD) | Should -Be $script:Commit
+        { Get-SourceIdentity -RepositoryRoot $script:Root } | Should -Throw '*check the source tree*'
     }
 }
 

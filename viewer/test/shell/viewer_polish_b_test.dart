@@ -4,8 +4,7 @@
 /// Contract: viewer/design.md sections 2, 4, 5 and 7.
 library;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/app.dart';
 import 'package:tasks_viewer/data/models.dart';

@@ -1,4 +1,4 @@
-//! Backend selection is scoped to the explicit data root; malformed files fail closed.
+//! The client profile belongs to its data root. Missing or invalid profiles fail closed.
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +18,6 @@ fn request_timeout() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Profile {
-    Local,
     Remote {
         server_url: String,
         server_id: Uuid,
@@ -41,7 +40,7 @@ fn invalid() -> AppError {
 }
 impl Profile {
     pub fn validate(&self) -> Result<(), AppError> {
-        if let Self::Remote {
+        let Self::Remote {
             server_url,
             server_id,
             credential_id,
@@ -49,19 +48,17 @@ impl Profile {
             private_ca,
             connect_timeout_seconds,
             request_timeout_seconds,
-        } = self
+        } = self;
+        super::https::validate_origin(server_url).map_err(|_| invalid())?;
+        if server_url.len() > 2048
+            || server_id.is_nil()
+            || credential_id.is_nil()
+            || !credential_file.is_absolute()
+            || private_ca.as_ref().is_some_and(|p| !p.is_absolute())
+            || !(1..=60).contains(connect_timeout_seconds)
+            || !(1..=300).contains(request_timeout_seconds)
         {
-            super::https::validate_origin(server_url).map_err(|_| invalid())?;
-            if server_url.len() > 2048
-                || server_id.is_nil()
-                || credential_id.is_nil()
-                || !credential_file.is_absolute()
-                || private_ca.as_ref().is_some_and(|p| !p.is_absolute())
-                || !(1..=60).contains(connect_timeout_seconds)
-                || !(1..=300).contains(request_timeout_seconds)
-            {
-                return Err(invalid());
-            }
+            return Err(invalid());
         }
         Ok(())
     }
@@ -70,7 +67,11 @@ pub fn load(root: &Path) -> Result<Profile, AppError> {
     let path = root.join("client.toml");
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Profile::Local),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::validation(
+                "an enrolled server profile is required; run tasks remote configure --help",
+            ));
+        }
         Err(_) => return Err(invalid()),
     };
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -89,11 +90,6 @@ pub fn load(root: &Path) -> Result<Profile, AppError> {
         .read_to_string(&mut text)
         .map_err(|_| invalid())?;
     if text.len() > MAX_PROFILE_BYTES as usize {
-        return Err(invalid());
-    }
-    let table: toml::Table = toml::from_str(&text).map_err(|_| invalid())?;
-    // Serde internally tagged unit variants otherwise ignore surplus fields.
-    if table.get("backend").and_then(toml::Value::as_str) == Some("local") && table.len() != 1 {
         return Err(invalid());
     }
     let profile: Profile = toml::from_str(&text).map_err(|_| invalid())?;

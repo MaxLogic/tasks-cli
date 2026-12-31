@@ -1,5 +1,4 @@
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/app_environment.dart';
 import 'package:tasks_viewer/controllers/announcement_controller.dart';
@@ -38,7 +37,7 @@ void main() {
 
     expect(find.text('Set up Tasks Viewer'), findsOneWidget);
     expect(
-      find.textContaining('The data root contains the project registry'),
+      find.textContaining('Choose the folder containing client.toml'),
       findsOneWidget,
     );
     expect(find.text('Save and continue (Ctrl+S)'), findsOneWidget);

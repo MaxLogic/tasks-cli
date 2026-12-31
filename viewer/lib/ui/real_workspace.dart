@@ -9,8 +9,7 @@ library;
 
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app_environment.dart';
 import '../controllers/announcement_controller.dart';
@@ -161,6 +160,7 @@ class _ViewerWorkspaceProviderState extends State<ViewerWorkspaceProvider>
     _savedProjectState = projects.stateFilter;
     _savedProjectSort = projects.sort;
     _savedProjectDirection = projects.direction;
+    if (_model.applyingReportLocation) return;
     widget.onProjectPreferencesChanged?.call(
       _savedProjectState,
       _savedProjectSort,
@@ -254,7 +254,7 @@ class ViewerWorkspaceHost extends StatelessWidget {
   final ViewerDataReader readers;
   final AnnouncementController announcements;
   final ViewerSettingsDraft? initialSettings;
-  final ValueChanged<ViewerSettingsDraft>? onSettingsChanged;
+  final ViewerSettingsChanged? onSettingsChanged;
   final void Function(ProjectStateFilter, ProjectSort, SortDirection)?
   onProjectPreferencesChanged;
 
@@ -296,6 +296,10 @@ class ViewerWorkspaceHost extends StatelessWidget {
             crashReporter: crashReporter,
             actions: ViewerShellActions(
               report: readers.report,
+              navigateReport: model.navigateReport,
+              canReturnFromReport: () => model.canReturnFromReport,
+              reportReturnNotice: () => model.reportReturnNotice,
+              onReportFocused: model.offerCurrentDraft,
               onRefresh: () => unawaited(model.refresh()),
               onBack: () {
                 if (model.canGoBack) {

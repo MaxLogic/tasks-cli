@@ -1,14 +1,15 @@
+#![cfg(feature = "server")]
 //! Token-efficient output contract: compact JSON, opt-in rules, multi-ID show,
 //! lean history, trimmed text rows and label add/remove.
 
 mod support;
 use serde_json::{json, Value};
 use std::{fs, process::Output};
-use tasks_cli::store::create_project_db;
 use tempfile::TempDir;
 use uuid::Uuid;
 
 struct Fixture {
+    _host: support::hosted::Host,
     root: TempDir,
     id: Uuid,
 }
@@ -17,10 +18,14 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        create_project_db(root.path(), &id).unwrap();
+        let host = support::hosted::Host::new(root.path(), id);
         fs::write(root.path().join("body.md"), "body text").unwrap();
         fs::write(root.path().join("rules.md"), "RULE-ONE: verify").unwrap();
-        Self { root, id }
+        Self {
+            _host: host,
+            root,
+            id,
+        }
     }
 
     fn raw(&self, format: &str, args: &[&str]) -> Output {
@@ -92,6 +97,7 @@ impl Fixture {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn json_output_is_one_compact_line() {
     let f = Fixture::new();
     f.create("alpha", &["--status", "todo"]);
@@ -101,6 +107,7 @@ fn json_output_is_one_compact_line() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn show_omits_rules_and_duplicate_deps_unless_requested() {
     let f = Fixture::new();
     f.set_rules();
@@ -136,6 +143,7 @@ fn show_omits_rules_and_duplicate_deps_unless_requested() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn show_accepts_several_ids_and_prints_rules_once() {
     let f = Fixture::new();
     f.set_rules();
@@ -174,6 +182,7 @@ fn show_accepts_several_ids_and_prints_rules_once() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn history_is_lean_and_reports_changed_fields() {
     let f = Fixture::new();
     let id = f.create("task", &["--status", "todo"]);
@@ -220,6 +229,7 @@ fn history_is_lean_and_reports_changed_fields() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn summary_rows_omit_empty_dependency_and_label_columns() {
     let f = Fixture::new();
     let plain = f.create("plain", &["--status", "todo"]);
@@ -241,12 +251,10 @@ fn summary_rows_omit_empty_dependency_and_label_columns() {
     assert!(tagged.ends_with("\t[T-001]\tlabels=[a,b]"), "{tagged}");
     let plain_line = text.lines().find(|line| line.contains("plain")).unwrap();
     assert!(plain_line.ends_with("\tplain"), "{plain_line}");
-
-    let doctor = f.text(&["doctor"]);
-    assert_eq!(doctor.matches("project_id:").count(), 1, "{doctor}");
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn update_adds_and_removes_labels_without_replacing_the_set() {
     let f = Fixture::new();
     let id = f.create("task", &["--labels", "keep,old"]);
@@ -294,19 +302,18 @@ fn update_adds_and_removes_labels_without_replacing_the_set() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn history_tolerates_legacy_non_json_snapshots() {
     let f = Fixture::new();
     let id = f.create("task", &[]);
-    let store = tasks_cli::store::Store::open_rw(f.root.path(), &f.id.to_string()).unwrap();
-    store
-        .conn
+    f._host
+        .schema
+        .connect()
         .execute(
-            "INSERT INTO events(task_id,entity_type,operation,resulting_version,created_ms,snapshot_json)
-             VALUES (?1,'task','update',1,0,'legacy text')",
-            [id as i64],
+            "INSERT INTO events VALUES ($1,2,$2,'task','update',1,0,'legacy text',NULL)",
+            &[&f.id.to_string(), &(id as i64)],
         )
         .unwrap();
-    drop(store);
     let task = format!("T-{id}");
     let history = f.json(&["history", &task]);
     let legacy = &history["items"][1];

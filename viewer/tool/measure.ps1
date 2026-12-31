@@ -6,9 +6,10 @@ Measures the viewer specification section 10 performance targets.
 .DESCRIPTION
 viewer/spec.md section 10 asks for `viewer/tool/measure.ps1`: deterministic
 seeded fixtures, percentile timings over 30 runs after one warm-up, and
-recorded raw samples. This script measures optimized test-hooks CLI round trips over local fixtures that
-back the viewer's data layer, including CLI process startup, because the
-viewer routes every list, detail and save through one `tasks.exe` process.
+recorded raw samples. The test-hooks CLI talks to a loopback HTTPS server
+backed by an isolated PostgreSQL 19 schema. Set TASKS_TEST_PG_CONFIG to the
+connection file for a dedicated test database. Timings include process startup
+and, for a save, the separate receipt acknowledgement.
 
 The fixtures come from `tasks-perf-fixture.exe`: 100 projects with 1000 tasks
 each, one project with 100000 tasks (a 1 MiB body, 1000 dependency edges,
@@ -73,6 +74,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tool-paths.ps1')
+. (Join-Path $PSScriptRoot 'hosted-fixture.ps1')
 
 function Write-MeasureMessage {
     param(
@@ -591,48 +593,47 @@ function Invoke-PerfFixtureProfile {
         [int]$TimeoutSeconds,
 
         [Parameter(Mandatory)]
-        [System.Collections.Generic.List[string]]$Log
+        [System.Collections.Generic.List[string]]$Log,
+
+        [Parameter(Mandatory)]
+        [scriptblock]$Measure
     )
 
     $dataRoot = Join-Path -Path $FixtureRoot -ChildPath $DataLeaf
     $rootsRoot = Join-Path -Path $FixtureRoot -ChildPath $RootsLeaf
     New-Item -ItemType Directory -Force -Path $dataRoot, $rootsRoot | Out-Null
-    $result = Invoke-CapturedProcess -FilePath $FixtureBinary `
+    $result = Open-HostedTestFixture -Executable $FixtureBinary `
         -Arguments @('--data-root', $dataRoot, '--roots-root', $rootsRoot, '--profile', $FixtureProfile, '--seed', "$Seed") `
         -WorkingDirectory $WorkingDirectory -TimeoutSeconds $TimeoutSeconds
-    foreach ($line in @($result.StdErr -split "`n")) {
-        if ($line.Trim().Length -gt 0) {
-            $Log.Add(("[{0}] {1}" -f $DataLeaf, $line.TrimEnd()))
+    try {
+        $payload = $result.Payload
+        if ($payload.profile -ne $FixtureProfile -or $payload.seed -ne $Seed -or -not $payload.digest) {
+            throw "Incorrect fixture identity for $DataLeaf."
+        }
+        & $Measure $FixtureProfile
+        $Log.Add(("[{0}] profile {1} seed {2} projects {3} tasks {4} dependencies {5} digest {6} in {7} ms" -f `
+                    $DataLeaf, $payload.profile, $payload.seed, $payload.projects, $payload.tasks, $payload.dependencies, $payload.digest, $result.Milliseconds))
+
+        return [pscustomobject]@{
+            DataLeaf     = $DataLeaf
+            Profile      = [string]$payload.profile
+            Seed         = [int]$payload.seed
+            Projects     = [int]$payload.projects
+            Tasks        = [int]$payload.tasks
+            Dependencies = [int]$payload.dependencies
+            Digest       = [string]$payload.digest
+            Milliseconds = $result.Milliseconds
         }
     }
-    if ($result.TimedOut -or $result.ExitCode -ne 0) {
-        $firstLine = ($result.StdErr -split "`n" | Select-Object -First 1)
-        throw "fixture generation for $DataLeaf failed: exit $($result.ExitCode) $firstLine"
-    }
-    $jsonLine = ($result.StdOut -split "`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
-    if ([string]::IsNullOrWhiteSpace($jsonLine)) {
-        throw "fixture generation for $DataLeaf printed no JSON summary"
-    }
-    $payload = $jsonLine | ConvertFrom-Json
-    $Log.Add(("[{0}] profile {1} seed {2} projects {3} tasks {4} dependencies {5} digest {6} in {7} ms" -f `
-                $DataLeaf, $payload.profile, $payload.seed, $payload.projects, $payload.tasks, $payload.dependencies, $payload.digest, $result.Milliseconds))
-
-    return [pscustomobject]@{
-        DataLeaf     = $DataLeaf
-        Profile      = [string]$payload.profile
-        Seed         = [int]$payload.seed
-        Projects     = [int]$payload.projects
-        Tasks        = [int]$payload.tasks
-        Dependencies = [int]$payload.dependencies
-        Digest       = [string]$payload.digest
-        Milliseconds = $result.Milliseconds
+    finally {
+        Close-HostedTestFixture -Fixture $result
     }
 }
 
 function Initialize-MeasureFixture {
     <#
     .SYNOPSIS
-    Copies the fixture binary into the run root and seeds every profile.
+    Seeds and measures one profile at a time under the database writer lease.
     #>
     param(
         [Parameter(Mandatory)]
@@ -648,7 +649,10 @@ function Initialize-MeasureFixture {
         [int]$Seed,
 
         [Parameter(Mandatory)]
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+
+        [Parameter(Mandatory)]
+        [scriptblock]$Measure
     )
 
     $supportRoot = Join-Path -Path $FixtureRoot -ChildPath 'support'
@@ -671,7 +675,7 @@ function Initialize-MeasureFixture {
         Write-MeasureMessage -Message ("seeding {0} into {1}" -f $entry.Profile, $entry.Data)
         $runs.Add((Invoke-PerfFixtureProfile -FixtureBinary $fixtureCopy -FixtureRoot $FixtureRoot `
                     -DataLeaf $entry.Data -RootsLeaf $entry.Roots -FixtureProfile $entry.Profile `
-                    -WorkingDirectory $WorkingDirectory -Seed $Seed -TimeoutSeconds $TimeoutSeconds -Log $log))
+                    -WorkingDirectory $WorkingDirectory -Seed $Seed -TimeoutSeconds $TimeoutSeconds -Log $log -Measure $Measure))
     }
 
     $probeA = $runs | Where-Object { $_.DataLeaf -eq 'probe-a' }
@@ -887,7 +891,7 @@ function Invoke-Measure {
             $cargoPath = (Get-Command -Name cargo -ErrorAction Stop).Source
             $buildLog = [System.Collections.Generic.List[string]]::new()
             $buildPlan = @(
-                [pscustomobject]@{ Args = @('build', '--release', '--locked', '--target-dir', $cliTargetDir, '--features', 'test-hooks'); Purpose = 'build the optimized fixture CLI and data generator' }
+                [pscustomobject]@{ Args = @('build', '--release', '--locked', '--target-dir', $cliTargetDir, '--features', 'server,test-hooks'); Purpose = 'build the optimized fixture CLI and data generator' }
             )
             foreach ($target in $buildPlan) {
                 Write-MeasureMessage -Message ("cargo {0} ({1})" -f ($target.Args -join ' '), $target.Purpose)
@@ -942,9 +946,6 @@ function Invoke-Measure {
         Set-Content -LiteralPath (Join-Path -Path $evidence -ChildPath '00-host.txt') `
             -Value ($hostLines -join "`n") -Encoding utf8NoBOM
 
-        $fixtureReport = Initialize-MeasureFixture -FixtureBinary $fixtureTool -FixtureRoot $fixtureResolved `
-            -WorkingDirectory $repositoryFull -Seed $Seed -TimeoutSeconds $TimeoutSeconds
-
         $data100 = Join-Path -Path $fixtureResolved -ChildPath 'data-100x1000'
         $data100k = Join-Path -Path $fixtureResolved -ChildPath 'data-100k'
         $dataEmpty = Join-Path -Path $fixtureResolved -ChildPath 'data-empty-1000'
@@ -962,219 +963,247 @@ function Invoke-Measure {
         $emptyProjectsRequest = Join-Path -Path $requestRoot -ChildPath 'projects-empty.json'
         Write-JsonFile -Path $emptyProjectsRequest -Value ([ordered]@{ offset = 0; limit = 20 })
 
-        Write-MeasureMessage -Message 'measuring M08 cold start (the first call against the 100-project fixture)'
-        $cold = Measure-CliJson -CliExecutable $fixtureCli `
-            -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-        if ($cold.Problem) {
-            throw "The cold-start call failed: $($cold.Problem)"
-        }
-        if ($cold.Payload.data.total_count -ne 100) {
-            throw "The 100-project fixture reported $($cold.Payload.data.total_count) projects."
-        }
-        $coldStats = Get-MeasureStatistic -Samples @([double]$cold.Milliseconds)
-        $rows.Add([pscustomobject]@{
-                Id       = 'M08'
-                Name     = 'cold start: first usable project list (100 projects)'
-                TargetMs = 6000
-                Status   = (Get-MeasureStatus -P95 $coldStats.P95 -TargetMs 6000 -Count 1 -ExpectedCount 1)
-                Stats    = $coldStats
-                Details  = @(("the first invocation after fixture creation reported total {0}" -f $cold.Payload.data.total_count))
-            })
+        $measureProfile = {
+            param([string]$Dataset)
+            if ($Dataset -eq 'perf-probe') { return }
+            if ($Dataset -eq 'perf-100x1000') {
+                Write-MeasureMessage -Message 'measuring M08 cold start (the first call against the 100-project fixture)'
+                $cold = Measure-CliJson -CliExecutable $fixtureCli `
+                    -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
+                    -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                if ($cold.Problem) {
+                    throw "The cold-start call failed: $($cold.Problem)"
+                }
+                if ($cold.Payload.data.total_count -ne 100) {
+                    throw "The 100-project fixture reported $($cold.Payload.data.total_count) projects."
+                }
+                $coldStats = Get-MeasureStatistic -Samples @([double]$cold.Milliseconds)
+                $rows.Add([pscustomobject]@{
+                        Id       = 'M08'
+                        Name     = 'cold start: first usable project list (100 projects)'
+                        TargetMs = 6000
+                        Status   = (Get-MeasureStatus -P95 $coldStats.P95 -TargetMs 6000 -Count 1 -ExpectedCount 1)
+                        Stats    = $coldStats
+                        Details  = @(("the first invocation after fixture creation reported total {0}" -f $cold.Payload.data.total_count))
+                    })
 
-        $allProjects = Measure-CliJson -CliExecutable $fixtureCli `
-            -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsAllRequest) `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-        if ($allProjects.Problem) {
-            throw "The project discovery call failed: $($allProjects.Problem)"
-        }
-        $projectsByName = @{}
-        foreach ($item in $allProjects.Payload.data.items) {
-            $projectsByName[$item.name] = $item
-        }
-        $project099 = $projectsByName['perf-project-099']
-        if ($null -eq $project099) {
-            throw 'The 100-project fixture is missing perf-project-099.'
-        }
-        $huge = Measure-CliJson -CliExecutable $fixtureCli `
-            -Arguments @('--data-root', $data100k, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-        if ($huge.Problem) {
-            throw "The 100000-task project discovery failed: $($huge.Problem)"
-        }
-        $hugeProject = @($huge.Payload.data.items | Where-Object { $_.name -eq 'perf-huge' })[0]
-        if ($null -eq $hugeProject) {
-            throw 'The 100000-task fixture is missing perf-huge.'
-        }
+                $allProjects = Measure-CliJson -CliExecutable $fixtureCli `
+                    -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsAllRequest) `
+                    -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                if ($allProjects.Problem) {
+                    throw "The project discovery call failed: $($allProjects.Problem)"
+                }
+                $projectsByName = @{}
+                foreach ($item in $allProjects.Payload.data.items) {
+                    $projectsByName[$item.name] = $item
+                }
+                $project099 = $projectsByName['perf-project-099']
+                if ($null -eq $project099) {
+                    throw 'The 100-project fixture is missing perf-project-099.'
+                }
+                $savePlan = $Iterations + $Warmup
+                if ($savePlan -gt 1000) {
+                    throw 'The save fixture has 1000 tasks. Reduce the iteration or warm-up count.'
+                }
+                $saveRequests = [System.Collections.Generic.List[object]]::new()
+                for ($index = 1; $index -le $savePlan; $index++) {
+                    $path = Join-Path -Path $requestRoot -ChildPath ("save-{0:000}.json" -f $index)
+                    $requestId = [guid]::NewGuid().ToString()
+                    Write-JsonFile -Path $path -Value ([ordered]@{
+                            request_id     = $requestId
+                            id             = $index
+                            expect_version = 1
+                            changes        = [ordered]@{ title = ("acknowledged {0}" -f $index) }
+                        })
+                    $saveRequests.Add([pscustomobject]@{ Path = $path; Id = $requestId; Task = $index })
+                }
+                $saveCounter = [int[]]@(0)
+                $saveSample = {
+                    $saveCounter[0] += 1
+                    $request = $saveRequests[$saveCounter[0] - 1]
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100, '--project', $project099.project_id, '--format', 'json', 'viewer', 'update', '--request-file', $request.Path) `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        if ($run.Payload.data.version -ne 2 -or $run.Payload.data.id -ne $request.Task) {
+                            $detail = 'unexpected task or version after save'
+                        }
+                        else {
+                            $ack = Measure-CliJson -CliExecutable $fixtureCli `
+                                -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'acknowledge', $request.Id) `
+                                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                            $run.Milliseconds += $ack.Milliseconds
+                            $ok = -not $ack.Problem -and $ack.Payload.data.acknowledged -eq $true -and $ack.Payload.data.request_id -eq $request.Id
+                            $detail = if ($ok) { "T-$($request.Task) acknowledged at version 2" } else { "receipt acknowledgement failed: $($ack.Problem)" }
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
+                }
+                $projects100Sample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        if ($run.Payload.data.total_count -eq 100) {
+                            $ok = $true
+                            $detail = ("total {0}" -f $run.Payload.data.total_count)
+                        }
+                        else {
+                            $detail = ("expected 100 projects, saw {0}" -f $run.Payload.data.total_count)
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
+                }
+                $plan = @(
+                    [pscustomobject]@{ Id = 'M04'; Name = 'save acknowledgement, uncontended'; TargetMs = 750; Sample = $saveSample; Iterations = $Iterations; Warmup = $Warmup }
+                    [pscustomobject]@{ Id = 'M05'; Name = 'project first page with statistics (100 projects)'; TargetMs = 5000; Sample = $projects100Sample; Iterations = $Iterations; Warmup = $Warmup }
+                )
+            }
+            elseif ($Dataset -eq 'perf-100k') {
+                $huge = Measure-CliJson -CliExecutable $fixtureCli `
+                    -Arguments @('--data-root', $data100k, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
+                    -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                if ($huge.Problem) {
+                    throw "The 100000-task project discovery failed: $($huge.Problem)"
+                }
+                $hugeProject = @($huge.Payload.data.items | Where-Object { $_.name -eq 'perf-huge' })[0]
+                if ($null -eq $hugeProject) {
+                    throw 'The 100000-task fixture is missing perf-huge.'
+                }
 
-        $savePlan = $Iterations + $Warmup + 2
-        $saveRequests = [System.Collections.Generic.List[string]]::new()
-        for ($index = 1; $index -le $savePlan; $index++) {
-            $path = Join-Path -Path $requestRoot -ChildPath ("save-{0:000}.json" -f $index)
-            Write-JsonFile -Path $path -Value ([ordered]@{
-                    id             = $index
-                    expect_version = 1
-                    changes        = [ordered]@{ title = ("acknowledged {0}" -f $index) }
-                })
-            $saveRequests.Add($path)
-        }
-        $saveCounter = [int[]]@(0)
-        $saveSample = {
-            $saveCounter[0] += 1
-            $requestFile = $saveRequests[$saveCounter[0] - 1]
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100, '--project', $project099.project_id, '--format', 'json', 'viewer', 'update', '--request-file', $requestFile) `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                if ($run.Payload.data.version -eq 2) {
-                    $ok = $true
-                    $detail = ("T-{0} acknowledged at version {1}" -f $run.Payload.data.id, $run.Payload.data.version)
+                $tasksPageSample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $tasksPageRequest) `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        if ($run.Payload.data.total_count -gt 0 -and $run.Payload.data.items.Count -gt 0) {
+                            $ok = $true
+                            $detail = ("total {0}, items {1}" -f $run.Payload.data.total_count, $run.Payload.data.items.Count)
+                        }
+                        else {
+                            $detail = 'the task page returned no rows'
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
                 }
-                else {
-                    $detail = ("unexpected acknowledgement version {0}" -f $run.Payload.data.version)
+                $detailSample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-2') `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        $bodyBytes = Get-Utf8ByteCount -Text $run.Payload.data.body
+                        if ($bodyBytes -ge 2048) {
+                            $ok = $true
+                            $detail = ("body {0} bytes" -f $bodyBytes)
+                        }
+                        else {
+                            $detail = ("the ordinary body was only {0} bytes" -f $bodyBytes)
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
                 }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $tasksPageSample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $tasksPageRequest) `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                if ($run.Payload.data.total_count -gt 0 -and $run.Payload.data.items.Count -gt 0) {
-                    $ok = $true
-                    $detail = ("total {0}, items {1}" -f $run.Payload.data.total_count, $run.Payload.data.items.Count)
+                $bigDetailSample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-1') `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        $bodyBytes = Get-Utf8ByteCount -Text $run.Payload.data.body
+                        if ($bodyBytes -ge 1048576) {
+                            $ok = $true
+                            $detail = ("body {0} bytes" -f $bodyBytes)
+                        }
+                        else {
+                            $detail = ("the maximum body was only {0} bytes" -f $bodyBytes)
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
                 }
-                else {
-                    $detail = 'the task page returned no rows'
+                $searchSample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $searchRequest) `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        if ($run.Payload.data.total_count -ge 1) {
+                            $ok = $true
+                            $detail = ("the literal %_ search found {0} tasks" -f $run.Payload.data.total_count)
+                        }
+                        else {
+                            $detail = 'the literal %_ search found nothing'
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
                 }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $detailSample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-2') `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                $bodyBytes = Get-Utf8ByteCount -Text $run.Payload.data.body
-                if ($bodyBytes -ge 2048) {
-                    $ok = $true
-                    $detail = ("body {0} bytes" -f $bodyBytes)
-                }
-                else {
-                    $detail = ("the ordinary body was only {0} bytes" -f $bodyBytes)
-                }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $bigDetailSample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'show', 'T-1') `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                $bodyBytes = Get-Utf8ByteCount -Text $run.Payload.data.body
-                if ($bodyBytes -ge 1048576) {
-                    $ok = $true
-                    $detail = ("body {0} bytes" -f $bodyBytes)
-                }
-                else {
-                    $detail = ("the maximum body was only {0} bytes" -f $bodyBytes)
-                }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $projects100Sample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100, '--format', 'json', 'viewer', 'projects', '--request-file', $projectsColdRequest) `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                if ($run.Payload.data.total_count -eq 100) {
-                    $ok = $true
-                    $detail = ("total {0}" -f $run.Payload.data.total_count)
-                }
-                else {
-                    $detail = ("expected 100 projects, saw {0}" -f $run.Payload.data.total_count)
-                }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $projectsEmptySample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $dataEmpty, '--format', 'json', 'viewer', 'projects', '--request-file', $emptyProjectsRequest) `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                if ($run.Payload.data.total_count -eq 1000) {
-                    $ok = $true
-                    $detail = ("total {0}" -f $run.Payload.data.total_count)
-                }
-                else {
-                    $detail = ("expected 1000 projects, saw {0}" -f $run.Payload.data.total_count)
-                }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
-        $searchSample = {
-            $run = Measure-CliJson -CliExecutable $fixtureCli `
-                -Arguments @('--data-root', $data100k, '--project', $hugeProject.project_id, '--format', 'json', 'viewer', 'tasks', '--request-file', $searchRequest) `
-                -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
-            $ok = $false
-            $detail = $run.Problem
-            if (-not $run.Problem) {
-                if ($run.Payload.data.total_count -ge 1) {
-                    $ok = $true
-                    $detail = ("the literal %_ search found {0} tasks" -f $run.Payload.data.total_count)
-                }
-                else {
-                    $detail = 'the literal %_ search found nothing'
-                }
-            }
-            [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
-        }
 
-        $plan = @(
-            [pscustomobject]@{ Id = 'M01'; Name = 'first task page (100000-task project)'; TargetMs = 500; Sample = $tasksPageSample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M02'; Name = 'task detail, 2 KiB body'; TargetMs = 300; Sample = $detailSample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M03'; Name = 'task detail, 1 MiB body'; TargetMs = 1000; Sample = $bigDetailSample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M04'; Name = 'save acknowledgement, uncontended'; TargetMs = 750; Sample = $saveSample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M05'; Name = 'project first page with statistics (100 projects)'; TargetMs = 5000; Sample = $projects100Sample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M06'; Name = 'project first page with statistics (1000 empty projects)'; TargetMs = 10000; Sample = $projectsEmptySample; Iterations = $Iterations; Warmup = $Warmup },
-            [pscustomobject]@{ Id = 'M07'; Name = 'literal %_ body search (100000 tasks)'; TargetMs = 2000; Sample = $searchSample; Iterations = $Iterations; Warmup = $Warmup }
-        )
-        foreach ($entry in $plan) {
-            Write-MeasureMessage -Message ("measuring {0}: {1}" -f $entry.Id, $entry.Name)
-            $stats = Get-MeasureStatistic -Samples @()
-            $details = @()
-            $status = 'failed'
-            try {
-                $loop = Invoke-SampleLoop -Sample $entry.Sample -Iterations $entry.Iterations -Warmup $entry.Warmup
-                $stats = Get-MeasureStatistic -Samples $loop.Samples
-                $details = @($loop.Details)
-                $status = Get-MeasureStatus -P95 $stats.P95 -TargetMs $entry.TargetMs -Count $stats.Count -ExpectedCount $entry.Iterations
+                $plan = @(
+                    [pscustomobject]@{ Id = 'M01'; Name = 'first task page (100000-task project)'; TargetMs = 500; Sample = $tasksPageSample; Iterations = $Iterations; Warmup = $Warmup }
+                    [pscustomobject]@{ Id = 'M02'; Name = 'task detail, 2 KiB body'; TargetMs = 300; Sample = $detailSample; Iterations = $Iterations; Warmup = $Warmup }
+                    [pscustomobject]@{ Id = 'M03'; Name = 'task detail, 1 MiB body'; TargetMs = 1000; Sample = $bigDetailSample; Iterations = $Iterations; Warmup = $Warmup }
+                    [pscustomobject]@{ Id = 'M07'; Name = 'literal %_ body search (100000 tasks)'; TargetMs = 2000; Sample = $searchSample; Iterations = $Iterations; Warmup = $Warmup }
+                )
             }
-            catch {
-                $details = @("measurement aborted: $($_.Exception.Message)")
+            elseif ($Dataset -eq 'perf-empty-1000') {
+                $projectsEmptySample = {
+                    $run = Measure-CliJson -CliExecutable $fixtureCli `
+                        -Arguments @('--data-root', $dataEmpty, '--format', 'json', 'viewer', 'projects', '--request-file', $emptyProjectsRequest) `
+                        -WorkingDirectory $repositoryFull -TimeoutSeconds $TimeoutSeconds
+                    $ok = $false
+                    $detail = $run.Problem
+                    if (-not $run.Problem) {
+                        if ($run.Payload.data.total_count -eq 1000) {
+                            $ok = $true
+                            $detail = ("total {0}" -f $run.Payload.data.total_count)
+                        }
+                        else {
+                            $detail = ("expected 1000 projects, saw {0}" -f $run.Payload.data.total_count)
+                        }
+                    }
+                    [pscustomobject]@{ Ok = $ok; Detail = $detail; Milliseconds = $run.Milliseconds }
+                }
+                $plan = @(
+                    [pscustomobject]@{ Id = 'M06'; Name = 'project first page with statistics (1000 empty projects)'; TargetMs = 10000; Sample = $projectsEmptySample; Iterations = $Iterations; Warmup = $Warmup }
+                )
             }
-            $rows.Add([pscustomobject]@{
-                    Id       = $entry.Id
-                    Name     = $entry.Name
-                    TargetMs = $entry.TargetMs
-                    Status   = $status
-                    Stats    = $stats
-                    Details  = $details
-                })
+            else {
+                throw "No measurements for $Dataset."
+            }
+            foreach ($entry in $plan) {
+                Write-MeasureMessage -Message ("measuring {0}: {1}" -f $entry.Id, $entry.Name)
+                $stats = Get-MeasureStatistic -Samples @()
+                $details = @()
+                $status = 'failed'
+                try {
+                    $loop = Invoke-SampleLoop -Sample $entry.Sample -Iterations $entry.Iterations -Warmup $entry.Warmup
+                    $stats = Get-MeasureStatistic -Samples $loop.Samples
+                    $details = @($loop.Details)
+                    $status = Get-MeasureStatus -P95 $stats.P95 -TargetMs $entry.TargetMs -Count $stats.Count -ExpectedCount $entry.Iterations
+                }
+                catch {
+                    $details = @("measurement aborted: $($_.Exception.Message)")
+                }
+                $rows.Add([pscustomobject]@{
+                        Id       = $entry.Id
+                        Name     = $entry.Name
+                        TargetMs = $entry.TargetMs
+                        Status   = $status
+                        Stats    = $stats
+                        Details  = $details
+                    })
+            }
         }
+        $fixtureReport = Initialize-MeasureFixture -FixtureBinary $fixtureTool -FixtureRoot $fixtureResolved `
+            -WorkingDirectory $repositoryFull -Seed $Seed -TimeoutSeconds $TimeoutSeconds -Measure $measureProfile
 
         $summaryPath = Write-MeasureEvidence -EvidenceRoot $evidence -HostReport $hostReport -FixtureReport $fixtureReport `
             -CliIdentity $cliIdentity -Rows $rows -Unavailable $unavailable -FixtureRoot $fixtureResolved `
