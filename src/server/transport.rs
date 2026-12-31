@@ -522,6 +522,7 @@ async fn dispatch(
         };
         let (sender, body) =
             http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(2);
+        let length = download.prefix.len() + download.envelope.len();
         let mut download_log = log.handoff();
         download_log.attachment_sizes(
             1,
@@ -575,11 +576,15 @@ async fn dispatch(
             }
             download_log.attachment_finished(true);
         });
-        return (
+        let mut response = (
             [("content-type", "application/octet-stream")],
             axum::body::Body::new(body),
         )
             .into_response();
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, length.into());
+        return response;
     }
     if parts
         .headers

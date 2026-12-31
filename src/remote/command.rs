@@ -86,6 +86,7 @@ fn query(
 }
 pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppError> {
     match command {
+        RemoteCommand::Doctor => super::doctor::run(root, cli.format)?,
         RemoteCommand::Keygen { directory } => {
             if !directory.is_absolute() {
                 return Err(AppError::Usage("key directory must be absolute".into()));

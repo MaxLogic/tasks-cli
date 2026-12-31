@@ -1646,6 +1646,12 @@ fn task_snapshot_binds_events_counts_and_parameters() {
     assert_eq!(ids(&reused), [3, 4]);
     assert_eq!(reused["has_more"], true);
     assert_eq!(reused["next_offset"], 4);
+    let ranked = project.tasks(json!({
+        "scope": "all", "limit": 2, "locate_id": 4, "snapshot": token
+    }));
+    assert_eq!(ranked["total_count"], 5);
+    assert_eq!(ranked["location"], json!({"id":4,"index":3}));
+    assert_eq!(ids(&ranked), [3, 4]);
     let recounted = project.tasks(json!({"scope": "all", "limit": 2}));
     assert_eq!(recounted["total_count"], 6, "a null snapshot recounts");
 

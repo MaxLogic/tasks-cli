@@ -6,7 +6,7 @@ Verifies the downloaded viewer's native accessibility tree on Windows 11.
 Run after checking the archive checksum and extracting its complete directory.
 Use the test-hooks CLI beside tasks-test-fixture.exe and set TASKS_TEST_PG_CONFIG
 for a dedicated PostgreSQL 19 test database. No Flutter SDK is required.
-Opens the candidate and Settings without keyboard, pointer or NVDA input.
+Checks Settings and normal shutdown without keyboard, pointer or NVDA input.
 #>
 [CmdletBinding()]
 param(
@@ -38,20 +38,14 @@ $fixture = $null
 try {
     $fixture = Initialize-ViewerVerifyFixture -FixtureRoot $fixtureRoot -CliExecutable $fixtureExe `
         -Seed 20260922 -AlphaTaskCount 28 -BetaTaskCount 4 -CommandTimeoutSeconds 120
-    $manifest = Get-Content -LiteralPath $fixture.ManifestPath -Raw | ConvertFrom-Json
-    $alpha = $manifest.projects[0]
-    $arguments = @('-NoProfile', '-File', (Join-Path $repository 'viewer/tool/verify-release-uia.ps1'),
-        '-BundleRoot', $bundle, '-FixtureCli', $fixtureExe, '-DataRoot', $fixtureRoot, '-SettingsRoot', $fixture.SettingsRoot,
-        '-ExpectedProjectName', "$($alpha.name) ($($alpha.project_key))",
-        '-ExpectedOpenCount', [string]$fixture.AlphaOpen, '-ExpectedTotalCount', [string]$fixture.AlphaTotal,
-        '-TimeoutSeconds', '45')
-    $result = Invoke-CapturedProcess -FilePath (Get-Command pwsh).Source -Arguments $arguments `
-        -WorkingDirectory $repository -TimeoutSeconds 165
+    $result = Invoke-ViewerUiaCheck -Fixture $fixture -BundleRoot $bundle -FixtureCli $fixtureExe `
+        -ProbeToolPath (Join-Path $repository 'viewer/tool/verify-release-uia.ps1') `
+        -WorkingDirectory $repository -TimeoutSeconds 45
     $null = Write-GateLog -EvidenceRoot $evidence -Name 'release-uia.txt' `
         -Text (Format-GateLog -Command 'verify-release-uia.ps1 (downloaded candidate)' -Result $result)
     if ($result.TimedOut -or $result.ExitCode -ne 0) { throw "Viewer accessibility failed; see $evidence/release-uia.txt" }
     $proof = $result.StdOut | ConvertFrom-Json
-    if (-not $proof.Ok -or -not $proof.SettingsChecks.Ok) { throw 'The viewer or Settings accessibility check failed.' }
+    if (-not (Test-ViewerUiaProof $proof)) { throw 'The viewer failed accessibility or shutdown checks.' }
     if ($proof.CliSha256 -ne $shippedHash -or $proof.FixtureCliSha256 -ne $fixtureHash -or
         $proof.ViewerSha256 -ne (Get-FileSha256 -Path (Join-Path $bundle 'tasks_viewer.exe')) -or
         $proof.AppSha256 -ne (Get-FileSha256 -Path (Join-Path $bundle 'data/app.so'))) {
@@ -60,7 +54,7 @@ try {
     $metadata = Get-Content -LiteralPath (Join-Path $bundle 'bundle-metadata.json') -Raw | ConvertFrom-Json
     $proof | Add-Member -NotePropertyName SourceCommit -NotePropertyValue $metadata.source_commit
     $proof | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'release-uia.json') -Encoding utf8NoBOM
-    Write-Output "Passed: $($proof.NodeCount) native $($proof.AccessibilityBackend) nodes and Settings. Evidence: $evidence"
+    Write-Output "Passed: $($proof.NodeCount) native $($proof.AccessibilityBackend) nodes, Settings and clean shutdown. Evidence: $evidence"
 }
 finally {
     if ($null -ne $fixture) { Close-HostedTestFixture -Fixture $fixture.Authority }

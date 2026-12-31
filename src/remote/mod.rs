@@ -5,6 +5,7 @@ pub mod command;
 pub mod config;
 pub mod credentials;
 pub(crate) mod directory;
+mod doctor;
 pub mod export;
 pub mod https;
 pub mod pending;

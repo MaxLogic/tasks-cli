@@ -1,5 +1,4 @@
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Decorative action glyphs. Labels alone supply accessible button names.
 abstract final class ViewerIcons {

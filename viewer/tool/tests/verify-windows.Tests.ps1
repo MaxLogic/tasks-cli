@@ -181,6 +181,42 @@ Describe 'verify-windows.ps1 packaging hand-off' {
     }
 }
 
+Describe 'packaged viewer shutdown proof' {
+    It 'requires clean exit and the retained announcement on the MSAA path' {
+        $proof = [pscustomobject]@{
+            Ok = $true; SettingsChecks = @{ Ok = $true }; AccessibilityBackend = 'MSAA'
+            Shutdown = @{ ExitCode = 0; HeldAlert = $false }
+        }
+        Test-ViewerUiaProof $proof | Should -BeFalse
+        $proof.Shutdown.HeldAlert = $true
+        Test-ViewerUiaProof $proof | Should -BeTrue
+        $proof.Shutdown.ExitCode = -1073740791
+        Test-ViewerUiaProof $proof | Should -BeFalse
+        $proof.AccessibilityBackend = 'UIA'
+        $proof.Shutdown.HeldAlert = $false
+        Test-ViewerUiaProof $proof | Should -BeFalse
+        $proof.Shutdown.ExitCode = 0
+        Test-ViewerUiaProof $proof | Should -BeTrue
+    }
+
+    It 'uses a silent profile and budgets for a retry, Settings, announcement and close' {
+        $fixture = [pscustomobject]@{
+            Root = $TestDrive; SettingsRoot = $TestDrive; AlphaOpen = 27; AlphaTotal = 28
+            ManifestPath = Join-Path $TestDrive 'fixture.json'
+        }
+        '{"projects":[{"name":"Test","project_key":"ALPHA"}]}' | Set-Content -LiteralPath $fixture.ManifestPath
+        Mock Invoke-CapturedProcess { [pscustomobject]@{ Seconds = $TimeoutSeconds; Args = $Arguments } }
+        $result = Invoke-ViewerUiaCheck -Fixture $fixture -BundleRoot 'test bundle' -FixtureCli 'fixture.exe' `
+            -ProbeToolPath 'probe.ps1' -WorkingDirectory $TestDrive -TimeoutSeconds 45
+        $result.Seconds | Should -Be 255
+        $result.Args | Should -Contain 'Test (ALPHA)'
+        $result.Args | Should -Contain '45'
+        $settings = Get-Content -Raw -LiteralPath (Join-Path $TestDrive 'viewer-settings.json') | ConvertFrom-Json
+        $settings.announcement_mode | Should -BeExactly 'nvdaOnly'
+        $settings.bella_volume_percent | Should -Be 0
+    }
+}
+
 Describe 'verify-windows.ps1 reporter counts' {
     It 'reads the last progress line and requires the success line' {
         $counts = Get-FlutterTestCount -Text @'

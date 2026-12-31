@@ -81,8 +81,21 @@ fn download(
             .and_then(api_output)
             .and_then(|_| Err(AppError::validation("unexpected download response")));
     }
-    let (metadata, bytes) = frame::parse_download(&reply.body, project, task, attachment)?;
-    Ok((metadata, bytes.to_vec()))
+    unpack_download(reply.body, project, task, attachment)
+}
+
+fn unpack_download(
+    mut body: Vec<u8>,
+    project: Uuid,
+    task: u64,
+    attachment: u64,
+) -> Result<(frame::DownloadMetadata, Vec<u8>), AppError> {
+    let (metadata, envelope) = frame::parse_download(&body, project, task, attachment)?;
+    // The verified frame ends with the envelope. Strip the prefix in place
+    // so a large download never needs a second envelope-sized allocation.
+    let prefix = body.len() - envelope.len();
+    body.drain(..prefix);
+    Ok((metadata, body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,6 +667,40 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_reuses_the_reply_buffer_after_validating_the_frame() {
+        let project = Uuid::new_v4();
+        let name = "image.png";
+        let encoded =
+            envelope::encode(&b"\x89PNG\r\n\x1a\nexample"[..], name, &Limits::PRODUCTION).unwrap();
+        let metadata = frame::DownloadMetadata {
+            format: 1,
+            project_id: project,
+            task_id: 7,
+            attachment: AttachmentSummary {
+                id: 2,
+                display_id: "A2".into(),
+                name: name.into(),
+                kind: encoded.kind().as_str().into(),
+                media_type: encoded.media_type().into(),
+                original_size: encoded.original_size(),
+                stored_size: encoded.bytes().len() as u64,
+                sha256: encoded.sha256().into(),
+                added_ms: 1,
+            },
+            context: None,
+        };
+        let body = frame::download(&metadata, encoded.bytes()).unwrap();
+        assert!(unpack_download(body.clone(), project, 7, 3).is_err());
+        assert!(unpack_download(body[..body.len() - 1].to_vec(), project, 7, 2).is_err());
+        let allocation = body.as_ptr();
+        let (parsed, bytes) = unpack_download(body, project, 7, 2).unwrap();
+        assert_eq!(parsed.attachment, metadata.attachment);
+        assert_eq!(bytes, encoded.bytes());
+        assert_eq!(bytes.as_ptr(), allocation);
+    }
+
     #[test]
     fn clipboard_names_use_utc_calendar_dates() {
         assert_eq!(
