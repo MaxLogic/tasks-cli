@@ -259,11 +259,11 @@ Use the committed `viewer/pubspec.lock` and the Rust version in
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving
-rules). Windows 11 is the default baseline. CI selects the reviewed Server 2022
-references with `-GoldenBaseline windows-server-2022` in the verifier and sets
-the zone on its disposable runner. Direct Flutter tests select that baseline
-with `--dart-define=TASKS_VIEWER_GOLDEN_BASELINE=windows-server-2022`.
-Both sets use exact pixel comparison; failures retain image diffs.
+rules). Windows 11 is the default baseline. The Windows Server 2025 viewer
+job sets that zone and selects `-GoldenBaseline windows-11`. For Server 2022,
+use `-GoldenBaseline windows-server-2022` or pass
+`--dart-define=TASKS_VIEWER_GOLDEN_BASELINE=windows-server-2022` directly
+to Flutter. Both sets use exact pixel comparisons and retain failure diffs.
 
 From `viewer/`:
 
@@ -299,8 +299,8 @@ integration suites, then opens the packaged release against a test server
 to check its external Windows UI Automation tree. The UIA gate sends no
 keyboard or pointer input and fails if the native project region or row is
 missing. `-IncludeWindowedIntegration` separately opts into the Flutter
-windowed test build. Hosted Server 2022 builds use `-SkipReleaseUia` and record
-G11 as unavailable because that runtime exposes only a bare `FLUTTERVIEW`.
+windowed test build. The hosted viewer job uses `-SkipReleaseUia` and records
+G11 as unavailable.
 Before publication, run `release/verify-viewer.ps1 -BundleRoot <directory> -FixtureCli <test-hooks-exe>` on
 Windows 11 against the downloaded candidate. See [release maintenance](../release/README.md).
 `measure.ps1` seeds deterministic
