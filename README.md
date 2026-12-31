@@ -188,7 +188,9 @@ a write. The count can change while another command is running.
 DNS, TCP and TLS timings come from a connection that sends no HTTP request.
 The signed check measures one `GET /v1/info` over a new connection, including
 connection setup and the reply. The server records its normal replay nonce.
-No task data is requested. Total time excludes process startup.
+No task data is requested. The timing connection gets up to 250 ms to
+close within its connection deadline. This counts toward total time,
+which excludes process startup.
 
 A failed check exits with code 5. JSON errors on stderr include
 `error.stage`, recovery guidance and the available `data.timings_ms`.

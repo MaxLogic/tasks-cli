@@ -2,9 +2,9 @@
 
 `.github/workflows/release.yml` tests native Windows x64 and Ubuntu 22.04 x64
 CLI builds and builds the Windows viewer. A push to `main`, a pull request or
-a manual run produces workflow artifacts. A `v*` tag additionally publishes
-a draft GitHub Release after all three build jobs pass. Only the publishing job has
-permission to write repository content.
+a manual run produces workflow artifacts. For a `v*` tag, a separate job on
+Ubuntu 26.04 assembles a draft GitHub Release after all three builds pass.
+Only that job has permission to write repository content.
 
 For each release:
 
@@ -50,18 +50,16 @@ its matching CLI. `viewer/tool/package.ps1` checks clip hashes and runs packaged
 startup/argument checks; `verify-windows.ps1` adds signed-client widget and UIA checks.
 CI does not prove audible playback or NVDA speech on a user's machine.
 
-The hosted Server 2022 runtime returns a bare `FLUTTERVIEW` object instead of
-the viewer's native accessibility tree. On 2026-10-06 the same CI-built bundle
-passed on Windows 11 with 70 native nodes and accessible Settings. Hosted runs
-therefore pass `-SkipReleaseUia` and record G11 as unavailable. The default
-local verifier still requires G11. A successful hosted build alone is not
-release acceptance; draft releases await the Windows 11 candidate check.
+The Windows Server 2025 viewer job runs the headless checks and packages
+the viewer. It passes `-SkipReleaseUia` and records G11 as unavailable.
+The default local verifier requires G11. Before publishing, verify the
+downloaded candidate on Windows 11 as described in step 4.
 
-The screenshot fixtures use installed Segoe UI fonts and local timestamps in
-the Warsaw timezone. Windows 11 and Server 2022 have separate reviewed
-references because their label-glyph rendering differs by two pixels per
-fixture. CI selects the Server 2022 baseline, sets the reference zone and
-retains image diffs on failure. Both baselines use exact pixel comparisons.
+The screenshot fixtures use Segoe UI and local timestamps in the Warsaw
+timezone. The viewer job sets that zone and uses the Windows 11 references.
+All 24 images from Server 2025 matched those files byte for byte. The older
+Server 2022 references differ in a few glyph pixels. Both sets use exact
+pixel comparisons. CI retains image diffs on failure.
 
 For local packaging, build into an isolated target, set `TASKS_BUILD_COMMIT`
 to the source commit, and invoke `release/package.py --help`. Do not replace

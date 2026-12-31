@@ -118,7 +118,7 @@ jobs:
 
   viewer:
     name: Windows viewer
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 60
     defaults:
       run:
@@ -151,7 +151,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/verify-cli
-          key: ${{ runner.os }}-viewer-cli-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-viewer-cli-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/release.yml') }}
       - name: Verify and build isolated viewer bundle
         env:
           TASKS_CLI_SENTRY_DSN: ${{ secrets.TASKS_CLI_SENTRY_DSN }}
@@ -160,9 +160,9 @@ jobs:
           # Golden fixtures render local timestamps in the maintainer's Warsaw zone.
           Set-TimeZone -Id 'Central European Standard Time'
           Get-TimeZone
-          # Hosted Server 2022 returns bare FLUTTERVIEW; desktop proof runs on Windows 11 before publication.
+          # Server 2025 matches the Windows 11 golden images. Run UI Automation on the desktop before publication.
           $env:PATH += ";$env:ProgramFiles/Git/usr/bin"
-          python release/with-postgres.py pwsh -NoProfile -File viewer/tool/verify-windows.ps1 -FlutterRoot "$env:RUNNER_TEMP/flutter" -PackageOutputRoot "$env:GITHUB_WORKSPACE/target/public-viewer" -GoldenBaseline windows-server-2022 -SkipReleaseUia -EvidenceRoot "$env:GITHUB_WORKSPACE/viewer/target/evidence/viewer/public-release"
+          python release/with-postgres.py pwsh -NoProfile -File viewer/tool/verify-windows.ps1 -FlutterRoot "$env:RUNNER_TEMP/flutter" -PackageOutputRoot "$env:GITHUB_WORKSPACE/target/public-viewer" -GoldenBaseline windows-11 -SkipReleaseUia -EvidenceRoot "$env:GITHUB_WORKSPACE/viewer/target/evidence/viewer/public-release"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           . ./viewer/tool/tool-paths.ps1
           Assert-ViewerReleaseSource -RepositoryRoot $env:GITHUB_WORKSPACE -Commit $env:GITHUB_SHA
@@ -213,7 +213,7 @@ jobs:
     name: Prepare draft release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [cli, viewer]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:

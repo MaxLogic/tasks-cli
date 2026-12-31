@@ -253,17 +253,17 @@ a refresh.
 
 ## Building and verifying from source
 
-Pinned toolchain: Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64
-(`viewer/pubspec.lock` is committed). The Windows host that produced the
-current evidence also runs Rust 1.100.1.
+CI uses Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64.
+Use the committed `viewer/pubspec.lock` and the Rust version in
+[`rust-toolchain.toml`](../rust-toolchain.toml).
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving
-rules). Windows 11 is the default baseline. CI selects the reviewed Server 2022
-references with `-GoldenBaseline windows-server-2022` in the verifier and sets
-the zone on its disposable runner. Direct Flutter tests select that baseline
-with `--dart-define=TASKS_VIEWER_GOLDEN_BASELINE=windows-server-2022`.
-Both sets use exact pixel comparison; failures retain image diffs.
+rules). Windows 11 is the default baseline. The Windows Server 2025 viewer
+job sets that zone and selects `-GoldenBaseline windows-11`. For Server 2022,
+use `-GoldenBaseline windows-server-2022` or pass
+`--dart-define=TASKS_VIEWER_GOLDEN_BASELINE=windows-server-2022` directly
+to Flutter. Both sets use exact pixel comparisons and retain failure diffs.
 
 From `viewer/`:
 
@@ -299,8 +299,8 @@ integration suites, then opens the packaged release against a test server
 to check its external Windows UI Automation tree. The UIA gate sends no
 keyboard or pointer input and fails if the native project region or row is
 missing. `-IncludeWindowedIntegration` separately opts into the Flutter
-windowed test build. Hosted Server 2022 builds use `-SkipReleaseUia` and record
-G11 as unavailable because that runtime exposes only a bare `FLUTTERVIEW`.
+windowed test build. The hosted viewer job uses `-SkipReleaseUia` and records
+G11 as unavailable.
 Before publication, run `release/verify-viewer.ps1 -BundleRoot <directory> -FixtureCli <test-hooks-exe>` on
 Windows 11 against the downloaded candidate. See [release maintenance](../release/README.md).
 `measure.ps1` seeds deterministic
