@@ -17,7 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::time::timeout_at;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout_at,
+};
 use tower::ServiceExt;
 
 #[derive(Default)]
@@ -147,7 +150,8 @@ impl Report {
             let start = Instant::now();
             let handshake = timeout_at(deadline, tls.connect(name, socket)).await;
             self.record("tls", start);
-            handshake.map_err(|_| "tls")?.map_err(|_| "tls")?;
+            let probe = handshake.map_err(|_| "tls")?.map_err(|_| "tls")?;
+            finish_probe(probe, deadline).await;
             Ok(())
         });
         // A timed-out OS hostname lookup cannot be interrupted. It has no
@@ -196,6 +200,22 @@ impl Report {
         }
         lines.join("\n")
     }
+}
+
+// Dropping the socket while a proxy sends TLS 1.3 tickets can reset
+// the connection on Windows. Send close_notify and allow the peer to
+// finish. No application data is expected. Cleanup is best effort and
+// must not turn a verified handshake into a failed diagnosis.
+async fn finish_probe(
+    mut probe: impl AsyncRead + AsyncWrite + Unpin,
+    deadline: tokio::time::Instant,
+) {
+    let close = async {
+        probe.shutdown().await?;
+        probe.read(&mut [0]).await
+    };
+    let grace = tokio::time::Instant::now() + Duration::from_millis(250);
+    let _ = timeout_at(deadline.min(grace), close).await;
 }
 
 fn tls_config(ca: Option<&Path>) -> Result<rustls::ClientConfig, ()> {
@@ -296,6 +316,15 @@ pub(super) fn run(root: &Path, format: OutputFormat) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probe_cleanup_does_not_wait_the_full_connect_timeout_for_a_silent_peer() {
+        let (probe, _silent_peer) = tokio::io::duplex(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout(Duration::from_secs(3), finish_probe(probe, deadline))
+            .await
+            .expect("a peer that never replies to shutdown must not stall doctor");
+    }
 
     #[tokio::test]
     async fn empty_or_failed_lookup_reports_dns_without_querying_an_external_resolver() {
