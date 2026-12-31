@@ -157,11 +157,8 @@ class _StatusBarState extends State<StatusBar> {
                     focused: node.hasPrimaryFocus,
                     onFocus: node.requestFocus,
                     liveRegion: isLive,
-                    label: label.isEmpty
-                        ? 'Status'
-                        : node.hasPrimaryFocus
-                        ? 'Status. $label'
-                        : label,
+                    // NVDA reads a changed name again as focus leaves Status.
+                    label: label.isEmpty ? 'Status' : 'Status. $label',
                     excludeSemantics: true,
                     child: text,
                   );

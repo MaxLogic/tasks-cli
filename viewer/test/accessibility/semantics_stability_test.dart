@@ -45,6 +45,7 @@ void main() {
       final id = tester.getSemantics(status).id;
       tester.takeAnnouncements();
       const result = 'Detached birch.txt';
+      const name = 'Status. $result';
       for (var i = 0; i < 2; i++) {
         viewer.announcements.announceStatus(result, dynamic: true);
         await tester.pump();
@@ -52,6 +53,8 @@ void main() {
           tester.takeAnnouncements().map((a) => a.message),
           mode == AnnouncementMode.off ? <String>[] : [result],
         );
+        expect(find.text(result), findsOneWidget);
+        final before = tester.getSemantics(status).label;
         await pressKey(tester, LogicalKeyboardKey.f6);
         expect(viewer.shell.activeRegion, ViewerRegion.status);
         final focused = tester.getSemantics(status);
@@ -60,15 +63,25 @@ void main() {
           focused.getSemanticsData().flagsCollection.isFocused,
           Tristate.isTrue,
         );
-        expect(focused.label, 'Status. $result');
+        expect(focused.label, name);
         expect(
           focused.getSemanticsData().flagsCollection.isLiveRegion,
           isFalse,
         );
         await pressShift(tester, LogicalKeyboardKey.f6);
         expect(viewer.shell.activeRegion, ViewerRegion.details);
-        expect(tester.getSemantics(status).id, id);
-        expect(tester.getSemantics(status).label, result);
+        final unfocused = tester.getSemantics(status);
+        expect(unfocused.id, id);
+        expect(
+          unfocused.getSemanticsData().flagsCollection.isFocused,
+          Tristate.isFalse,
+        );
+        expect(
+          unfocused.label,
+          name,
+          reason: 'NVDA reads a changed name again as focus leaves Status',
+        );
+        expect(before, name);
         expect(tester.takeAnnouncements(), isEmpty);
       }
     });
@@ -109,7 +122,7 @@ void main() {
         button.getSemanticsData().flagsCollection.isFocused,
         Tristate.isTrue,
       );
-      expect(tester.getSemantics(text).label, 'Could not save');
+      expect(tester.getSemantics(text).label, 'Status. Could not save');
       expect(region.hasPrimaryFocus, isFalse);
     }
   });
@@ -141,7 +154,7 @@ void main() {
         find.byKey(const ValueKey<String>('status-bar-text')),
       );
       final initialId = idleNode.id;
-      expect(idleNode.label, 'Idle status');
+      expect(idleNode.label, 'Status. Idle status');
       expect(idleNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
 
       announcements.setMode(AnnouncementMode.nvdaOnly);
@@ -155,7 +168,7 @@ void main() {
         initialId,
         reason: 'live-region toggle must update in place without reparenting',
       );
-      expect(liveNode.label, 'Clipboard enriched.');
+      expect(liveNode.label, 'Status. Clipboard enriched.');
       expect(liveNode.getSemanticsData().flagsCollection.isLiveRegion, isTrue);
 
       announcements.setMode(AnnouncementMode.off);
@@ -165,7 +178,7 @@ void main() {
         find.byKey(const ValueKey<String>('status-bar-text')),
       );
       expect(quietNode.id, initialId);
-      expect(quietNode.label, 'Back to quiet status');
+      expect(quietNode.label, 'Status. Back to quiet status');
       expect(
         quietNode.getSemanticsData().flagsCollection.isLiveRegion,
         isFalse,
