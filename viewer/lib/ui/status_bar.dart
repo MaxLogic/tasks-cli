@@ -4,13 +4,15 @@
 /// (viewer/spec.md section 9.1). The full text always stays readable.
 library;
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'viewer_icons.dart';
-
-import 'package:flutter/semantics.dart';
-
 import '../controllers/announcement_controller.dart';
+import 'viewer_icons.dart';
 
 /// Focusable, readable status area with an optional single live region.
 class StatusBar extends StatefulWidget {
@@ -37,15 +39,14 @@ class StatusBar extends StatefulWidget {
 }
 
 class _StatusBarState extends State<StatusBar> {
+  static const _windows = MethodChannel('tasks_viewer/announcements');
   String _liveText = '';
   String _lastLiveSource = '';
   int _lastRevision = -1;
   bool _flip = false;
 
-  /// Windows answers the engine `announce` channel, so dynamic status goes
-  /// through it. The live region stays the fallback for platforms where
-  /// announcements are unsupported or discouraged (dart:ui
-  /// `AccessibilityFeatures.supportsAnnounce`).
+  /// The live region is the fallback where explicit announcements are
+  /// unsupported or discouraged.
   bool _supportsAnnounce = false;
 
   @override
@@ -90,15 +91,34 @@ class _StatusBarState extends State<StatusBar> {
       }
       _lastLiveSource = text;
       if (_supportsAnnounce && text.isNotEmpty) {
-        SemanticsService.sendAnnouncement(
-          View.of(context),
-          text,
-          Directionality.maybeOf(context) ?? TextDirection.ltr,
-        );
+        if (widget.controller.liveRegionIsProgress &&
+            defaultTargetPlatform == TargetPlatform.windows) {
+          unawaited(_announceWindowsProgress(text));
+        } else {
+          SemanticsService.sendAnnouncement(
+            View.of(context),
+            text,
+            Directionality.maybeOf(context) ?? TextDirection.ltr,
+          );
+        }
       }
     }
     if (mounted) {
       setState(() {});
+    }
+  }
+
+  // Flutter on Windows reuses a single mutable MSAA alert. A slow reader
+  // could resolve both progress and completion to the final text. UIA
+  // notifications carry the progress string with the event instead.
+  Future<void> _announceWindowsProgress(String text) async {
+    try {
+      await _windows.invokeMethod<void>('progress', text);
+    } on PlatformException catch (error) {
+      debugPrint('Windows progress notification failed (${error.code}).');
+    } on MissingPluginException {
+      // Keep the text readable. Replaying into MSAA could duplicate a result.
+      debugPrint('Windows progress notifications unavailable.');
     }
   }
 
@@ -116,6 +136,7 @@ class _StatusBarState extends State<StatusBar> {
     );
     return Focus(
       focusNode: widget.focusNode,
+      includeSemantics: false,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
@@ -125,13 +146,26 @@ class _StatusBarState extends State<StatusBar> {
               // Keep one permanent Semantics node mounted across live/non-live
               // transitions so Windows AccessibilityBridge never reparents the
               // status text (upstream Flutter #175041).
-              child: Semantics(
-                key: const ValueKey<String>('status-bar-text'),
-                container: true,
-                liveRegion: isLive,
-                label: isLive ? _liveText : statusText,
-                excludeSemantics: true,
-                child: text,
+              child: Builder(
+                builder: (context) {
+                  final node = Focus.of(context);
+                  final label = isLive ? _liveText : statusText;
+                  return Semantics(
+                    key: const ValueKey<String>('status-bar-text'),
+                    container: true,
+                    focusable: node.canRequestFocus,
+                    focused: node.hasPrimaryFocus,
+                    onFocus: node.requestFocus,
+                    liveRegion: isLive,
+                    label: label.isEmpty
+                        ? 'Status'
+                        : node.hasPrimaryFocus
+                        ? 'Status. $label'
+                        : label,
+                    excludeSemantics: true,
+                    child: text,
+                  );
+                },
               ),
             ),
             if (controller.audioWarnings.isNotEmpty)

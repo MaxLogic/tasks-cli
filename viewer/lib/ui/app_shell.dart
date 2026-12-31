@@ -202,7 +202,7 @@ abstract class ViewerShellApi {
 
   void announce(String text, {String? clipId, bool dynamic = false});
 
-  void announceProgress(String text, {String? clipId});
+  void announceProgress(String text, {String? clipId, bool immediate = false});
 
   /// Opens the searchable keyboard help.
   Future<void> openHelp();
@@ -513,8 +513,12 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
   }
 
   @override
-  void announceProgress(String text, {String? clipId}) {
-    widget.announcements.announceProgress(text, clipId: clipId);
+  void announceProgress(String text, {String? clipId, bool immediate = false}) {
+    widget.announcements.announceProgress(
+      text,
+      clipId: clipId,
+      immediate: immediate,
+    );
   }
 
   @override

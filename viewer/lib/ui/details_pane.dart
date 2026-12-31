@@ -185,6 +185,8 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
           }
         },
         announce: (text) => widget.api.announce(text, dynamic: true),
+        announceProgress: (text) =>
+            widget.api.announceProgress(text, immediate: true),
       );
     }
     _attachments!.task = detail;

@@ -76,7 +76,8 @@ void main() {
       );
       expect(find.byType(AttachmentPreviewDialog), findsOneWidget);
       expect(state.item?.displayId, 'A12');
-      expect(rig.announcements.last, 'Opened run.log');
+      expect(rig.progress, ['Opening run.log...']);
+      expect(rig.announcements, ['Opened run.log']);
       expect(
         rig.launcher.launches.where((call) => call.arguments.contains('get')),
         hasLength(1),

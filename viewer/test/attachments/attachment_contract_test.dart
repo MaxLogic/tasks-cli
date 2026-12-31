@@ -119,12 +119,14 @@ class Rig {
         refreshes++;
       },
       announce: announcements.add,
+      announceProgress: progress.add,
     );
   }
   final Directory root;
   final launcher = transport.ScriptedLauncher();
   final dialogs = Dialogs();
   final announcements = <String>[];
+  final progress = <String>[];
   late ViewerCliClient client;
   late AttachmentController controller;
   int refreshes = 0;
@@ -486,8 +488,15 @@ void main() {
     final pasting = rig.controller.paste((_) async => false);
     await Future<void>.delayed(Duration.zero);
     expect(rig.controller.disabledReason, 'Reading clipboard...');
+    await rig.controller.materialize(task().attachments.single);
+    final notices = rig.progress.toList();
+    final outcomes = rig.announcements.toList();
     rig.launcher.launches.last.handle.finishWithoutResponse();
     await pasting;
+    expect(notices, [
+      'An attachment operation is in progress. Reading clipboard...',
+    ]);
+    expect(outcomes, isEmpty);
   });
   test(
     'display splitting prefers nearby spaces commas and preserves Unicode',
@@ -751,6 +760,8 @@ void main() {
       await rig.probe();
       await rig.controller.detach(task().attachments.single, () async => false);
       expect(rig.launcher.launches.length, 1);
+      expect(rig.progress, isEmpty);
+      expect(rig.announcements, isEmpty);
       rig.mutation('attachment_detach');
       await rig.controller.detach(task().attachments.single, () async => true);
       expect(rig.acknowledgedCommand, [
@@ -761,7 +772,8 @@ void main() {
         '--expect-version',
         '7',
       ]);
-      expect(rig.announcements.last, 'Detached run.log');
+      expect(rig.progress, isEmpty);
+      expect(rig.announcements, ['Detached run.log']);
     },
   );
   testWidgets('detach default focus is Cancel and Enter cancels', (
@@ -817,7 +829,8 @@ void main() {
       rig.dialogs.out!,
       '--overwrite',
     ]);
-    expect(rig.announcements.last, 'Saved run.log');
+    expect(rig.progress, ['Saving run.log...']);
+    expect(rig.announcements, ['Saved run.log']);
   });
   test('editing disables dialog clipboard detach preview and save', () async {
     await rig.probe();
@@ -1248,6 +1261,19 @@ void main() {
 
   for (final stage in ['write', 'fallback', 'refresh']) {
     testWidgets('keyboard detach respects F2 during $stage', (tester) async {
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(supportsAnnounce: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      const channel = MethodChannel('tasks_viewer/announcements');
+      final progress = <(String, Object?)>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        progress.add((call.method, call.arguments));
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final (:launcher, :backend, :model, :controller) = await openAttachments(
         tester,
         fileCount: 2,
@@ -1283,6 +1309,7 @@ void main() {
           backend.releaseTaskRead = release;
       }
       final calls = launcher.calls.length;
+      tester.takeAnnouncements();
       await support.pressKey(tester, LogicalKeyboardKey.delete);
       await support.pressAlt(tester, LogicalKeyboardKey.keyD);
       expect(started.isCompleted, isTrue);
@@ -1295,10 +1322,22 @@ void main() {
       await support.pressKey(tester, LogicalKeyboardKey.f2);
       final tasks = panel.widget.api!.handlesFor(ViewerRegion.tasks).list;
       expect(tasks.hasListFocus, isTrue);
+      await tester.pump(const Duration(milliseconds: 510));
+      expect(controller.notice, 'Detaching...');
+      final beforeRelease = tester.takeAnnouncements();
       release.complete();
       await tester.pumpAndSettle();
       expect(controller.busy, isFalse);
       expect(controller.notice, 'Detached second.log');
+      expect(progress, [('progress', 'Detaching...')]);
+      expect(
+        beforeRelease,
+        isEmpty,
+        reason: 'progress must not reuse the result alert',
+      );
+      expect(tester.takeAnnouncements().map((a) => a.message), [
+        'Detached second.log',
+      ]);
       expect(tasks.hasListFocus, isTrue);
       expect(panel.item?.name, 'run.log');
       expect(panel.list.selectedIndices, {0});
@@ -1314,7 +1353,7 @@ void main() {
       expect(model.tasks!.selectedTaskId, 246);
       expect(model.tasks!.pageFailure, isNull);
       await tester.pumpWidget(const SizedBox());
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
   testWidgets('button detach returns to the survivor from Tasks focus', (

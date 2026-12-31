@@ -21,6 +21,7 @@ class AttachmentController extends ChangeNotifier {
     required this.task,
     required this.refresh,
     required this.announce,
+    this.announceProgress,
     this.dialogs = const SystemAttachmentFileDialogs(),
     this.isCurrent,
     this.applyWrite,
@@ -36,6 +37,7 @@ class AttachmentController extends ChangeNotifier {
   )?
   applyWrite;
   final void Function(String) announce;
+  final void Function(String)? announceProgress;
   final AttachmentFileDialogs dialogs;
   final bool Function()? isCurrent;
   bool get current => !_disposed && (isCurrent?.call() ?? true);
@@ -89,10 +91,12 @@ class AttachmentController extends ChangeNotifier {
       : null;
   bool _checkEnabled() {
     if (enabled) return true;
+    final inProgress = busy && !editing && current;
     _say(
-      busy && !editing && current
+      inProgress
           ? 'An attachment operation is in progress. $_busyMessage'
           : disabledReason ?? 'Attachments are unavailable',
+      progress: inProgress,
     );
     return false;
   }
@@ -102,10 +106,13 @@ class AttachmentController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void _say(String value) {
+  void _say(String value, {bool progress = false}) {
     notice = value;
     noticeAnnounced = current;
-    if (noticeAnnounced) announce(value);
+    if (noticeAnnounced) {
+      final send = progress ? announceProgress ?? announce : announce;
+      send(value);
+    }
     _notify();
   }
 
@@ -132,7 +139,7 @@ class AttachmentController extends ChangeNotifier {
     _notify();
     final slow = Timer(
       const Duration(milliseconds: 500),
-      () => _say(command.first == 'detach' ? 'Detaching...' : 'Attaching...'),
+      () => _say(_busyMessage, progress: true),
     );
     try {
       final base = task;
@@ -388,7 +395,7 @@ class AttachmentController extends ChangeNotifier {
     _busyMessage = out == null
         ? 'Opening ${item.name}...'
         : 'Saving ${item.name}...';
-    _say(_busyMessage);
+    _say(_busyMessage, progress: true);
     try {
       final result = await client.attachmentCommand(projectId, [
         'get',

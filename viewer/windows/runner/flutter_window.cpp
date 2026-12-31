@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "progress_channel.h"
 
 namespace {
 
@@ -85,6 +86,8 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   const HWND view = flutter_controller_->view()->GetNativeWindow();
   SetChildContent(view);
+  progress_ = std::make_unique<ProgressChannel>(
+      flutter_controller_->engine()->messenger(), GetHandle());
   alert.view = view;
   alert.hook = SetWinEventHook(
       EVENT_SYSTEM_ALERT, EVENT_SYSTEM_ALERT, nullptr, RememberAlert,
@@ -107,6 +110,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    progress_.reset();
     DisconnectAlert();
     flutter_controller_ = nullptr;
   }
