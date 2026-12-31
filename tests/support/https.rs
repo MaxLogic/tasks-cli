@@ -89,6 +89,7 @@ pub struct TlsFixture {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    clean_probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl TlsFixture {
@@ -130,6 +131,8 @@ impl TlsFixture {
         let requests = Arc::new(AtomicUsize::new(0));
         let worker_stop = stop.clone();
         let worker_requests = requests.clone();
+        let clean_probes = Arc::new(AtomicUsize::new(0));
+        let worker_clean_probes = clean_probes.clone();
         let writers = match &reply {
             Reply::SimultaneousWrites { writers, .. } => *writers,
             _ => 1,
@@ -160,6 +163,12 @@ impl TlsFixture {
                 while request.len() < 16384 && !request.ends_with(b"\r\n\r\n") {
                     match stream.read(&mut byte) {
                         Ok(1) => request.push(byte[0]),
+                        // rustls reports EOF after a peer close_notify. A dropped
+                        // socket or a failed handshake is not a clean TLS probe.
+                        Ok(0) if request.is_empty() && !stream.conn.is_handshaking() => {
+                            worker_clean_probes.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
                         _ => break,
                     }
                 }
@@ -324,6 +333,7 @@ impl TlsFixture {
             port,
             stop,
             requests,
+            clean_probes,
             worker: Some(worker),
         }
     }
@@ -340,6 +350,9 @@ impl TlsFixture {
             private_ca: Some(self.ca.clone()),
             ..Default::default()
         }
+    }
+    pub fn clean_probes(&self) -> usize {
+        self.clean_probes.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)

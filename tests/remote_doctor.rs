@@ -73,6 +73,7 @@ fn signed_info_counts_pending_without_replaying_or_changing_client_state() {
     };
     let prior = counts();
     let before = f.gateway.requests();
+    let probes = f.gateway.clean_probes();
     let reply = ok(run(root, ARGS));
     let data = &reply["data"];
     assert_eq!(reply["schema_version"], 1);
@@ -124,6 +125,11 @@ fn signed_info_counts_pending_without_replaying_or_changing_client_state() {
         assert!(!text.contains(&secret) && !reply.to_string().contains(&secret));
     }
     assert_eq!(f.gateway.requests() - before, 2);
+    assert_eq!(
+        f.gateway.clean_probes() - probes,
+        2,
+        "TLS probes closed cleanly"
+    );
     let after = counts();
     assert_eq!(after.get::<_, i64>(0), prior.get::<_, i64>(0) + 2);
     for i in [1, 2] {
