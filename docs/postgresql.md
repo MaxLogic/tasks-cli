@@ -186,5 +186,11 @@ on loopback, checks responses and receipt counts, then starts seven list
 requests alongside a 19 MiB download and again alongside a page of 100
 revisions with 1 MiB bodies. Compare the same host, PostgreSQL settings and
 storage across several runs. Report migration time separately from startup.
+
+To check how much memory the server retains after repeated transfers, append
+`-- --repeat-downloads` to the benchmark command. This runs 100 downloads
+and 700 overlapping lists. Compare `RssAnon` in the `after` and `download`
+lines on Linux. It includes process memory outside the Rust heap.
+
 The [viewer measurements](../viewer/tool/measure.ps1) include CLI startup
 and larger catalogues.

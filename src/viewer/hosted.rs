@@ -470,6 +470,7 @@ impl Direction {
 }
 
 struct ProjectQuery {
+    locate_id: Option<String>,
     query: String,
     state: ProjectState,
     sort: ProjectSort,
@@ -513,6 +514,7 @@ fn project_request(value: Value) -> Result<ProjectQuery, AppError> {
         &[
             "query",
             "state",
+            "locate_id",
             "sort",
             "direction",
             "offset",
@@ -521,6 +523,13 @@ fn project_request(value: Value) -> Result<ProjectQuery, AppError> {
         ],
     )?;
     Ok(ProjectQuery {
+        locate_id: optional_string(&map, "locate_id")?
+            .map(|id| {
+                Uuid::parse_str(&id)
+                    .map(|uuid| uuid.to_string())
+                    .map_err(|_| AppError::Usage("'locate_id' must be a project UUID".into()))
+            })
+            .transpose()?,
         query: optional_string(&map, "query")?
             .unwrap_or_default()
             .trim()
@@ -645,19 +654,34 @@ fn finish_server_projects(
         .collect::<Vec<_>>();
     sort_projects(&mut filtered, &query);
     let total_count = filtered.len() as u64;
+    let location = query.locate_id.as_ref().map(|id| SelectionLocation {
+        id: id.clone(),
+        index: filtered
+            .iter()
+            .position(|row| row.project_id == *id)
+            .map(|i| i as u64),
+    });
+    let offset = location.as_ref().map_or(query.offset, |target| {
+        target
+            .index
+            .unwrap_or(query.offset.min(total_count.saturating_sub(1)))
+            / query.limit
+            * query.limit
+    });
     let items = filtered
         .into_iter()
-        .skip(query.offset as usize)
+        .skip(offset as usize)
         .take(query.limit as usize)
         .map(ProjectItem::from)
         .collect::<Vec<_>>();
-    let has_more = query.offset.saturating_add(items.len() as u64) < total_count;
-    let next_offset = has_more.then_some(query.offset + items.len() as u64);
+    let has_more = offset.saturating_add(items.len() as u64) < total_count;
+    let next_offset = has_more.then_some(offset + items.len() as u64);
     Ok(ViewerProjectsPayload {
         protocol_version: PROTOCOL_VERSION,
+        location,
         items,
         total_count,
-        offset: query.offset,
+        offset,
         limit: query.limit,
         has_more,
         next_offset,
@@ -915,6 +939,7 @@ impl TaskSort {
 }
 
 pub(crate) struct TaskQuery {
+    pub(crate) locate_id: Option<u64>,
     pub(crate) query: String,
     pub(crate) scope: Scope,
     pub(crate) statuses: Vec<TaskStatus>,
@@ -935,6 +960,7 @@ pub(crate) fn task_request(value: Value) -> Result<TaskQuery, AppError> {
         &[
             "query",
             "scope",
+            "locate_id",
             "statuses",
             "priorities",
             "labels",
@@ -958,6 +984,17 @@ pub(crate) fn task_request(value: Value) -> Result<TaskQuery, AppError> {
     priorities.sort_by_key(|priority| priority_rank(*priority));
     priorities.dedup();
     Ok(TaskQuery {
+        locate_id: optional_u64(&map, "locate_id")?
+            .map(|id| {
+                if id == 0 || id > i64::MAX as u64 {
+                    Err(AppError::Usage(
+                        "'locate_id' must be a positive signed 64-bit task number".into(),
+                    ))
+                } else {
+                    Ok(id)
+                }
+            })
+            .transpose()?,
         query: optional_string(&map, "query")?
             .unwrap_or_default()
             .trim()

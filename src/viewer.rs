@@ -40,6 +40,7 @@ const EDITABLE_FIELD_NAMES: [&str; 6] = ["title", "body", "status", "priority", 
 #[derive(Debug, Serialize)]
 pub struct ViewerInfoPayload {
     pub protocol_version: u8,
+    pub selection_lookup: bool,
     pub operations: Vec<&'static str>,
     pub statuses: Vec<&'static str>,
     pub priorities: Vec<&'static str>,
@@ -98,9 +99,18 @@ pub struct DepsLimit {
     pub max_count: usize,
 }
 
+/// A null index proves absence within this filtered snapshot.
+#[derive(Debug, Serialize)]
+pub struct SelectionLocation<K> {
+    pub id: K,
+    pub index: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ViewerProjectsPayload {
     pub protocol_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<SelectionLocation<String>>,
     pub items: Vec<ProjectItem>,
     pub total_count: u64,
     pub offset: u64,
@@ -150,6 +160,8 @@ pub struct ProjectStats {
 #[derive(Debug, Serialize)]
 pub struct ViewerTasksPayload {
     pub protocol_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<SelectionLocation<u64>>,
     pub project_key: Option<String>,
     pub items: Vec<TaskItem>,
     pub total_count: u64,
@@ -219,6 +231,7 @@ pub fn info() -> ViewerInfoPayload {
     let operations = OPERATIONS.to_vec();
     ViewerInfoPayload {
         protocol_version: PROTOCOL_VERSION,
+        selection_lookup: true,
         operations,
         statuses: STATUS_VALUES.to_vec(),
         priorities: PRIORITY_VALUES.to_vec(),

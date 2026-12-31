@@ -1,7 +1,7 @@
 //! Ranked queries are composed only from quoted dictionary output. The user's
 //! string is a bound value, never SQL or tsquery syntax.
 use super::{
-    reads::{integer, summary, SUBSTRING, SUMMARY},
+    reads::{integer, substring, summary, SUMMARY},
     Result,
 };
 use crate::{output::CommandPayload, server::postgres::validation::validate_limit, AppError};
@@ -107,17 +107,19 @@ impl Search {
                     "tasks search: the search text is empty; pass a non-empty search argument",
                 ));
             }
+            let needle = self.text.to_ascii_lowercase().into_bytes();
             let sql = format!(
                 "SELECT {SUMMARY} FROM tasks t WHERE t.project_id=$1 AND t.id>$3
                  AND ($4 IS NULL OR EXISTS (SELECT FROM task_labels l
                    WHERE l.project_id=$1 AND l.task_id=t.id AND l.label=$4))
-                 AND {SUBSTRING} ORDER BY t.id LIMIT $5"
+                 AND {literal} ORDER BY t.id LIMIT $5",
+                literal = substring(&needle),
             );
             db.query_typed(
                 &sql,
                 &[
                     (&pid, Type::TEXT),
-                    (&self.text.to_ascii_lowercase().into_bytes(), Type::BYTEA),
+                    (&needle, Type::BYTEA),
                     (&integer(self.after.unwrap_or(0))?, Type::INT8),
                     (&label, Type::TEXT),
                     (&fetch, Type::INT8),

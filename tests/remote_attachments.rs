@@ -687,10 +687,13 @@ impl Server {
             request.body(body.to_vec())
         };
         let response = request.send().unwrap();
-        (
-            response.status().as_u16(),
-            response.bytes().unwrap().to_vec(),
-        )
+        let status = response.status().as_u16();
+        let length = response.content_length();
+        let bytes = response.bytes().unwrap().to_vec();
+        if empty_download && status == 200 {
+            assert_eq!(length, Some(bytes.len() as u64), "full download frame");
+        }
+        (status, bytes)
     }
     fn decodes(&self) -> usize {
         fs::read_to_string(self.root.path().join("decode.log"))

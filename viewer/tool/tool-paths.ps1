@@ -1,5 +1,32 @@
 #requires -Version 7.0
-# Shared path checks for lane-owned tooling outputs. No writes on import.
+# Shared source and output checks. No writes on import.
+
+function Get-SourceIdentity {
+    param([Parameter(Mandatory)][string]$RepositoryRoot)
+
+    $commit = & git -C $RepositoryRoot rev-parse --verify HEAD 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) {
+        throw 'Cannot resolve the current source commit. Packaging requires a Git checkout.'
+    }
+    $status = & git -C $RepositoryRoot status --porcelain=v1 --untracked-files=all --ignore-submodules=none 2>$null
+    if ($LASTEXITCODE -ne 0) { throw 'Git could not check the source tree for changes.' }
+    $text = $status -join [Environment]::NewLine
+    return [pscustomobject]@{
+        Commit = $commit
+        Dirty  = -not [string]::IsNullOrWhiteSpace($text)
+        Status = $text
+    }
+}
+
+function Assert-ViewerReleaseSource {
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$Commit
+    )
+    $source = Get-SourceIdentity -RepositoryRoot $RepositoryRoot
+    if ($source.Commit -ne $Commit) { throw 'Viewer checkout differs from the requested release commit.' }
+    if ($source.Dirty) { throw 'Refusing a dirty viewer release. Inspect git status --porcelain --untracked-files=all.' }
+}
 
 function Assert-ToolOutputPath {
     param([Parameter(Mandatory)][string]$Path)

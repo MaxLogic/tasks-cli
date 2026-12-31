@@ -54,12 +54,18 @@ impl Drop for HttpBackend {
 pub enum Reply {
     Ok,
     JsonRoutes(Vec<(String, serde_json::Value)>),
+    GatewayError(u16, String),
     Redirect(String),
     Large,
     LargeStream,
     Stall,
     Authenticate(Box<tasks_cli::server::OwnedServer>),
     Proxy(std::net::SocketAddr),
+    // Hold each signed mutation until the other writers have reached the proxy.
+    SimultaneousWrites {
+        address: std::net::SocketAddr,
+        writers: usize,
+    },
     // HTTP intermediaries may omit Content-Length on an empty GET. Preserve
     // every other header and byte so this exercises the signed wire profile.
     ProxyWithoutEmptyGetLength(std::net::SocketAddr),
@@ -83,6 +89,7 @@ pub struct TlsFixture {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    clean_probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl TlsFixture {
@@ -124,7 +131,15 @@ impl TlsFixture {
         let requests = Arc::new(AtomicUsize::new(0));
         let worker_stop = stop.clone();
         let worker_requests = requests.clone();
-        let worker = std::thread::spawn(move || {
+        let clean_probes = Arc::new(AtomicUsize::new(0));
+        let worker_clean_probes = clean_probes.clone();
+        let writers = match &reply {
+            Reply::SimultaneousWrites { writers, .. } => *writers,
+            _ => 1,
+        };
+        let arrived = std::sync::Mutex::new(0);
+        let release = std::sync::Condvar::new();
+        let serve = move |reply: Reply| {
             use std::io::{Read, Write};
             while !worker_stop.load(Ordering::SeqCst) {
                 let (stream, _) = match listener.accept() {
@@ -148,6 +163,12 @@ impl TlsFixture {
                 while request.len() < 16384 && !request.ends_with(b"\r\n\r\n") {
                     match stream.read(&mut byte) {
                         Ok(1) => request.push(byte[0]),
+                        // rustls reports EOF after a peer close_notify. A dropped
+                        // socket or a failed handshake is not a clean TLS probe.
+                        Ok(0) if request.is_empty() && !stream.conn.is_handshaking() => {
+                            worker_clean_probes.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
                         _ => break,
                     }
                 }
@@ -176,6 +197,15 @@ impl TlsFixture {
                 assert!(length <= 52 * 1024 * 1024);
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
+                if writers > 1 && tasks_cli::remote::signing::is_mutation(&method, &uri) {
+                    let mut count = arrived.lock().unwrap();
+                    *count += 1;
+                    release.notify_all();
+                    let (count, _) = release
+                        .wait_timeout_while(count, FIXTURE_IO_TIMEOUT, |n| *n < writers)
+                        .unwrap();
+                    assert_eq!(*count, writers, "expected simultaneous signed writes");
+                }
                 match &reply {
                     Reply::JsonRoutes(routes) => {
                         let value = &routes.iter().find(|(path, _)| *path == first[1]).unwrap().1;
@@ -262,6 +292,9 @@ impl TlsFixture {
                             .unwrap();
                         }
                     }
+                    Reply::GatewayError(status, body) => {
+                        write!(stream, "HTTP/1.1 {status} Gateway error\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    }
                     Reply::Redirect(location) => {
                         write!(stream,"HTTP/1.1 302 Found\r\nLocation: {location}/v1/info\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
@@ -285,6 +318,14 @@ impl TlsFixture {
                 }
                 let _ = stream.flush();
             }
+        };
+        let worker = std::thread::spawn(move || match reply {
+            Reply::SimultaneousWrites { address, writers } => std::thread::scope(|scope| {
+                for _ in 0..writers {
+                    scope.spawn(|| serve(Reply::Proxy(address)));
+                }
+            }),
+            other => serve(other),
         });
         Self {
             _root: root,
@@ -292,6 +333,7 @@ impl TlsFixture {
             port,
             stop,
             requests,
+            clean_probes,
             worker: Some(worker),
         }
     }
@@ -308,6 +350,9 @@ impl TlsFixture {
             private_ca: Some(self.ca.clone()),
             ..Default::default()
         }
+    }
+    pub fn clean_probes(&self) -> usize {
+        self.clean_probes.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)

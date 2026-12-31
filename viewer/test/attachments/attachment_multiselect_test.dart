@@ -3,14 +3,14 @@ import 'dart:io';
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/gestures.dart';
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/ui/accessible_virtual_list.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
 
+import '../support/viewer_test_support.dart' show visualTooltip;
 import 'attachment_contract_test.dart' as att;
 
 Future<void> modified(
@@ -100,6 +100,42 @@ void main() {
           Tristate.isTrue)
         i,
   };
+
+  void expectInlineNotice(WidgetTester tester, String notice) {
+    final result = tester.getSemantics(find.text(notice)).getSemanticsData();
+    expect(result.label, notice);
+    expect(result.flagsCollection.isLiveRegion, isFalse);
+    final list = tester.getSemantics(find.byType(AccessibleVirtualList));
+    expect(list.label, contains('Delete detaches the selected attachments'));
+    for (var node = list.parent; node != null; node = node.parent) {
+      expect(node.label, isNot(contains(notice)));
+      expect(node.tooltip, isNot(contains('Detach selected attachments')));
+    }
+  }
+
+  selectionTest(
+    'inline outcomes and the Detach tooltip do not name the attachment list',
+    (tester) async {
+      const notice = 'Opened file-0.log';
+      rig.controller.notice = notice;
+      await mount(tester);
+      panel.focusList();
+      await tester.pumpAndSettle();
+      expectInlineNotice(tester, notice);
+      final button = tester
+          .getSemantics(find.widgetWithText(TextButton, 'Detach (Alt+X)'))
+          .getSemanticsData();
+      expect(button.label, 'Detach (Alt+X)');
+      expect(button.hint, contains('Delete'));
+      expect(button.flagsCollection.isButton, isTrue);
+      expect(
+        visualTooltip(
+          'Detach selected attachments (Delete on the attachment list)',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 
   selectionTest(
     'plain moves and programmatic selection do not announce counts',
@@ -309,7 +345,7 @@ void main() {
         expect(inside(1, 'multi-selection-check'), findsOneWidget);
         expect(inside(1, 'multi-lead-marker'), findsNothing);
         for (final action in ['View', 'Save as']) {
-          expect(find.byTooltip('$action file-2.log'), findsOneWidget);
+          expect(visualTooltip('$action file-2.log'), findsOneWidget);
           final target = find.widgetWithText(
             TextButton,
             '$action (${action == 'View' ? 'Alt+W' : 'Alt+S'})',
@@ -463,6 +499,7 @@ void main() {
         expect(panel.item?.name, 'file-4.log');
         expect(panel.list.hasListFocus, isTrue);
         expect(rig.announcements.last, 'Detached 3 attachments');
+        expectInlineNotice(tester, 'Detached 3 attachments');
       },
     );
   }
@@ -482,6 +519,7 @@ void main() {
       await tester.tap(find.text('Cancel (Alt+C)'));
       await tester.pumpAndSettle();
       expect(selected(tester), {1, 3});
+      expect(rig.announcements, isNot(contains(startsWith('Detached '))));
       expect(rig.launcher.launches, hasLength(1));
       await tester.sendKeyEvent(LogicalKeyboardKey.delete);
       await tester.pumpAndSettle();

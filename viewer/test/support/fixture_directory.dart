@@ -1,7 +1,6 @@
 import 'dart:io';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Deletes only a directory allocated by its test. Cleanup errors fail the test.

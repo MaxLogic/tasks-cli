@@ -1,7 +1,6 @@
 import 'dart:io';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
@@ -13,7 +12,7 @@ import 'real_cli_attachments_test.dart' as real;
 
 void main() {
   testWidgets(
-    'real batch detach uses one write without refresh and retains the skip preference',
+    'real batch detach refreshes the list once and retains the skip preference',
     (tester) async {
       final h = (await tester.runAsync(real.Harness.start))!;
       h.dialogs.files = [
@@ -64,27 +63,31 @@ void main() {
         tester,
         () => !panel.c.busy && panel.c.task.attachments.length == 1,
       );
-      final calls = h.launcher.calls.skip(before).toList();
-      final writes = calls.where((args) => args.contains('detach')).toList();
-      expect(writes, hasLength(1));
-      final args = writes.single;
-      expect(args.sublist(args.indexOf('attachment')), [
-        'attachment',
-        'detach',
-        '${h.id}',
-        ...ids,
-        '--expect-version',
-        '2',
-        '--request-id',
-        matches(RegExp(r'^[0-9a-f-]{36}$')),
-      ]);
-      expect(calls, hasLength(2));
-      expect(calls.last, contains('acknowledge'));
-      expect(calls.last.last, args.last);
-      expect(
-        calls.where((args) => args.contains('show') || args.contains('tasks')),
-        isEmpty,
-      );
+      void expectDetach(int start, int version, List<String> detached) {
+        final calls = h.launcher.calls.skip(start).toList();
+        expect(calls, hasLength(3));
+        final requestId = calls.first.last;
+        expect(requestId, matches(RegExp(r'^[0-9a-f-]{36}$')));
+        final root = ['--data-root', h.environment.dataRoot];
+        final task = [...root, '--project', h.project, '--format', 'json'];
+        expect(calls, [
+          [
+            ...task,
+            'attachment',
+            'detach',
+            '${h.id}',
+            ...detached,
+            '--expect-version',
+            '$version',
+            '--request-id',
+            requestId,
+          ],
+          [...root, '--format', 'json', 'viewer', 'acknowledge', requestId],
+          [...task, 'viewer', 'tasks', '--request-file', '-'],
+        ]);
+      }
+
+      expectDetach(before, 2, ids);
       expect(panel.list.focusedRowIndex, 0);
       expect(
         announcements.liveRegionText,
@@ -94,6 +97,8 @@ void main() {
         saved!.confirmationEnabled(ViewerConfirmation.attachmentDetach),
         isFalse,
       );
+      final remaining = panel.c.task.attachments.single.displayId;
+      final beforeSkipped = h.launcher.calls.length;
       await tester.runAsync(
         () => tester.sendKeyEvent(LogicalKeyboardKey.delete),
       );
@@ -102,6 +107,7 @@ void main() {
         () => !panel.c.busy && panel.c.task.attachments.isEmpty,
       );
       expect(find.byType(AttachmentConfirmationDialog), findsNothing);
+      expectDetach(beforeSkipped, 3, [remaining]);
       final detail = (await tester.runAsync(
         () => h.client.fetchTaskDetail(h.project, h.id),
       ))!;

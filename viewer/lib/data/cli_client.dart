@@ -159,6 +159,7 @@ final class ViewerCliResolution {
 /// Reads task data by running the CLI once per request.
 class ViewerCliClient
     implements
+        SelectionLookupReader,
         CancellableProjectReader,
         CancellableTaskReader,
         CancellableTaskDetailReader,
@@ -227,6 +228,9 @@ class ViewerCliClient
 
   /// The last successful handshake payload.
   ViewerInfo? get info => _info;
+
+  @override
+  bool get supportsSelectionLookup => _info?.selectionLookup ?? false;
 
   /// Name of the executable bundled beside the viewer.
   static String get bundledExecutableName =>

@@ -99,6 +99,21 @@ fn redirects_never_forward_signatures_and_responses_are_bounded() {
 }
 
 #[test]
+fn declared_response_size_avoids_growing_a_second_large_buffer() {
+    let payload = serde_json::Value::String("x".repeat(1024 * 1024));
+    let expected = serde_json::to_vec(&payload).unwrap();
+    let server = TlsFixture::new(
+        "localhost",
+        false,
+        Reply::JsonRoutes(vec![("/v1/info".into(), payload)]),
+    );
+    let client = HttpsClient::new(&server.url(), server.options(), identity()).unwrap();
+    let reply = client.send(Method::GET, "/v1/info", b"", None).unwrap();
+    assert_eq!(reply.body, expected);
+    assert!(reply.body.capacity() < expected.len() * 3 / 2);
+}
+
+#[test]
 fn request_timeout_does_not_resend_an_admitted_write() {
     let fixture = TlsFixture::new("localhost", false, Reply::Stall);
     let mut options = fixture.options();

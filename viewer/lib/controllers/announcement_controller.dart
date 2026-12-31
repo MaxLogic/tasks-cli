@@ -58,7 +58,9 @@ class AnnouncementController extends ChangeNotifier {
   String _statusText = '';
   String? _liveRegionText;
   int _liveRegionRevision = 0;
-  String? _progressText;
+  bool _liveRegionIsProgress = false;
+  int _feedbackRevision = 0;
+  bool _disposed = false;
   Timer? _progressTimer;
   final List<String> _audioWarnings = <String>[];
 
@@ -72,6 +74,9 @@ class AnnouncementController extends ChangeNotifier {
   /// Text exposed through the single live announcement channel, or null when
   /// the current event must stay non-live (Bella clip played, or Off).
   String? get liveRegionText => _liveRegionText;
+
+  bool get liveRegionIsProgress =>
+      _liveRegionText != null && _liveRegionIsProgress;
 
   /// Bumped whenever the live region content changes, including a repeat of the
   /// same text, so the platform live region fires exactly once per event.
@@ -87,6 +92,10 @@ class AnnouncementController extends ChangeNotifier {
       return;
     }
     _mode = mode;
+    if (mode == AnnouncementMode.off) {
+      _liveRegionText = null;
+      _feedbackRevision++;
+    }
     notifyListeners();
   }
 
@@ -105,81 +114,76 @@ class AnnouncementController extends ChangeNotifier {
   /// the status text stays non-live. Dynamic errors, validation details and
   /// NVDA-only mode use exactly one live announcement instead.
   void announceStatus(String text, {String? clipId, bool dynamic = false}) {
+    _beginFeedback(text);
+    _publish(text, clipId: dynamic ? null : clipId);
+  }
+
+  /// Delay progress unless the caller has already decided it is due.
+  void announceProgress(String text, {String? clipId, bool immediate = false}) {
+    _beginFeedback(text);
+    void publish() => _publish(text, clipId: clipId, progress: true);
+    if (immediate) {
+      publish();
+    } else {
+      _progressTimer = Timer(_progressDelay, publish);
+    }
+  }
+
+  // A new event supersedes pending progress, including a clip whose
+  // asynchronous failure could otherwise speak after the final result.
+  void _beginFeedback(String text) {
+    _feedbackRevision++;
     _statusText = text;
-    _cancelProgress();
+    _progressTimer?.cancel();
+    _progressTimer = null;
+  }
+
+  void _publish(String text, {String? clipId, bool progress = false}) {
+    _progressTimer = null;
+    final clip = clipId == null ? null : _catalog?.clip(clipId);
     if (_mode == AnnouncementMode.off) {
       _liveRegionText = null;
-      notifyListeners();
-      return;
-    }
-    final clip = clipId == null ? null : _catalog?.clip(clipId);
-    if (_mode == AnnouncementMode.bella && !dynamic && clip != null) {
+    } else if (_mode == AnnouncementMode.bella && clip != null) {
       _liveRegionText = null;
-      unawaited(_play(clip, fallbackText: text));
-      notifyListeners();
-      return;
+      unawaited(_play(clip, fallbackText: text, progress: progress));
+    } else {
+      _setLive(text, progress: progress);
     }
-    _setLive(text);
     notifyListeners();
   }
 
-  /// Coalesced progress feedback: only announced when the operation is still
-  /// running after the configured delay.
-  void announceProgress(String text, {String? clipId}) {
-    _statusText = text;
-    _progressText = text;
-    _progressTimer?.cancel();
-    _progressTimer = Timer(_progressDelay, () {
-      _progressTimer = null;
-      final pending = _progressText;
-      if (pending == null) {
-        return;
-      }
-      if (_mode == AnnouncementMode.off) {
-        notifyListeners();
-        return;
-      }
-      final clip = clipId == null ? null : _catalog?.clip(clipId);
-      if (_mode == AnnouncementMode.bella && clip != null) {
-        _liveRegionText = null;
-        unawaited(_play(clip, fallbackText: pending));
-      } else {
-        _setLive(pending);
-      }
-      notifyListeners();
-    });
-  }
-
-  /// Cancels pending progress feedback when the final result arrives first.
-  void _cancelProgress() {
-    _progressTimer?.cancel();
-    _progressTimer = null;
-    _progressText = null;
-  }
-
-  void _setLive(String text) {
+  void _setLive(String text, {bool progress = false}) {
     _liveRegionText = text;
+    _liveRegionIsProgress = progress;
     _liveRegionRevision++;
   }
 
   Future<void> _play(
     AnnouncementClip clip, {
     required String fallbackText,
+    bool progress = false,
   }) async {
+    final revision = _feedbackRevision;
     try {
       await _clipPlayer.play(clip, volume: _volume);
     } on Object catch (error) {
+      if (_disposed) return;
+      final current =
+          revision == _feedbackRevision && _mode != AnnouncementMode.off;
+      final warning = 'Could not play announcement "${clip.id}": $error.';
       _audioWarnings.add(
-        'Could not play announcement "${clip.id}": $error. '
-        'Spoken feedback fell back to the screen reader.',
+        current
+            ? '$warning Spoken feedback fell back to the screen reader.'
+            : warning,
       );
-      _setLive(fallbackText);
+      if (current) _setLive(fallbackText, progress: progress);
       notifyListeners();
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _progressTimer?.cancel();
     _progressTimer = null;
     unawaited(_clipPlayer.dispose());

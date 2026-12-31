@@ -21,6 +21,7 @@ class AttachmentController extends ChangeNotifier {
     required this.task,
     required this.refresh,
     required this.announce,
+    this.announceProgress,
     this.dialogs = const SystemAttachmentFileDialogs(),
     this.isCurrent,
     this.applyWrite,
@@ -29,9 +30,14 @@ class AttachmentController extends ChangeNotifier {
   final String projectId;
   TaskDetail task;
   final Future<void> Function() refresh;
-  final void Function(TaskDetail, int attachmentCount, int baseVersion)?
+  final FutureOr<void> Function(
+    TaskDetail,
+    int attachmentCount,
+    int baseVersion,
+  )?
   applyWrite;
   final void Function(String) announce;
+  final void Function(String)? announceProgress;
   final AttachmentFileDialogs dialogs;
   final bool Function()? isCurrent;
   bool get current => !_disposed && (isCurrent?.call() ?? true);
@@ -85,10 +91,12 @@ class AttachmentController extends ChangeNotifier {
       : null;
   bool _checkEnabled() {
     if (enabled) return true;
+    final inProgress = busy && !editing && current;
     _say(
-      busy && !editing && current
+      inProgress
           ? 'An attachment operation is in progress. $_busyMessage'
           : disabledReason ?? 'Attachments are unavailable',
+      progress: inProgress,
     );
     return false;
   }
@@ -98,10 +106,13 @@ class AttachmentController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void _say(String value) {
+  void _say(String value, {bool progress = false}) {
     notice = value;
     noticeAnnounced = current;
-    if (noticeAnnounced) announce(value);
+    if (noticeAnnounced) {
+      final send = progress ? announceProgress ?? announce : announce;
+      send(value);
+    }
     _notify();
   }
 
@@ -128,7 +139,7 @@ class AttachmentController extends ChangeNotifier {
     _notify();
     final slow = Timer(
       const Duration(milliseconds: 500),
-      () => _say(command.first == 'detach' ? 'Detaching...' : 'Attaching...'),
+      () => _say(_busyMessage, progress: true),
     );
     try {
       final base = task;
@@ -137,15 +148,18 @@ class AttachmentController extends ChangeNotifier {
         command,
         mutation: true,
       );
-      var applied = false;
+      Future<void>? listRefresh;
       try {
-        applied = _applyWriteReply(reply.data, command.first, base);
+        listRefresh = _applyWriteReply(reply.data, command.first, base);
       } on ViewerMalformedResponseFailure {
         // The mutation envelope is already confirmed (and remote receipts may
         // be acknowledged). An unusable optional page needs a read, not replay.
       }
-      if (!applied) await refresh();
+      if (listRefresh == null) await refresh();
+      // Hand off focus when the removed rows disappear. The announcement
+      // still waits for the list snapshot so keyboard jumps are ready.
       onSuccess?.call();
+      if (listRefresh != null) await listRefresh;
       _outcome(success);
     } on ViewerPendingReceiptFailure catch (failure) {
       _outcome(
@@ -171,14 +185,16 @@ class AttachmentController extends ChangeNotifier {
     return true;
   }
 
-  bool _applyWriteReply(
+  /// Publishes valid detail synchronously and returns the pending list read,
+  /// or null when the caller must reload both detail and list.
+  Future<void>? _applyWriteReply(
     Map<String, Object?> data,
     String operation,
     TaskDetail base,
   ) {
     final state = data['attachment_state'];
     // Old CLIs and incomplete pages retain the existing authoritative reload.
-    if (state == null) return false;
+    if (state == null) return null;
     if (state is! Map<String, Object?> ||
         data['command'] != 'attachment_$operation' ||
         data['id'] != base.id ||
@@ -189,7 +205,7 @@ class AttachmentController extends ChangeNotifier {
         'Invalid attachment write state',
       );
     }
-    if (state['has_more'] == true) return false;
+    if (state['has_more'] == true) return null;
     final version = data['version']! as int;
     final count = state['attachment_count'];
     final updatedMs = state['updated_ms'];
@@ -207,15 +223,16 @@ class AttachmentController extends ChangeNotifier {
     }
     // Navigation does not invalidate the written task's cached row. Publish
     // its state even after this controller loses the selection or is disposed.
-    if (task.version > version) return true;
+    if (task.version > version) return Future<void>.value();
     final updated = base.withAttachmentWrite(
       version: version,
       updatedMs: updatedMs,
       attachments: items,
     );
     if (current) task = updated;
-    applyWrite?.call(updated, count, base.version);
-    return true;
+    return Future<void>.sync(
+      () => applyWrite?.call(updated, count, base.version),
+    );
   }
 
   void _unknown() {
@@ -335,8 +352,9 @@ class AttachmentController extends ChangeNotifier {
   /// False includes cancellation and unknown outcomes; selection is retained.
   Future<bool> detachMany(
     List<AttachmentSummary> items,
-    Future<bool> Function() confirm,
-  ) async {
+    Future<bool> Function() confirm, {
+    VoidCallback? onDetached,
+  }) async {
     try {
       notice = null;
       if (!_checkEnabled()) return false;
@@ -359,7 +377,10 @@ class AttachmentController extends ChangeNotifier {
         selected.length == 1
             ? 'Detached ${selected.single.name}'
             : 'Detached ${selected.length} attachments',
-        onSuccess: () => succeeded = true,
+        onSuccess: () {
+          succeeded = true;
+          if (current) onDetached?.call();
+        },
       );
       return succeeded;
     } finally {
@@ -374,7 +395,7 @@ class AttachmentController extends ChangeNotifier {
     _busyMessage = out == null
         ? 'Opening ${item.name}...'
         : 'Saving ${item.name}...';
-    _say(_busyMessage);
+    _say(_busyMessage, progress: true);
     try {
       final result = await client.attachmentCommand(projectId, [
         'get',
