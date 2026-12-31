@@ -2,9 +2,9 @@
 
 `.github/workflows/release.yml` tests native Windows x64 and Ubuntu 22.04 x64
 CLI builds and builds the Windows viewer. A push to `main`, a pull request or
-a manual run produces workflow artifacts. A `v*` tag additionally publishes
-a draft GitHub Release after all three build jobs pass. Only the publishing job has
-permission to write repository content.
+a manual run produces workflow artifacts. For a `v*` tag, a separate job on
+Ubuntu 26.04 assembles a draft GitHub Release after all three builds pass.
+Only that job has permission to write repository content.
 
 For each release:
 
