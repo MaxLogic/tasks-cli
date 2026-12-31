@@ -1,22 +1,20 @@
+#![cfg(feature = "server")]
 mod support;
 use std::{io::Write, process::Stdio};
-use tasks_cli::store::{create_project_db, Store};
 use uuid::Uuid;
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn enrich_cli_preserves_stdin_file_and_json_contracts() {
     let root = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4();
-    create_project_db(root.path(), &id).unwrap();
-    let mut store = Store::open_rw(root.path(), &id.to_string()).unwrap();
-    store
-        .create_task(
-            "Cache Ω",
-            "body",
-            tasks_cli::model::TaskStatus::Ready,
-            vec![],
+    let _host = support::hosted::Host::with_seed(root.path(), |db| {
+        support::hosted::insert_project(db, id, None, "Titles");
+        db.execute(
+            "INSERT INTO tasks VALUES ($1,1,'Cache Ω','body','todo',1,1,1,'P2')",
+            &[&id.to_string()],
         )
         .unwrap();
-    drop(store);
+    });
     let run = |args: &[&str], input: &[u8]| {
         let mut child = support::process::command(env!("CARGO_BIN_EXE_tasks"))
             .args([

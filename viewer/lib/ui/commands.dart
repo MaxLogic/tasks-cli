@@ -554,7 +554,7 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
       group: HelpGroup.projects,
       label: state.label,
       description: state == ProjectStateFilter.unavailable
-          ? 'Show projects whose task database is missing or cannot be read.'
+          ? 'Show projects the server reports as unavailable.'
           : 'Show ${state.label.toLowerCase()}.',
       activators: <ShortcutActivator>[
         _alt(
@@ -1050,6 +1050,24 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     description: 'Focus all outstanding decisions in the cross-project report.',
     activators: [_alt(LogicalKeyboardKey.keyD)],
   ),
+  CommandSpec(
+    id: 'report.open',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Open task',
+    description:
+        'Open the selected report task in the workspace and focus its row.',
+    activators: [_alt(LogicalKeyboardKey.keyO)],
+  ),
+  CommandSpec(
+    id: 'report.return',
+    scope: CommandScope.report,
+    group: HelpGroup.dialogs,
+    label: 'Return to previous location',
+    description:
+        'Restore the workspace selection and filters from before Open task.',
+    activators: [_alt(LogicalKeyboardKey.keyB)],
+  ),
   // -------------------------------------------------------------- settings
   CommandSpec(
     id: 'settings.cliPath',
@@ -1073,15 +1091,15 @@ commandRegistry = List<CommandSpec>.unmodifiable(<CommandSpec>[
     scope: CommandScope.settings,
     group: HelpGroup.dialogs,
     label: 'Data root',
-    description: 'Focus the task store root field.',
+    description: 'Focus the client profile folder field.',
     activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyD)],
   ),
   CommandSpec(
     id: 'settings.browseRoot',
     scope: CommandScope.settings,
     group: HelpGroup.dialogs,
-    label: 'Use standard task store',
-    description: 'Fill the data root with the standard local task store.',
+    label: 'Use default profile folder',
+    description: 'Use the default Tasks client profile directory.',
     activators: <ShortcutActivator>[_alt(LogicalKeyboardKey.keyO)],
   ),
   CommandSpec(

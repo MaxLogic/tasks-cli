@@ -22,17 +22,10 @@ impl Drop for Server {
     }
 }
 
-fn server_binary() -> PathBuf {
-    // An explicit local historical binary verifies compatibility without
-    // contacting any deployed service or changing the Cargo-selected client.
-    std::env::var_os("TASKS_TEST_SERVER_EXE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_tasks-server")))
-}
-
-fn admin(binary: &Path, root: &Path, args: &[&str]) -> Value {
+fn admin(binary: &Path, config: &Path, args: &[&str]) -> Value {
     ok(support::process::command(binary)
-        .args(["--data-root", root.to_str().unwrap(), "admin"])
+        .env("TASKS_PG_CONFIG", config)
+        .arg("admin")
         .args(args)
         .output()
         .unwrap())
@@ -51,18 +44,13 @@ fn run(binary: &Path, root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn round_trip(
-    server_exe: &Path,
-    client_exe: &Path,
-    omit_empty_get_length: bool,
-    refuse_new_operations: bool,
-) {
+fn round_trip(server_exe: &Path, client_exe: &Path, omit_empty_get_length: bool) {
     let root = support::temp::TempDir::new();
-    let server_root = root.path().join("server");
+    let (_schema, config) = support::pg::test_schema(root.path());
     let client = root.path().join("client");
     let keys = client.join("client");
     fs::create_dir(&client).unwrap();
-    let init = admin(server_exe, &server_root, &["init"]);
+    let init = admin(server_exe, &config, &["init"]);
     let enrollment = ok(run(
         client_exe,
         &client,
@@ -72,7 +60,7 @@ fn round_trip(
     fs::write(&registration, serde_json::to_vec(&enrollment).unwrap()).unwrap();
     let registered = admin(
         server_exe,
-        &server_root,
+        &config,
         &[
             "register",
             "--registration-file",
@@ -84,13 +72,8 @@ fn round_trip(
     drop(listener);
     let mut server = Server(
         support::process::command(server_exe)
-            .args([
-                "--data-root",
-                server_root.to_str().unwrap(),
-                "serve",
-                "--listen",
-                &address.to_string(),
-            ])
+            .env("TASKS_PG_CONFIG", &config)
+            .args(["serve", "--listen", &address.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::from(
                 fs::File::create(root.path().join("server.log")).unwrap(),
@@ -183,57 +166,6 @@ fn round_trip(
     );
     let list = call(&["attachment", "list", "FIX-001"]);
     assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
-    if refuse_new_operations {
-        let history = call(&["history", "FIX-001"]);
-        let task = call(&["show", "FIX-001"]);
-        let refusal = |args: &[&str]| {
-            let output = raw(args);
-            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-            assert_eq!(output.status.code(), Some(2), "{error}");
-            assert_eq!(error["error"]["code"], "validation", "{error}");
-            eprintln!("old server refused {args:?}: {error}");
-        };
-        for out in [None, Some(root.path().join("saved.zip"))] {
-            let destination = out.clone().unwrap_or_else(|| {
-                client.join(format!("cache/attachments/{project}/A1/source.zip"))
-            });
-            for overwrite in [false, true] {
-                if overwrite {
-                    fs::create_dir_all(destination.parent().unwrap()).unwrap();
-                    fs::write(&destination, b"preserve original file").unwrap();
-                }
-                let mut args = vec!["attachment", "get", "FIX-001", "A1"];
-                if let Some(out) = &out {
-                    args.extend(["--out", out.to_str().unwrap()]);
-                }
-                if overwrite {
-                    args.push("--overwrite");
-                }
-                refusal(&args);
-                if overwrite {
-                    assert_eq!(fs::read(&destination).unwrap(), b"preserve original file");
-                    fs::remove_file(&destination).unwrap();
-                } else {
-                    assert!(!destination.exists());
-                }
-            }
-        }
-        for reference in ["FIX-001", "OTHER-001"] {
-            refusal(&[
-                "attachment",
-                "detach",
-                reference,
-                "A1",
-                "--expect-version",
-                "2",
-            ]);
-            assert_eq!(call(&["attachment", "list", "FIX-001"]), list);
-            assert_eq!(call(&["history", "FIX-001"]), history);
-            assert_eq!(call(&["show", "FIX-001"]), task);
-        }
-        eprintln!("new client / old server: get refuses without publication or replacement; keyed detach refuses without task, history or attachment mutation");
-        return;
-    }
     // Viewer View uses the cached path; Save as supplies --out. Exercise both
     // CLI contracts, including exact bytes and the structured path response.
     for out in [None, Some(root.path().join("saved.zip"))] {
@@ -272,44 +204,30 @@ fn round_trip(
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn real_binaries_attach_list_get_detach() {
     round_trip(
-        &server_binary(),
+        Path::new(env!("CARGO_BIN_EXE_tasks-server")),
         Path::new(env!("CARGO_BIN_EXE_tasks")),
-        false,
         false,
     );
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn real_binaries_get_survives_gateway_omitting_empty_content_length() {
     round_trip(
-        &server_binary(),
+        Path::new(env!("CARGO_BIN_EXE_tasks-server")),
         Path::new(env!("CARGO_BIN_EXE_tasks")),
         true,
-        false,
     );
 }
 
-// The retained rollout script exports/builds 393d8f3 outside the worktree and
-// supplies these paths. Ordinary suites do not depend on historical builds.
+// Supply an explicit historical client to verify the upgrade path on an isolated authority.
 #[test]
 #[ignore = "requires TASKS_PROTOCOL2_BASE_CLIENT built from 393d8f3"]
 fn protocol2_rollout_old_client_new_server() {
     let old =
         PathBuf::from(std::env::var_os("TASKS_PROTOCOL2_BASE_CLIENT").expect("base client path"));
-    round_trip(
-        Path::new(env!("CARGO_BIN_EXE_tasks-server")),
-        &old,
-        false,
-        false,
-    );
-}
-
-#[test]
-#[ignore = "requires TASKS_PROTOCOL2_BASE_SERVER built from 393d8f3"]
-fn protocol2_rollout_new_client_old_server_refuses_without_side_effects() {
-    let old =
-        PathBuf::from(std::env::var_os("TASKS_PROTOCOL2_BASE_SERVER").expect("base server path"));
-    round_trip(&old, Path::new(env!("CARGO_BIN_EXE_tasks")), false, true);
+    round_trip(Path::new(env!("CARGO_BIN_EXE_tasks-server")), &old, false);
 }

@@ -8,19 +8,19 @@
 //! edges concentrated on open tasks (spec.md "Performance and output
 //! targets", `unlocks`), 1000 empty projects for the project-virtualization
 //! measurement and a tiny probe profile that proves the recorded seed
-//! reproduces the same logical content. The generator never reads the clock
-//! or the environment;
-//! every choice comes from the SplitMix64 stream seeded by `--seed`, and the
+//! reproduces the same logical content. The logical data is independent of the test
+//! connection and the clock. It comes from the SplitMix64 stream seeded by `--seed`, and the
 //! printed digest covers the canonical content stream.
 
 use clap::{Parser, ValueEnum};
-use rusqlite::{params, Transaction, TransactionBehavior};
+mod fixture;
+use postgres::{binary_copy::BinaryCopyInWriter, types::Type, Client};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tasks_cli::registry;
-use tasks_cli::store::Store;
 use tasks_cli::AppError;
+use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,7 +28,7 @@ use tasks_cli::AppError;
     about = "Seed deterministic viewer performance fixtures (test support)."
 )]
 struct Args {
-    /// Data root that receives the registry and the per-project databases.
+    /// Empty directory for the signed client profile and workspace bindings.
     #[arg(long)]
     data_root: PathBuf,
 
@@ -106,16 +106,7 @@ const STATUSES: [&str; 6] = [
     "cancelled",
 ];
 const PRIORITIES: [&str; 4] = ["P0", "P1", "P2", "P3"];
-const LABELS: [&str; 8] = [
-    "perf",
-    "alpha",
-    "beta",
-    "ops",
-    "ui",
-    "rust",
-    "za\u{17c}\u{f3}\u{142}\u{107}",
-    "docs",
-];
+const LABELS: [&str; 8] = ["perf", "alpha", "beta", "ops", "ui", "rust", "i18n", "docs"];
 const TITLE_SUFFIXES: [&str; 6] = [
     "za\u{17c}\u{f3}\u{142}\u{107} g\u{119}\u{15b}l\u{105} ja\u{17a}\u{144}",
     "\u{6771}\u{4eac} task",
@@ -183,14 +174,14 @@ struct DependencyPlan {
 fn build_body(id: usize, seed: u64, big: bool) -> String {
     let suffix = BODY_SUFFIXES[(id + seed as usize) % BODY_SUFFIXES.len()];
     if big {
-        let mut body = String::with_capacity(BIG_BODY_SIZE + suffix.len());
+        let mut body = String::with_capacity(BIG_BODY_SIZE);
         body.push_str("big body ");
         body.push_str(&id.to_string());
         body.push(' ');
-        while body.len() < BIG_BODY_SIZE {
+        while body.len() < BIG_BODY_SIZE - suffix.len() {
             body.push_str(BODY_FILLER);
         }
-        body.truncate(BIG_BODY_SIZE);
+        body.truncate(BIG_BODY_SIZE - suffix.len());
         body.push_str(suffix);
         return body;
     }
@@ -298,7 +289,7 @@ fn is_open_status(id: usize, seed: u64) -> bool {
 /// `pool` (ascending task ids), so the resulting graph concentrates edges
 /// among the given (open) tasks instead of spreading them over all statuses.
 fn seed_dependencies_dense(
-    tx: &Transaction<'_>,
+    edges: &mut BTreeSet<(i64, i64)>,
     pool: &[usize],
     target: usize,
     stride: u64,
@@ -310,9 +301,6 @@ fn seed_dependencies_dense(
                 .to_string(),
         ));
     }
-    let mut stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO dependencies(task_id,depends_on_id) VALUES (?1,?2)",
-    )?;
     let mut inserted = 0usize;
     let mut step: u64 = 0;
     let n = pool.len();
@@ -322,8 +310,7 @@ fn seed_dependencies_dense(
         let dep_pos = (step.wrapping_mul(31) as usize) % pos;
         let task = pool[pos];
         let dep = pool[dep_pos];
-        let changed = stmt.execute(params![task as i64, dep as i64])?;
-        if changed == 1 {
+        if edges.insert((task as i64, dep as i64)) {
             hasher.update(b"dep\n");
             hasher.update((task as u64).to_le_bytes());
             hasher.update((dep as u64).to_le_bytes());
@@ -340,21 +327,17 @@ fn seed_dependencies_dense(
 }
 
 fn seed_dependencies(
-    tx: &Transaction<'_>,
+    edges: &mut BTreeSet<(i64, i64)>,
     plan: &DependencyPlan,
     hasher: &mut Sha256,
 ) -> Result<usize, AppError> {
-    let mut stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO dependencies(task_id,depends_on_id) VALUES (?1,?2)",
-    )?;
     let mut inserted = 0usize;
     let mut step: u64 = 0;
     let cap = plan.target as u64 * 64 + 1024;
     while inserted < plan.target && step < cap {
         let task = 2 + ((step.wrapping_mul(plan.stride) as usize) % (plan.last_id - 1));
         let dep = 1 + ((step.wrapping_mul(31) as usize) % (task - 1));
-        let changed = stmt.execute(params![task as i64, dep as i64])?;
-        if changed == 1 {
+        if edges.insert((task as i64, dep as i64)) {
             hasher.update(b"dep\n");
             hasher.update((task as u64).to_le_bytes());
             hasher.update((dep as u64).to_le_bytes());
@@ -372,6 +355,7 @@ fn seed_dependencies(
 }
 
 fn seed_project(
+    db: &mut Client,
     data_root: &Path,
     roots_root: &Path,
     spec: &ProjectSpec,
@@ -382,19 +366,31 @@ fn seed_project(
     let root_dir = roots_root.join(&spec.name);
     std::fs::create_dir_all(&root_dir)
         .map_err(|error| AppError::io_path("create the fixture project root", &root_dir, error))?;
-    let info = registry::init_root(data_root, &root_dir, None, None)?;
-    let mut store = Store::open_rw(data_root, &info.project_id.to_string())?;
-    let tx = store
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut dependency_count = 0usize;
+    let pid = Uuid::new_v4().to_string();
+    registry::bind_remote_root(data_root, &root_dir, pid.clone())?;
+    let mut tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO project VALUES ($1,'',1,$2,NULL)",
+        &[&pid, &(spec.tasks as i64 + 1)],
+    )?;
+    tx.execute("INSERT INTO projects VALUES ($1,$2)", &[&pid, &spec.name])?;
+    let mut edges = BTreeSet::new();
     {
-        let mut task_stmt = tx.prepare_cached(
-            "INSERT INTO tasks(id,title,body,status,version,created_ms,updated_ms,priority)
-             VALUES (?1,?2,?3,?4,1,?5,?5,?6)",
-        )?;
-        let mut label_stmt =
-            tx.prepare_cached("INSERT OR IGNORE INTO task_labels(task_id,label) VALUES (?1,?2)")?;
+        let writer=tx.copy_in("COPY tasks (project_id,id,title,body,status,version,created_ms,updated_ms,priority) FROM STDIN BINARY")?;
+        let mut tasks = BinaryCopyInWriter::new(
+            writer,
+            &[
+                Type::TEXT,
+                Type::INT8,
+                Type::TEXT,
+                Type::BYTEA,
+                Type::TEXT,
+                Type::INT8,
+                Type::INT8,
+                Type::INT8,
+                Type::TEXT,
+            ],
+        );
         for id in 1..=spec.tasks {
             let title = format!(
                 "perf task {id:06} {}",
@@ -405,7 +401,17 @@ fn seed_project(
             let priority = priority_for_profile(id, seed, spec.tasks, spec.few_runnable);
             let body = build_body(id, seed, spec.big_body && id == 1);
             let stamp = BASE_MS + (((id + seed as usize) % 97) as i64) * 1_000;
-            task_stmt.execute(params![id as i64, title, body, status, stamp, priority])?;
+            tasks.write(&[
+                &pid,
+                &(id as i64),
+                &title,
+                &body.as_bytes(),
+                &status,
+                &1_i64,
+                &stamp,
+                &stamp,
+                &priority,
+            ])?;
             hasher.update(b"task\n");
             hasher.update((id as u64).to_le_bytes());
             hasher.update(title.as_bytes());
@@ -418,66 +424,103 @@ fn seed_project(
             hasher.update(body.as_bytes());
             hasher.update(b"\n");
             for label in labels_for(id, seed) {
-                label_stmt.execute(params![id as i64, label.as_str()])?;
                 hasher.update(b"label\n");
                 hasher.update((id as u64).to_le_bytes());
                 hasher.update(label.as_bytes());
             }
         }
-        if spec.dependencies > 0 {
-            dependency_count = if spec.dense {
-                let pool: Vec<usize> = (1..=spec.tasks)
-                    .filter(|&id| is_open_status(id, seed))
-                    .collect();
-                seed_dependencies_dense(&tx, &pool, spec.dependencies, stride, hasher)?
-            } else {
-                seed_dependencies(
-                    &tx,
-                    &DependencyPlan {
-                        last_id: spec.tasks,
-                        target: spec.dependencies,
-                        stride,
-                    },
-                    hasher,
-                )?
-            };
-        }
+        tasks.finish()?;
     }
-    tx.execute(
-        "UPDATE project SET next_task_number=?1",
-        [spec.tasks as i64 + 1],
-    )?;
+    {
+        let writer = tx.copy_in("COPY task_labels (project_id,task_id,label) FROM STDIN BINARY")?;
+        let mut labels = BinaryCopyInWriter::new(writer, &[Type::TEXT, Type::INT8, Type::TEXT]);
+        for id in 1..=spec.tasks {
+            for label in labels_for(id, seed) {
+                labels.write(&[&pid, &(id as i64), &label])?;
+            }
+        }
+        labels.finish()?;
+    }
+    if spec.dependencies > 0 {
+        if spec.dense {
+            let pool: Vec<usize> = (1..=spec.tasks)
+                .filter(|&id| is_open_status(id, seed))
+                .collect();
+            seed_dependencies_dense(&mut edges, &pool, spec.dependencies, stride, hasher)?;
+        } else {
+            seed_dependencies(
+                &mut edges,
+                &DependencyPlan {
+                    last_id: spec.tasks,
+                    target: spec.dependencies,
+                    stride,
+                },
+                hasher,
+            )?;
+        }
+        let writer =
+            tx.copy_in("COPY dependencies (project_id,task_id,depends_on_id) FROM STDIN BINARY")?;
+        let mut deps = BinaryCopyInWriter::new(writer, &[Type::TEXT, Type::INT8, Type::INT8]);
+        for (task, dep) in &edges {
+            deps.write(&[&pid, task, dep])?;
+        }
+        deps.finish()?;
+    }
     tx.commit()?;
     eprintln!(
         "seeded {}: {} tasks, {} dependency edges",
-        spec.name, spec.tasks, dependency_count
+        spec.name,
+        spec.tasks,
+        edges.len()
     );
     Ok(())
 }
 
 fn seed_empty_projects(
+    db: &mut Client,
     data_root: &Path,
     roots_root: &Path,
     count: usize,
     hasher: &mut Sha256,
 ) -> Result<(), AppError> {
+    let mut tx = db.transaction()?;
+    let mut bindings = Vec::with_capacity(count);
+    let insert = tx.prepare(
+        "WITH owner AS (INSERT INTO project VALUES ($1,'',1,1,NULL) RETURNING project_id)
+        INSERT INTO projects SELECT project_id,$2 FROM owner",
+    )?;
     for index in 0..count {
         let name = format!("perf-empty-{index:04}");
         let root_dir = roots_root.join(&name);
         std::fs::create_dir_all(&root_dir).map_err(|error| {
             AppError::io_path("create the fixture project root", &root_dir, error)
         })?;
-        registry::init_root(data_root, &root_dir, None, None)?;
+        let pid = Uuid::new_v4();
+        registry::write_project_identity(&root_dir, &pid)?;
+        tx.execute(&insert, &[&pid.to_string(), &name])?;
+        bindings.push(registry::RegistryBinding {
+            root: root_dir.canonicalize()?.to_string_lossy().into_owned(),
+            project_id: pid.to_string(),
+        });
         hasher.update(b"project\n");
         hasher.update(name.as_bytes());
         if index % 100 == 99 || index + 1 == count {
             eprintln!("seeded empty project {}/{}", index + 1, count);
         }
     }
+    tx.commit()?;
+    registry::Registry::with_bindings(data_root, |registry| {
+        registry.bindings.append(&mut bindings);
+        Ok(())
+    })?;
     Ok(())
 }
 
 fn run(args: Args) -> Result<(), AppError> {
+    fixture::prepare_client(&args.data_root)?;
+    let scratch = tempfile::tempdir()?;
+    let mut schema = fixture::pg::Schema::new(scratch.path());
+    let db = &mut schema.0;
     let mut rng = SplitMix64::new(args.seed);
     let stride = 2 * (rng.next_u64() % 500) + 3;
     let mut hasher = Sha256::new();
@@ -496,6 +539,7 @@ fn run(args: Args) -> Result<(), AppError> {
                     open_heavy: false,
                 };
                 seed_project(
+                    db,
                     &args.data_root,
                     &args.roots_root,
                     &spec,
@@ -520,6 +564,7 @@ fn run(args: Args) -> Result<(), AppError> {
                     open_heavy: false,
                 };
                 seed_project(
+                    db,
                     &args.data_root,
                     &args.roots_root,
                     &spec,
@@ -541,6 +586,7 @@ fn run(args: Args) -> Result<(), AppError> {
                 open_heavy: false,
             };
             seed_project(
+                db,
                 &args.data_root,
                 &args.roots_root,
                 &spec,
@@ -561,6 +607,7 @@ fn run(args: Args) -> Result<(), AppError> {
                 open_heavy: false,
             };
             seed_project(
+                db,
                 &args.data_root,
                 &args.roots_root,
                 &spec,
@@ -571,7 +618,7 @@ fn run(args: Args) -> Result<(), AppError> {
             (1usize, 100_000usize, 150_000usize)
         }
         Profile::PerfEmpty1000 => {
-            seed_empty_projects(&args.data_root, &args.roots_root, 1_000, &mut hasher)?;
+            seed_empty_projects(db, &args.data_root, &args.roots_root, 1_000, &mut hasher)?;
             (1_000usize, 0usize, 0usize)
         }
         Profile::Perf10kFewRunnable => {
@@ -585,6 +632,7 @@ fn run(args: Args) -> Result<(), AppError> {
                 open_heavy: false,
             };
             seed_project(
+                db,
                 &args.data_root,
                 &args.roots_root,
                 &spec,
@@ -605,6 +653,7 @@ fn run(args: Args) -> Result<(), AppError> {
                 open_heavy: true,
             };
             seed_project(
+                db,
                 &args.data_root,
                 &args.roots_root,
                 &spec,
@@ -628,7 +677,9 @@ fn run(args: Args) -> Result<(), AppError> {
         "dependencies": dependencies,
         "digest": digest_hex,
     });
-    println!("{payload}");
+    db.batch_execute("ANALYZE tasks; ANALYZE events; ANALYZE project; ANALYZE projects; ANALYZE dependencies; ANALYZE task_labels; ANALYZE task_search")?;
+    fixture::serve(schema, &args.data_root, payload)?;
+    scratch.close()?;
     Ok(())
 }
 
@@ -637,5 +688,16 @@ fn main() {
     if let Err(error) = run(args) {
         eprintln!("{error}");
         std::process::exit(error.exit_code());
+    }
+}
+
+#[test]
+fn seeded_labels_are_valid_for_subsequent_edits() {
+    for id in 1..=LABELS.len() * 37 * 10 {
+        let labels = labels_for(id, 20260922);
+        assert_eq!(
+            tasks_cli::labels::normalize(labels.clone()).unwrap(),
+            labels
+        );
     }
 }

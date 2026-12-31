@@ -1,13 +1,16 @@
 #![cfg(feature = "server")]
 
 use std::sync::{Arc, Barrier};
-use tasks_cli::server::{OwnedServer, Registration, ServiceError};
+mod support;
+use tasks_cli::server::{Registration, ServiceError};
 use uuid::Uuid;
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn concurrent_nonce_admission_releases_transactions_and_observes_revocation() {
     let root = tempfile::tempdir().unwrap();
-    let server = Arc::new(OwnedServer::initialize(root.path()).unwrap());
+    let schema = support::pg::Schema::new(root.path());
+    let server = Arc::new(schema.open());
     let registration = Registration {
         public_key: ed25519_dalek::SigningKey::from_bytes(&[73; 32])
             .verifying_key()
@@ -45,20 +48,16 @@ fn concurrent_nonce_admission_releases_transactions_and_observes_revocation() {
         .sum::<usize>();
     assert_eq!(admitted, 1);
 
-    let connection = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
+    let mut connection = schema.connect();
     let count: i64 = connection
-        .query_row("SELECT count(*) FROM replay_nonces", [], |row| row.get(0))
-        .unwrap();
+        .query_one("SELECT count(*) FROM replay_nonces", &[])
+        .unwrap()
+        .get(0);
     assert_eq!(count, 129);
-    let busy: i64 = connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+    connection
+        .batch_execute("BEGIN; LOCK TABLE replay_nonces IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK")
         .unwrap();
-    assert_eq!(
-        busy, 0,
-        "admissions must not retain a transaction or snapshot"
-    );
-
-    // A retained writer must see revocation committed on another connection.
+    // Revocation must be visible to subsequent admissions.
     server.revoke(credential).unwrap();
     assert!(matches!(
         server.consume_nonce(credential, "revoked", 1120, 1000),
@@ -70,7 +69,7 @@ fn concurrent_nonce_admission_releases_transactions_and_observes_revocation() {
         .unwrap();
     drop(connection);
     drop(server);
-    let recovered = OwnedServer::open(root.path()).unwrap();
+    let recovered = schema.open();
     assert!(matches!(
         recovered.consume_nonce(replacement, "replacement", 1120, 1000),
         Err(ServiceError::Unauthorized(_))

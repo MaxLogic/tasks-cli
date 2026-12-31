@@ -97,6 +97,16 @@ impl RequestLog {
         self.record.stored_bytes = Some(stored);
         self.record.declared_original_bytes = Some(original);
     }
+    pub(super) fn set_attachment_log(
+        &mut self,
+        operation: &'static str,
+        count: u64,
+        stored: u64,
+        original: u64,
+    ) {
+        self.record.operation = operation;
+        self.attachment_sizes(count, stored, original);
+    }
     /// Inspect only numeric fields in server-produced output, including receipts.
     pub(super) fn attachment_output(&mut self, reply: &serde_json::Value) {
         let data = &reply["output"]["data"];

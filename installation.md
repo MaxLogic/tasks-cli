@@ -4,7 +4,7 @@ The CLI and viewer require an enrolled HTTPS profile. See
 [PostgreSQL server setup and enrollment](docs/postgresql.md).
 
 Download portable archives from [GitHub Releases](https://github.com/MaxLogic/tasks-cli/releases/latest).
-Local use starts with extraction; a source build is optional.
+The downloaded CLI needs no Rust SDK.
 
 ## Download and install
 
@@ -31,20 +31,20 @@ For the viewer, keep the entire extracted directory together and run
 `tasks_viewer.exe`. No SDK is needed. If Windows reports a missing Visual C++
 runtime DLL, install the [Microsoft x64 Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 The viewer enables Start with Windows on its first normal launch; turn it off
-in Settings if you only want to try it. Its task database and settings live
-outside the extracted directory.
+in Settings if you only want to try it. Client profiles, pending requests and
+viewer settings live outside the extracted directory.
 
 The packages include `QUICKSTART.md`, `release-metadata.json`, dependency notices
 and hashes of their individual files. Updates are manual: close any running
 viewer, extract the new package and replace your CLI or launch the new viewer
-bundle. Back up task data before upgrading. See [the first-run example](#first-run)
-or use the isolated architect walkthrough below.
+bundle. Keep the client directory and signing key. See [the first-run example](#first-run)
+or the [worktree walkthrough](integration/architect-workflow.md).
 
 ## Supported targets
 
 | Component | Verified target | Other platforms |
 | --- | --- | --- |
-| CLI | Windows x64; native Linux x64 on Ubuntu in WSL, with separate storage | Other distributions need native verification. No macOS build or test has been run. |
+| CLI | Windows x64; native Linux x64 on Ubuntu in WSL, separately enrolled | Other distributions need native verification. No macOS build or test has been run. |
 | Viewer | Windows 11 x64, including owner-tested NVDA use | No Linux or macOS viewer build. |
 | Server | Linux amd64 container | Other architectures are unverified. |
 
@@ -81,11 +81,16 @@ cargo build --release --locked --bin tasks --target-dir "$HOME/.cache/tasks-cli-
 Copy the resulting executable to a directory on your PATH, commonly
 `$HOME/.local/bin`. If an existing `tasks` there is a symlink, choose a new
 destination or inspect its target before replacing it. In WSL, keep both the
-Cargo target directory and native task store on the Linux filesystem.
+Cargo target directory and client profile on the Linux filesystem.
 
 ## First run
 
-Choose an existing project directory and a key such as `APP`. Create `notes.md`
+[Enroll the client](docs/postgresql.md#first-installation) and confirm that
+`tasks projects` lists the expected server projects. For an existing backlog,
+use its `.tasks.json` identity or bind its verified UUID with
+`tasks bind --root <absolute-project-directory> --project <UUID>`.
+
+To create a new backlog, choose an existing directory and a key such as `APP`. Create `notes.md`
 inside that directory with the task's scope and acceptance criteria. Then run:
 
 ```text
@@ -121,7 +126,7 @@ provide an offline write queue.
 
 The [native release workflow](release/README.md) runs the CLI gates on Windows
 and Ubuntu, verifies the Windows viewer, and smoke-tests each archive after
-extraction with a temporary store. Successful version tags prepare draft archives
+extraction with an empty client directory. Successful version tags prepare draft archives
 and SHA-256 checksums. The maintainer verifies the downloaded Windows viewer's
 native accessibility tree before publishing through GitHub Releases. Workflow artifacts from branch
 builds are for evaluation; use Release assets for public downloads.

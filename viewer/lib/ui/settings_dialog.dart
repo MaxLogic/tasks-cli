@@ -9,10 +9,8 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-// ignore: deprecated_member_use
-import 'package:flutter/cupertino.dart' show CupertinoSlider;
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoSlider;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../app_environment.dart';
@@ -59,10 +57,10 @@ class SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _cliPath = TextEditingController(
-    text: widget.initial.cliPath ?? widget.environment.tasksExe ?? '',
+    text: widget.environment.tasksExe ?? widget.initial.cliPath ?? '',
   );
   late final TextEditingController _dataRoot = TextEditingController(
-    text: widget.initial.dataRoot ?? widget.environment.dataRoot ?? '',
+    text: widget.environment.dataRoot ?? widget.initial.dataRoot ?? '',
   );
   late final TextEditingController _projectsWidth = TextEditingController(
     text: '${widget.initial.projectsPanePercent}',
@@ -166,7 +164,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     }
     if (widget.firstSetup && dataRoot.isEmpty) {
       _fail(
-        'Choose the standard task store or enter its full path.',
+        'Choose the default profile folder or enter a full path.',
         _dataRootNode,
       );
       return;
@@ -187,9 +185,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
       return;
     }
     for (final width in <int>[projects, tasks, details]) {
-      if (width < 10 || width > 60) {
+      if (width < viewerMinPanePercent || width > viewerMaxPanePercent) {
         _fail(
-          'Each pane width must be between 10 and 60 percent.',
+          'Each pane width must be between $viewerMinPanePercent and $viewerMaxPanePercent percent.',
           _projectsWidthNode,
         );
         return;
@@ -469,11 +467,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         children: <Widget>[
                           if (widget.firstSetup) ...<Widget>[
                             const Text(
-                              'The data root contains the project registry and '
-                              'project databases. It is not one project folder. '
-                              'The Tasks CLI path points to the matching '
-                              'tasks.exe. The viewer reads an existing store and '
-                              'never creates or migrates one.',
+                              'Choose the folder containing client.toml for '
+                              'your enrolled Tasks CLI. Use the tasks.exe '
+                              'from this viewer release. If you have no '
+                              'profile yet, ask your server administrator '
+                              'to enroll this computer.',
                             ),
                             const SizedBox(height: 16),
                           ],
@@ -519,9 +517,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                 _dataRoot.text.isEmpty,
                             decoration: const InputDecoration(
                               labelText: 'Data root (Alt+D)',
-                              helperText:
-                                  'Folder containing registry.json and the '
-                                  'project database files.',
+                              helperText: 'Folder containing the enrolled client.toml profile.',
                               border: OutlineInputBorder(),
                             ),
                           ),
@@ -531,7 +527,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               onPressed: _useStandardDataRoot,
                               icon: const Icon(ViewerIcons.taskStore),
                               label: const Text(
-                                'Use standard task store (Alt+O)',
+                                'Use default profile folder (Alt+O)',
                               ),
                             ),
                           ),

@@ -1,53 +1,31 @@
+//! Loopback viewer and packaging harness. The fixture lives until stdin closes.
 #![forbid(unsafe_code)]
-
+mod fixture;
 use clap::Parser;
-use rusqlite::TransactionBehavior;
-use tasks_cli::store::Store;
+use fixture::{pg, serve, wait_for_parent};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long)]
-    data_root: std::path::PathBuf,
-    #[arg(long)]
-    project: String,
-    #[arg(long, default_value_t = 10_000)]
-    tasks: u64,
-    #[arg(long, default_value_t = 50_000)]
-    events: u64,
+    /// Enroll an empty client directory against the in-process HTTPS fixture.
+    #[arg(long, required_unless_present = "database_only")]
+    data_root: Option<PathBuf>,
+    /// Emit a private connection file for a separate, real server binary.
+    #[arg(long, conflicts_with = "data_root")]
+    database_only: bool,
 }
 
-fn run(args: Args) -> Result<(), tasks_cli::AppError> {
-    let mut store = Store::open_rw(&args.data_root, &args.project)?;
-    let tx = store
-        .conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let body = "fixture body ".repeat(160);
-    for id in 1..=args.tasks {
-        tx.execute(
-            "INSERT INTO tasks(id,title,body,status,version,created_ms,updated_ms)
-             VALUES (?1,?2,?3,'draft',1,?4,?4)",
-            rusqlite::params![id as i64, format!("Performance task {id}"), body, id as i64],
-        )?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let scratch = tempfile::tempdir()?;
+    if let Some(client) = args.data_root {
+        fixture::prepare_client(&client)?;
+        let schema = pg::Schema::new(scratch.path());
+        serve(schema, &client, serde_json::json!({}))?;
+    } else {
+        let (_schema, config) = pg::test_schema(scratch.path());
+        wait_for_parent(&serde_json::json!({"config":config}))?;
     }
-    for index in 0..args.events {
-        let task_id = (index % args.tasks.max(1)) + 1;
-        tx.execute(
-            "INSERT INTO events(task_id,entity_type,operation,resulting_version,created_ms,snapshot_json)
-             VALUES (?1,'task','fixture',1,?2,'{}')",
-            rusqlite::params![task_id as i64, index as i64],
-        )?;
-    }
-    tx.execute(
-        "UPDATE project SET next_task_number=?1",
-        [args.tasks as i64 + 1],
-    )?;
-    tx.commit()?;
+    scratch.close()?;
     Ok(())
-}
-
-fn main() {
-    if let Err(error) = run(Args::parse()) {
-        eprintln!("{error}");
-        std::process::exit(error.exit_code());
-    }
 }

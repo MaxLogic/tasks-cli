@@ -22,6 +22,7 @@ pub fn transport_error(error: ClientError) -> AppError {
     let code = match error {
         ClientError::Configuration(_) => "remote_configuration",
         ClientError::Transport => "service_unavailable",
+        ClientError::RequestLimit { .. } => return AppError::validation(error.to_string()),
         ClientError::Redirect => "remote_redirect",
         ClientError::ResponseLimit => "remote_response_limit",
         ClientError::Export => "remote_export",
@@ -138,10 +139,7 @@ impl RemoteClient {
             private_ca,
             connect_timeout_seconds,
             request_timeout_seconds,
-        } = profile
-        else {
-            return Err(invalid_reply());
-        };
+        } = profile;
         profile.validate()?;
         let key = credentials::load_key(credential_file).map_err(credential_error)?;
         let identity = SigningIdentity {
@@ -165,10 +163,15 @@ impl RemoteClient {
             credential_id: *credential_id,
         })
     }
-    /// Explicit setup probes the live identity/readiness once. Ordinary
-    /// commands rely on signed per-request protocol and server UUID admission.
+    /// Enrollment and capability preflight check the live identity once.
+    /// Ordinary queries rely on per-request protocol and server UUID admission.
     pub fn info(&self) -> Result<Value, AppError> {
         let reply = self.read(Method::GET, "/v1/info", b"")?;
+        self.validate_info(&reply)?;
+        Ok(reply)
+    }
+
+    pub(super) fn validate_info(&self, reply: &Value) -> Result<(), AppError> {
         if reply["server_id"].as_str() != Some(self.server_id.to_string().as_str())
             || reply["ready"] != true
         {
@@ -203,7 +206,7 @@ impl RemoteClient {
                 "update required: client protocol {client}; server supports protocols {min}..={max}; update tasks-server before using this client"
             )));
         }
-        Ok(reply)
+        Ok(())
     }
     pub fn read(&self, method: Method, target: &str, payload: &[u8]) -> Result<Value, AppError> {
         parse_reply(
@@ -230,14 +233,7 @@ impl RemoteClient {
         request_id: Option<Uuid>,
     ) -> Result<ApiOutput, AppError> {
         let store = PendingStore::new(root)?;
-        let _lock = store.lock()?;
-        if !store.list()?.is_empty() {
-            return Err(AppError::Remote {
-                code: "pending_write",
-                message: "a previous write needs reconciliation; run tasks remote pending".into(),
-                request_id: None,
-            });
-        }
+        let _lock = store.begin_write()?;
         let mut request = PendingWrite::binary(self.server_id, self.credential_id, target, body)?;
         if let Some(id) = request_id {
             request.request_id = id;
@@ -274,10 +270,7 @@ impl RemoteClient {
         retain: bool,
     ) -> Result<ApiOutput, AppError> {
         let store = PendingStore::new(root)?;
-        let _lock = store.lock()?;
-        if !store.list()?.is_empty() {
-            return Err(AppError::Remote { code:"pending_write", message:"a previous write needs reconciliation; run tasks remote pending before another mutation".into(), request_id:None });
-        }
+        let _lock = store.begin_write()?;
         let mut request = PendingWrite::new(
             self.server_id,
             self.credential_id,

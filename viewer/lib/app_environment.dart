@@ -24,7 +24,7 @@ class ViewerEnvironment {
   /// Directory for viewer settings and recovery drafts.
   final String settingsRoot;
 
-  /// Task store root. Null until a settings file or launch argument provides
+  /// Enrolled client directory. Null until a settings file or launch argument provides
   /// one; the viewer never creates it.
   final String? dataRoot;
 
@@ -49,7 +49,7 @@ class ViewerEnvironment {
         '${Platform.pathSeparator}tasks-viewer';
   }
 
-  /// Standard task store created by the CLI migration.
+  /// Default client directory for the enrolled Windows CLI.
   static String defaultDataRoot() {
     final localAppData = Platform.environment['LOCALAPPDATA'];
     if (localAppData == null || localAppData.isEmpty) {
@@ -88,8 +88,8 @@ class ViewerEnvironment {
 
   /// Fills a plain launch from safe, read-only conventional locations.
   ///
-  /// Discovery never creates a store. The standard data root is accepted only
-  /// when its registry exists, and the bundled CLI only when the file exists.
+  /// A client may be enrolled before it binds any workspace. Look for its
+  /// profile and let the CLI verify the configuration during the probe.
   /// Arguments and saved settings have already won before this method runs.
   ViewerEnvironment withDiscoveredDefaults({
     String? standardDataRoot,
@@ -108,14 +108,18 @@ class ViewerEnvironment {
         : candidateRoot.contains(r'\')
         ? r'\'
         : Platform.pathSeparator;
-    final registryPath = '$candidateRoot${separator}registry.json';
+    final profilePath = '$candidateRoot${separator}client.toml';
     return ViewerEnvironment(
       launchArgs: launchArgs,
       settingsRoot: settingsRoot,
-      dataRoot: dataRoot ?? (exists(registryPath) ? candidateRoot : null),
+      dataRoot: dataRoot ?? (exists(profilePath) ? candidateRoot : null),
       tasksExe: tasksExe ?? (exists(candidateCli) ? candidateCli : null),
     );
   }
+
+  /// Use the same CLI/profile pair for the editor guard and the reader swap.
+  bool changesConnection(ViewerSettingsDraft draft) =>
+      draft.dataRoot != dataRoot || draft.cliPath != tasksExe;
 
   /// Same launch pointed at the paths saved from Settings.
   ViewerEnvironment withPaths({String? dataRoot, String? tasksExe}) =>

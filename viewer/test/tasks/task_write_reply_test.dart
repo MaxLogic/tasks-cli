@@ -1,7 +1,6 @@
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/controllers/task_controller.dart';
@@ -361,7 +360,92 @@ void main() {
     });
   }
 
-  testWidgets('main attachment patch keeps zero reads and stale End behavior', (
+  TaskDetail confirmAttachment(ModelViewerDriver d) {
+    final tasks = d.h.model.tasks!, base = d.h.model.detail!.detail!;
+    final updated = base.withAttachmentWrite(
+      version: base.version + 1,
+      updatedMs: 1800000000000,
+      attachments: base.attachments,
+    );
+    d.store.records[tasks.projectId]![base.id] = updated;
+    d.store.version++;
+    d.h.model.applyAttachmentWrite(
+      tasks.projectId,
+      updated,
+      0,
+      base.version,
+      historyVisible: false,
+    );
+    return updated;
+  }
+
+  for (final direction in SortDirection.values) {
+    for (final duringRefresh in [false, true]) {
+      testWidgets(
+        'attachment newest row ${direction.name} during refresh=$duringRefresh',
+        (tester) async {
+          final store = ModelStore(
+            count: 205,
+            delay: const Duration(milliseconds: 150),
+          );
+          final d = ModelViewerDriver(tester, store);
+          await d.mount();
+          final tasks = d.h.model.tasks!;
+          tasks.setSort(TaskSort.updated);
+          tasks.setDirection(direction);
+          await d.settle();
+          await d.select(ViewerRegion.tasks, 150);
+          final token = tasks.snapshotToken;
+          if (duringRefresh) {
+            unawaited(tasks.refresh());
+            await d.pump(50);
+            expect(store.activeReads, 1);
+          }
+          store.reads.clear();
+          store.detailRequests.clear();
+          final updated = confirmAttachment(d);
+          await d.settle();
+          final expected = direction == SortDirection.ascending ? 204 : 0;
+          expect(store.reads.map((r) => r.outcome), ['ok']);
+          expect(store.detailRequests, isEmpty);
+          expect(tasks.snapshotToken, isNot(token));
+          expect(tasks.selectedTaskId, updated.id);
+          expect(tasks.selectedIndex, expected);
+          expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, expected);
+          expect(d.h.model.detail!.detail, same(updated));
+          await d.close();
+        },
+      );
+    }
+  }
+
+  testWidgets('attachment row survives a failed snapshot refresh', (
+    tester,
+  ) async {
+    final store = ModelStore(count: 205);
+    final d = ModelViewerDriver(tester, store);
+    await d.mount();
+    await d.select(ViewerRegion.tasks, 150);
+    final tasks = d.h.model.tasks!;
+    store.failure = (_) => const ViewerCliErrorFailure(
+      code: 'locked',
+      message: 'locked',
+      exitCode: 4,
+    );
+    store.reads.clear();
+    store.detailRequests.clear();
+    final updated = confirmAttachment(d);
+    await d.settle();
+    expect(store.reads.map((r) => r.outcome), ['locked']);
+    expect(store.detailRequests, isEmpty);
+    expect(tasks.refreshFailure, isNotNull);
+    expect(tasks.selectedIndex, 150);
+    expect(tasks.selectedItem!.version, updated.version);
+    expect(d.h.model.detail!.detail, same(updated));
+    await d.close();
+  });
+
+  testWidgets('attachment write refreshes the snapshot before the first End', (
     tester,
   ) async {
     final store = ModelStore(count: 205);
@@ -369,28 +453,19 @@ void main() {
     await d.mount();
     try {
       await d.select(ViewerRegion.tasks, 150);
-      final tasks = d.h.model.tasks!, base = d.h.model.detail!.detail!;
+      final tasks = d.h.model.tasks!;
       final token = tasks.snapshotToken;
-      final updated = base.withAttachmentWrite(
-        version: base.version + 1,
-        updatedMs: base.updatedMs + 1,
-        attachments: base.attachments,
-      );
-      store.records[tasks.projectId]![base.id] = updated;
-      store.version++;
       store.reads.clear();
       store.detailRequests.clear();
-      d.h.model.applyAttachmentWrite(
-        tasks.projectId,
-        updated,
-        0,
-        base.version,
-        historyVisible: false,
-      );
+      final updated = confirmAttachment(d);
       await d.settle();
-      expect(store.reads, isEmpty);
+      expect(store.reads.map((r) => r.outcome), ['ok']);
       expect(store.detailRequests, isEmpty);
-      expect(tasks.snapshotToken, token);
+      expect(d.h.model.detail!.detail, same(updated));
+      expect(tasks.snapshotToken, isNot(token));
+      expect(tasks.selectedIndex, 150);
+      expect(tasks.isRowReady(204), isFalse);
+      store.reads.clear();
       final speech = <String>[];
       void recordSpeech() => speech.add(d.h.announcements.liveRegionText ?? '');
       d.h.announcements.addListener(recordSpeech);
@@ -400,18 +475,11 @@ void main() {
       } finally {
         d.h.announcements.removeListener(recordSpeech);
       }
-      expect(store.reads.map((r) => r.outcome), ['stale_snapshot', 'ok']);
-      expect(
-        speech,
-        contains(contains('Could not load row 205: store changed')),
-      );
-      expect(tasks.selectedIndex, 150);
-      expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, 150);
-      store.reads.clear();
-      await pressKey(tester, LogicalKeyboardKey.end);
-      await d.settle();
+      expect(speech.where((s) => s.contains('Could not load row')), isEmpty);
       expect(store.reads.map((r) => r.outcome), ['ok']);
       expect(tasks.selectedIndex, 204);
+      expect(tasks.pageFailure, isNull);
+      expect(store.overlaps, 0);
       expect(d.h.list(ViewerRegion.tasks).focusedRowIndex, 204);
     } finally {
       await d.close();

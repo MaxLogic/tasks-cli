@@ -194,6 +194,7 @@ Describe 'release UIA probe retry decision' {
             NodeCount = 70; ElapsedSeconds = 6.0; Backend = 'UIA'; WindowName = 'Tasks Viewer'
             Checks = [pscustomobject]@{ Ok = $true }
             SettingsChecks = [pscustomobject]@{ Ok = $true }; SettingsNodes = @(); ProcessId = 222
+            Shutdown = [pscustomobject]@{ ExitCode = 0; HeldAlert = $false }
         }
         $canned = @($bareTimeout, $success)
         $stub = {
@@ -215,8 +216,21 @@ Describe 'release UIA probe retry decision' {
         $script:attemptCalls.Count | Should -Be 2
         $result.Ok | Should -BeTrue
         $result.Retried | Should -BeTrue
+        $result.Shutdown.ExitCode | Should -Be 0
+        $result.Shutdown.HeldAlert | Should -BeFalse
         $result.FirstAttempt.NodeCount | Should -Be 1
         $result.FirstAttempt.ElapsedSeconds | Should -Be 45.0
+    }
+
+    It 'propagates a crash on close without relaunching the viewer' {
+        $stub = {
+            $script:attemptCalls.Add($true)
+            throw 'The packaged viewer crashed on close (exit -1073740791).'
+        }
+        { Invoke-ReleaseUiaProbe -BundleRoot $script:BundleRoot -DataRoot $script:DataRoot `
+                -SettingsRoot $script:SettingsRoot -ExpectedProjectName 'alpha' `
+                -AttemptFunction $stub } | Should -Throw '*crashed on close*'
+        $script:attemptCalls.Count | Should -Be 1
     }
 
     It 'does not retry a timeout whose final snapshot is not the bare FLUTTERVIEW signature' {

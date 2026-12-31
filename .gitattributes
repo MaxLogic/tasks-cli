@@ -1,0 +1,4 @@
+# Flutter writes LF even on Windows. Match the checkout to the generator.
+viewer/windows/flutter/generated_plugin_registrant.cc text eol=lf
+viewer/windows/flutter/generated_plugin_registrant.h text eol=lf
+viewer/windows/flutter/generated_plugins.cmake text eol=lf

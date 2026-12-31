@@ -259,7 +259,7 @@ fn validate_storage_path_for(path: &Path, platform: StoragePlatform) -> Result<(
     Ok(())
 }
 
-/// Validate the actual target path before opening or creating a database.
+/// Check the client state path before opening a file or creating a directory.
 /// Existing files and directories are canonicalized so local same-OS links
 /// work while links into a Windows, UNC, or remote mount fail closed.  For a
 /// new path, the nearest existing ancestor is checked because that is where

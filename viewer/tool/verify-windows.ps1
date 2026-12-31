@@ -9,7 +9,8 @@ run the Flutter gates and exercise the packaged release, keeping Flutter
 test-build evidence apart from packaged-release evidence and failing on a
 missing prerequisite.
 
-The release UIA gate opens one window against a synthetic store. It sends no
+Set TASKS_TEST_PG_CONFIG to a dedicated PostgreSQL 19 test connection file.
+The release UIA gate opens one window against a synthetic authority. It sends no
 keyboard or pointer input, does not drive NVDA, and does not access the real
 clipboard:
 
@@ -17,19 +18,20 @@ clipboard:
   2. builds the matching `tasks.exe` from the current source and hashes it.
      Every CLI build goes to `target/verify-cli`, never `target/release`,
      because the installed `tasks` command links to `target/release`;
-  3. seeds one throwaway CLI store in a unique temporary root outside the
+  3. seeds a temporary PostgreSQL schema and enrolled client in a unique temporary root outside the
      repository (two projects, every status and priority, labels, dependencies,
      Unicode text, a literal `%_` search case and one done row) and writes
      `fixture.json` beside it;
   4. runs `dart format`, `flutter analyze` and the full `flutter test` suite
-     with the fixture passed through `--dart-define`;
+     with one temporary authority at a time;
   5. runs the end-to-end viewer cases that drive the real widgets over that
      real store (`test/integration/viewer_e2e_headless_test.dart`);
   6. builds isolated test-hooks CLI/server binaries and a plain server; passes
      all integration defines to the full suite, preserving the shipped CLI;
   7. builds the Windows release and packages it with `package.ps1`, which
      launch-tests the copy from a path with spaces and non-ASCII characters;
-  8. launches the packaged release and checks its external Windows UIA tree;
+  8. checks the packaged accessibility tree and normal exit with the last
+     MSAA announcement still held by the external probe;
   9. writes `verify-summary.json` and `verify-summary.md` into the evidence
      root, including the V01..V13 rows that stay unavailable without a human.
 
@@ -102,6 +104,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'tool-paths.ps1')
+. (Join-Path $PSScriptRoot 'hosted-fixture.ps1')
 
 function Write-VerifyMessage {
     <#
@@ -612,6 +615,32 @@ function Initialize-ViewerVerifyFixture {
         throw "The fixture root '$FixtureRoot' already exists; pass a new -FixtureRoot."
     }
 
+    $helper = Join-Path (Split-Path -Parent $CliExecutable) 'tasks-test-fixture.exe'
+    $parent = Split-Path -Parent $FixtureRoot
+    $null = New-Item -ItemType Directory -Force -Path $parent
+    $authority = Open-HostedTestFixture -Executable $helper -Arguments @('--data-root', $FixtureRoot) `
+        -WorkingDirectory $parent -TimeoutSeconds $CommandTimeoutSeconds
+    try {
+        $fixture = Initialize-ViewerProjectData @PSBoundParameters
+        $fixture | Add-Member -NotePropertyName Authority -NotePropertyValue $authority
+        return $fixture
+    }
+    catch {
+        Close-HostedTestFixture -Fixture $authority
+        throw
+    }
+}
+
+function Initialize-ViewerProjectData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FixtureRoot,
+        [Parameter(Mandatory)][string]$CliExecutable,
+        [Parameter(Mandatory)][int]$Seed,
+        [int]$AlphaTaskCount = 28,
+        [int]$BetaTaskCount = 4,
+        [Parameter(Mandatory)][int]$CommandTimeoutSeconds
+    )
     $alphaDirectory = Join-Path $FixtureRoot 'projects/alpha'
     $betaDirectory = Join-Path $FixtureRoot 'projects/beta'
     $bodyDirectory = Join-Path $FixtureRoot 'bodies'
@@ -974,6 +1003,39 @@ function Assert-BundleHash {
     return [pscustomobject]@{ Checked = $checked; Findings = @($findings) }
 }
 
+function Invoke-ViewerUiaCheck {
+    # Use the same isolated, silent profile for the local and downloaded bundles.
+    param(
+        [Parameter(Mandatory)]$Fixture,
+        [Parameter(Mandatory)][string]$BundleRoot,
+        [Parameter(Mandatory)][string]$FixtureCli,
+        [Parameter(Mandatory)][string]$ProbeToolPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+    $manifest = Get-Content -LiteralPath $Fixture.ManifestPath -Raw | ConvertFrom-Json
+    $alpha = $manifest.projects[0]
+    $settingsFile = Join-Path $Fixture.SettingsRoot 'viewer-settings.json'
+    '{"schema_version":1,"announcement_mode":"nvdaOnly","bella_volume_percent":0}' |
+        Out-File -LiteralPath $settingsFile -Encoding utf8 -NoClobber
+    $arguments = @('-NoProfile', '-File', $ProbeToolPath,
+        '-BundleRoot', $BundleRoot, '-FixtureCli', $FixtureCli, '-DataRoot', $Fixture.Root,
+        '-SettingsRoot', $Fixture.SettingsRoot, '-ExpectedProjectName', "$($alpha.name) ($($alpha.project_key))",
+        '-ExpectedOpenCount', [string]$Fixture.AlphaOpen, '-ExpectedTotalCount', [string]$Fixture.AlphaTotal,
+        '-TimeoutSeconds', [string]$TimeoutSeconds)
+    # At most two startup waits (bare-FLUTTERVIEW retry), Settings readiness,
+    # alert delivery and normal close, plus cleanup.
+    return Invoke-CapturedProcess -FilePath (Get-Command pwsh -ErrorAction Stop).Source `
+        -Arguments $arguments -WorkingDirectory $WorkingDirectory -TimeoutSeconds (5 * $TimeoutSeconds + 30)
+}
+
+function Test-ViewerUiaProof {
+    param([Parameter(Mandatory)]$Proof)
+    return $Proof.Ok -and $Proof.SettingsChecks.Ok -and $Proof.Shutdown.ExitCode -eq 0 -and
+        ($Proof.AccessibilityBackend -eq 'UIA' -or
+            ($Proof.AccessibilityBackend -eq 'MSAA' -and $Proof.Shutdown.HeldAlert))
+}
+
 function Format-GateLog {
     <#
     .SYNOPSIS
@@ -1092,15 +1154,17 @@ function Invoke-VerifyWindows {
     $hookTargetDir = Assert-ToolOutputPath -Path "$cliTargetDir-test-hooks"
     $hookCli = Join-Path $hookTargetDir 'release/tasks.exe'
     $hookServer = Join-Path $hookTargetDir 'release/tasks-server.exe'
+    $fixtureHelper = Join-Path $hookTargetDir 'release/tasks-test-fixture.exe'
     $plainServer = Join-Path $cliTargetDir 'release/tasks-server.exe'
-    $hookBuildArgs = @('build', '--release', '--locked', '--bin', 'tasks', '--bin', 'tasks-server', '--features', 'server,test-hooks', '--target-dir', $hookTargetDir)
+    $hookBuildArgs = @('build', '--release', '--locked', '--bin', 'tasks', '--bin', 'tasks-server', '--bin', 'tasks-test-fixture', '--features', 'server,test-hooks', '--target-dir', $hookTargetDir)
     $plainBuildCommand = "cargo $($plainBuildArgs -join ' ')"
     $hookBuildCommand = "cargo $($hookBuildArgs -join ' ')"
-    $cliDefine = "TASKS_VIEWER_TEST_CLI=$hookCli"
+    $cliDefine = "TASKS_VIEWER_TEST_CLI=$CliExecutable"
     $integrationDefines = @(
         "--dart-define=TASKS_VIEWER_TEST_HOOK_CLI=$hookCli",
         "--dart-define=TASKS_VIEWER_TEST_CLIPBOARD_CLI=$hookCli",
-        "--dart-define=TASKS_VIEWER_TEST_SERVER=$hookServer",
+        "--dart-define=TASKS_VIEWER_TEST_SERVER=$plainServer",
+        "--dart-define=TASKS_VIEWER_TEST_FIXTURE=$fixtureHelper",
         "--dart-define=TASKS_VIEWER_TEST_HOOK_SERVER=$hookServer"
     )
     if ([string]::IsNullOrWhiteSpace($PackageToolPath)) {
@@ -1183,7 +1247,7 @@ function Invoke-VerifyWindows {
 
         foreach ($build in @(
                 @{ Arguments = $serverBuildArgs; Log = '01-cargo-build-server.txt'; Files = @($plainServer) }
-                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer) }
+                @{ Arguments = $hookBuildArgs; Log = '06-cargo-build-test-hooks.txt'; Files = @($hookCli, $hookServer, $fixtureHelper) }
             )) {
             $command = "cargo $($build.Arguments -join ' ')"
             Write-VerifyMessage -Message "verify: $command"
@@ -1198,12 +1262,6 @@ function Invoke-VerifyWindows {
                 if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
                     throw "The integration build did not produce '$file'."
                 }
-            }
-        }
-        $hookedCliText = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($hookCli))
-        foreach ($hook in @('TASKS_PRECOMMIT_READY_FILE', 'TASKS_HOLD_PRECOMMIT_MS')) {
-            if (-not $hookedCliText.Contains($hook, [System.StringComparison]::Ordinal)) {
-                throw "The test-hooks build at '$hookCli' still has no $hook string."
             }
         }
         Write-VerifyMessage -Message "verify: seeding the throwaway store in '$fixtureResolved'"
@@ -1268,14 +1326,32 @@ function Invoke-VerifyWindows {
             -Command 'flutter analyze --no-pub --fatal-infos' -Log $analyzeLog
 
         $fixtureDefine = "TASKS_VIEWER_E2E_FIXTURE=$($fixture.ManifestPath)"
+        if ($IncludeWindowedIntegration) {
+            Write-VerifyMessage -Message 'verify: windowed integration_test/viewer_test.dart -d windows (this opens a real window)'
+            $windowedResult = Invoke-FlutterCommand -Launcher $launcher `
+                -Arguments @('test', 'integration_test/viewer_test.dart', '-d', 'windows', '--reporter', 'expanded', "--dart-define=$fixtureDefine") `
+                -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
+            $windowedLog = Write-GateLog -EvidenceRoot $evidence -Name '12-windowed-integration.txt' `
+                -Text (Format-GateLog -Command "flutter test integration_test/viewer_test.dart -d windows --reporter expanded --dart-define=$fixtureDefine" -Result $windowedResult)
+            $windowedCounts = Get-FlutterTestCount -Text ($windowedResult.StdOut + "`n" + $windowedResult.StdErr)
+            if ($windowedResult.TimedOut -or $windowedResult.ExitCode -ne 0 -or $windowedCounts.Failed -gt 0 -or -not $windowedCounts.Succeeded) {
+                $windowedStatus = 'failed'
+                throw "The windowed integration run failed (+$($windowedCounts.Passed) ~$($windowedCounts.Skipped) -$($windowedCounts.Failed), exit $($windowedResult.ExitCode)); see $windowedLog"
+            }
+            $windowedStatus = 'passed'
+            Add-VerifyGate -Gates $gates -Id 'G12' -Name 'windowed integration (opt-in)' -Status 'passed' `
+                -Command "flutter test integration_test/viewer_test.dart -d windows --dart-define=$fixtureDefine" -Log $windowedLog `
+                -Detail "passed $($windowedCounts.Passed), skipped $($windowedCounts.Skipped); this gate opens a real window and is never part of the default run"
+        }
+        Close-HostedTestFixture -Fixture $fixture.Authority
         $goldenDefine = "TASKS_VIEWER_GOLDEN_BASELINE=$GoldenBaseline"
         $fullJsonReport = Join-Path $evidence '05-flutter-test-events.json'
-        Write-VerifyMessage -Message 'verify: flutter test (full suite against isolated fixture binaries)'
+        Write-VerifyMessage -Message 'verify: flutter test (unit and integration suites, with the seeded viewer cases in G08)'
         $fullResult = Invoke-FlutterCommand -Launcher $launcher `
-            -Arguments (@('test', '--reporter', 'expanded', '--file-reporter', "json:$fullJsonReport", "--dart-define=$fixtureDefine", "--dart-define=$cliDefine", "--dart-define=$goldenDefine") + $integrationDefines) `
+            -Arguments (@('test', '--concurrency=1', '--exclude-tags=seededViewer', '--reporter', 'expanded', '--file-reporter', "json:$fullJsonReport", "--dart-define=$cliDefine", "--dart-define=$goldenDefine") + $integrationDefines) `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
         $fullLog = Write-GateLog -EvidenceRoot $evidence -Name '05-flutter-test-full.txt' `
-            -Text (Format-GateLog -Command "flutter test --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$fixtureDefine --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Result $fullResult)
+            -Text (Format-GateLog -Command "flutter test --concurrency=1 --exclude-tags=seededViewer --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Result $fullResult)
         $fullCounts = Get-FlutterTestCount -Text ($fullResult.StdOut + "`n" + $fullResult.StdErr)
         if ($fullResult.TimedOut) {
             throw "The full Flutter suite did not finish within $GateTimeoutSeconds s; see $fullLog"
@@ -1286,8 +1362,8 @@ function Invoke-VerifyWindows {
         $consoleWindowProof = Assert-FlutterSkippedTest -ReportPath $fullJsonReport `
             -SkippedCount $fullCounts.Skipped -HasConsoleWindow $hasConsoleWindow
         $fullDetail = "passed $($fullCounts.Passed); skipped $($fullCounts.Skipped); named skip report: $fullJsonReport"
-        Add-VerifyGate -Gates $gates -Id 'G05' -Name 'flutter test (full suite)' -Status 'passed' `
-            -Command "flutter test --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$fixtureDefine --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Log $fullLog `
+        Add-VerifyGate -Gates $gates -Id 'G05' -Name 'flutter test (seeded viewer cases run separately in G08)' -Status 'passed' `
+            -Command "flutter test --concurrency=1 --exclude-tags=seededViewer --reporter expanded --file-reporter json:$fullJsonReport --dart-define=$cliDefine --dart-define=$goldenDefine $($integrationDefines -join ' ')" -Log $fullLog `
             -Detail "$fullDetail; golden_baseline: $GoldenBaseline; console_window_proof: $consoleWindowProof"
 
         Write-VerifyMessage -Message 'verify: the acknowledgement-loss case with the test-hooks CLI'
@@ -1339,6 +1415,8 @@ function Invoke-VerifyWindows {
             -Command "flutter test test/integration/viewer_e2e_headless_test.dart --dart-define=$e2eDefine" -Log $e2eLog `
             -Detail "passed $($e2eCounts.Passed), skipped 0, on a freshly seeded store"
 
+        # G10 needs this enrollment to check the packaged CLI, even on
+        # headless runners where the separate window check is unavailable.
         Write-VerifyMessage -Message 'verify: flutter build windows --release'
         $windowsBuild = Invoke-FlutterCommand -Launcher $launcher -Arguments @('build', 'windows', '--release') `
             -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
@@ -1362,10 +1440,15 @@ function Invoke-VerifyWindows {
             }
             Invoke-PackageTool -ViewerRoot $viewerFull -RepositoryRoot $repositoryFull -OutputRoot $selectedPackageOutput `
                 -CliExecutable $packageCliExecutable -EvidenceRoot $evidence -WorkingRoot $packageWorkingRoot `
-                -PackageParentRoot $selectedPackageParent -PackageSourceRoot $selectedPackageSource
+                -PackageParentRoot $selectedPackageParent -PackageSourceRoot $selectedPackageSource `
+                -LaunchClientRoot $e2eFixtureResolved
         }
+        Close-HostedTestFixture -Fixture $e2eFixture.Authority
         $packageHash = Assert-BundleHash -BundleRoot $packageResult.OutputRoot
         $packageFindings = @($packageResult.Findings)
+        if ($null -eq $packageResult.LaunchTest -or $packageResult.LaunchTest.ProtocolVersion -ne 1) {
+            $packageFindings += 'The packaged CLI did not confirm hosted viewer protocol 1 with the test client.'
+        }
         $hashFindings = @($packageHash.Findings)
         foreach ($finding in $packageFindings) {
             $findings.Add("packaging: $finding")
@@ -1404,7 +1487,7 @@ function Invoke-VerifyWindows {
             $packageLines.Add("hash_finding: $finding")
         }
         $packageLog = Write-GateLog -EvidenceRoot $evidence -Name '11-package.txt' -Text ($packageLines -join "`n")
-        if (-not $packageResult.Ok -or $hashFindings.Count -gt 0) {
+        if (-not $packageResult.Ok -or $packageFindings.Count -gt 0 -or $hashFindings.Count -gt 0) {
             throw "The packaged bundle has $($packageFindings.Count) finding(s) and $($hashFindings.Count) hash finding(s); see $packageLog"
         }
         Add-VerifyGate -Gates $gates -Id 'G10' -Name 'portable release bundle' -Status 'passed' `
@@ -1425,27 +1508,9 @@ function Invoke-VerifyWindows {
                 -CliExecutable $hookCli `
                 -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
                 -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
-            $fixtureManifest = Get-Content -LiteralPath $uiaFixture.ManifestPath -Raw | ConvertFrom-Json
-            $uiaAlphaProject = $fixtureManifest.projects[0]
-            # The Projects pane row renders ProjectItem.displayName ("name (KEY)"),
-            # per viewer/spec.md section 11 ("Project rows and the selected-project
-            # summary show the key next to the name"); match the same keyed label
-            # here rather than the bare name.
-            $uiaExpectedProjectName = "$($uiaAlphaProject.name) ($($uiaAlphaProject.project_key))"
-            $uiaCommand = (Get-Command -Name 'pwsh' -ErrorAction Stop).Source
-            $uiaArguments = @('-NoProfile', '-File', $UiaProbeToolPath,
-                '-BundleRoot', $packageResult.OutputRoot,
-                '-FixtureCli', $hookCli,
-                '-DataRoot', $uiaFixtureResolved,
-                '-SettingsRoot', $uiaFixture.SettingsRoot,
-                '-ExpectedProjectName', $uiaExpectedProjectName,
-                '-ExpectedOpenCount', [string]$uiaFixture.AlphaOpen,
-                '-ExpectedTotalCount', [string]$uiaFixture.AlphaTotal,
-                '-TimeoutSeconds', [string]$UiaTimeoutSeconds)
-            # At most two startup waits (bare-FLUTTERVIEW retry) and one Settings
-            # readiness wait, plus process startup and both cleanup waits.
-            $uiaResult = Invoke-CapturedProcess -FilePath $uiaCommand -Arguments $uiaArguments `
-                -WorkingDirectory $viewerFull -TimeoutSeconds (3 * $UiaTimeoutSeconds + 30)
+            $uiaResult = Invoke-ViewerUiaCheck -Fixture $uiaFixture -BundleRoot $packageResult.OutputRoot `
+                -FixtureCli $hookCli -ProbeToolPath $UiaProbeToolPath -WorkingDirectory $viewerFull `
+                -TimeoutSeconds $UiaTimeoutSeconds
             $uiaLog = Write-GateLog -EvidenceRoot $evidence -Name '12-release-uia.txt' `
                 -Text (Format-GateLog -Command 'pwsh -NoProfile -File viewer/tool/verify-release-uia.ps1 (packaged release)' -Result $uiaResult)
             if ($uiaResult.TimedOut -or $uiaResult.ExitCode -ne 0) {
@@ -1458,7 +1523,7 @@ function Invoke-VerifyWindows {
             $builtAppImage = if ([string]::IsNullOrWhiteSpace($selectedPackageSource)) {
                 Join-Path $viewerFull 'build/windows/x64/runner/Release/data/app.so'
             } else { Join-Path $selectedPackageSource 'data/app.so' }
-            if (-not $uiaProof.Ok -or -not $uiaProof.SettingsChecks.Ok -or
+            if (-not (Test-ViewerUiaProof $uiaProof) -or
                 $uiaProof.ViewerSha256 -ne $packageResult.ViewerExeSha256 -or
                 $uiaProof.CliSha256 -ne $packageResult.CliExeSha256 -or
                 $uiaProof.FixtureCliSha256 -ne (Get-FileSha256 -Path $hookCli) -or
@@ -1471,29 +1536,19 @@ function Invoke-VerifyWindows {
             $uiaStatus = 'passed'
             Add-VerifyGate -Gates $gates -Id 'G11' -Name 'packaged release UI Automation' -Status 'passed' `
                 -Command 'viewer/tool/verify-release-uia.ps1' -Log $uiaLog `
-                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes; project region and Settings exposed; app.so sha256 $($uiaProof.AppSha256)"
+                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes, project region and Settings exposed, held alert $($uiaProof.Shutdown.HeldAlert), exit $($uiaProof.Shutdown.ExitCode), app.so sha256 $($uiaProof.AppSha256)"
         }
 
-        if ($IncludeWindowedIntegration) {
-            Write-VerifyMessage -Message 'verify: windowed integration_test/viewer_test.dart -d windows (this opens a real window)'
-            $windowedResult = Invoke-FlutterCommand -Launcher $launcher `
-                -Arguments @('test', 'integration_test/viewer_test.dart', '-d', 'windows', '--reporter', 'expanded', "--dart-define=$fixtureDefine") `
-                -WorkingDirectory $viewerFull -TimeoutSeconds $GateTimeoutSeconds
-            $windowedLog = Write-GateLog -EvidenceRoot $evidence -Name '12-windowed-integration.txt' `
-                -Text (Format-GateLog -Command "flutter test integration_test/viewer_test.dart -d windows --reporter expanded --dart-define=$fixtureDefine" -Result $windowedResult)
-            $windowedCounts = Get-FlutterTestCount -Text ($windowedResult.StdOut + "`n" + $windowedResult.StdErr)
-            if ($windowedResult.TimedOut -or $windowedResult.ExitCode -ne 0 -or $windowedCounts.Failed -gt 0 -or -not $windowedCounts.Succeeded) {
-                $windowedStatus = 'failed'
-                throw "The windowed integration run failed (+$($windowedCounts.Passed) ~$($windowedCounts.Skipped) -$($windowedCounts.Failed), exit $($windowedResult.ExitCode)); see $windowedLog"
-            }
-            $windowedStatus = 'passed'
-            Add-VerifyGate -Gates $gates -Id 'G12' -Name 'windowed integration (opt-in)' -Status 'passed' `
-                -Command "flutter test integration_test/viewer_test.dart -d windows --dart-define=$fixtureDefine" -Log $windowedLog `
-                -Detail "passed $($windowedCounts.Passed), skipped $($windowedCounts.Skipped); this gate opens a real window and is never part of the default run"
-        }
     }
     catch {
         $failure = $_.Exception.Message
+    }
+
+    foreach ($seeded in @($fixture, $e2eFixture, $uiaFixture)) {
+        if ($null -ne $seeded) {
+            try { Close-HostedTestFixture -Fixture $seeded.Authority }
+            catch { $findings.Add("PostgreSQL fixture shutdown failed. $($_.Exception.Message)") }
+        }
     }
 
     foreach ($rootEntry in @(
@@ -1522,18 +1577,14 @@ function Invoke-VerifyWindows {
     $commit = $null
     $dirty = $null
     try {
-        $commitResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'rev-parse', 'HEAD') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        if ($commitResult.ExitCode -eq 0) {
-            $commit = $commitResult.StdOut.Trim()
-        }
-        $statusResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'status', '--porcelain') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        $dirty = -not [string]::IsNullOrWhiteSpace($statusResult.StdOut)
-        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $statusResult.StdOut
+        $identity = Get-SourceIdentity -RepositoryRoot $repositoryFull
+        $commit = $identity.Commit
+        $dirty = $identity.Dirty
+        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $identity.Status
     }
     catch {
         $dirty = $null
+        $findings.Add("Source status unavailable. $($_.Exception.Message)")
     }
 
     $viewerExePath = Join-Path -Path $viewerFull -ChildPath 'build/windows/x64/runner/Release/tasks_viewer.exe'

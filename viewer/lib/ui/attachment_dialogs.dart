@@ -1,7 +1,6 @@
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../controllers/attachment_controller.dart';
@@ -253,6 +252,7 @@ class AttachmentPanelState extends State<AttachmentPanel> {
   Future<void> detach() async {
     final returnToList = list.hasListFocus;
     final previousFocus = FocusManager.instance.primaryFocus;
+    final previousRegion = widget.api?.activeRegion;
     final before = List<AttachmentSummary>.of(c.task.attachments);
     final indices = list.selectedIndices.toList()..sort();
     final selected = [for (final i in indices) before[i]];
@@ -261,7 +261,64 @@ class AttachmentPanelState extends State<AttachmentPanel> {
       c.noSelection();
       return;
     }
-    final succeeded = await c.detachMany(
+    final controller = c;
+    void restoreFocus(bool succeeded) {
+      if (!mounted || controller != c || !controller.current) return;
+      // Flutter parks focus on the root scope while Windows is inactive.
+      // Read the suspended target before layout disposes the detached row.
+      final manager = FocusManager.instance;
+      final suspended = manager.primaryFocus == manager.rootScope
+          ? FocusScope.of(context).focusedChild
+          : null;
+      final suspendedInList =
+          suspended?.context
+              ?.findAncestorWidgetOfExactType<AccessibleVirtualList>()
+              ?.controller ==
+          list;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || controller != c || !controller.current) return;
+        int? nearest;
+        if (succeeded) {
+          // Choose the closest survivor in original positions, preferring
+          // the following row when both neighbours are equally close.
+          final remaining = c.task.attachments;
+          var distance = before.length + 1;
+          for (var i = 0; i < remaining.length; i++) {
+            final old = before.indexWhere((item) => item.id == remaining[i].id);
+            final gap = old < 0 ? before.length : (old - focused).abs();
+            if (gap < distance || (gap == distance && old >= focused)) {
+              distance = gap;
+              nearest = i;
+            }
+          }
+          list.selectIndex(nearest);
+        }
+
+        // A mouse click can start Detach with focus in another pane. Only
+        // yield to a control or region the user chose during the operation.
+        final api = widget.api;
+        if (api?.hasOpenModal == true || api?.activeRegion != previousRegion) {
+          return;
+        }
+        final inactive = manager.primaryFocus == manager.rootScope;
+        final primary = inactive ? suspended : manager.primaryFocus;
+        final inList = inactive ? suspendedInList : list.hasListFocus;
+        if (primary != null &&
+            primary is! FocusScopeNode &&
+            primary != previousFocus &&
+            !inList) {
+          return;
+        }
+        if (succeeded || returnToList) {
+          if (nearest != null) list.goToIndex(nearest);
+          list.focusRegion();
+        } else if (previousFocus?.canRequestFocus == true) {
+          previousFocus!.requestFocus();
+        }
+      });
+    }
+
+    final succeeded = await controller.detachMany(
       selected,
       () =>
           widget.api?.settings.confirmationEnabled(
@@ -292,33 +349,9 @@ class AttachmentPanelState extends State<AttachmentPanel> {
               ),
               CommandScope.attachmentDetach,
             ),
+      onDetached: () => restoreFocus(true),
     );
-    if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (succeeded) {
-        // Compare original positions so removing rows before the focused row
-        // does not turn an adjacent survivor into an unrelated index jump.
-        final remaining = c.task.attachments;
-        int? nearest;
-        var distance = before.length + 1;
-        for (var i = 0; i < remaining.length; i++) {
-          final old = before.indexWhere((item) => item.id == remaining[i].id);
-          final gap = old < 0 ? before.length : (old - focused).abs();
-          if (gap < distance || (gap == distance && old >= focused)) {
-            distance = gap;
-            nearest = i;
-          }
-        }
-        list.selectIndex(nearest);
-        if (nearest != null) list.goToIndex(nearest);
-        list.focusRegion();
-      } else if (returnToList) {
-        list.focusRegion();
-      } else if (previousFocus?.canRequestFocus == true) {
-        previousFocus!.requestFocus();
-      }
-    });
+    if (!succeeded) restoreFocus(false);
   }
 
   Future<void> view() async {
@@ -364,8 +397,12 @@ class AttachmentPanelState extends State<AttachmentPanel> {
     final hint = target == null
         ? 'Select an attachment first'
         : '$action ${target.name}';
+    return _actionHint(hint, child);
+  }
+
+  Widget _actionHint(String hint, Widget child, {String? tooltip}) {
     return Tooltip(
-      message: hint,
+      message: tooltip ?? hint,
       excludeFromSemantics: true,
       child: MergeSemantics(
         child: Semantics(hint: hint, child: child),
@@ -443,21 +480,22 @@ class AttachmentPanelState extends State<AttachmentPanel> {
                   label: const Text('Save as (Alt+S)'),
                 ),
               ),
-              Tooltip(
-                message: 'Detach selected attachments (Delete on the attachment list)',
-                child: Semantics(
-                  hint: 'Delete also detaches the selected attachments from the list',
-                  child: TextButton.icon(
-                    onPressed: detach,
-                    icon: const Icon(ViewerIcons.detach),
-                    label: const Text('Detach (Alt+X)'),
-                  ),
+              _actionHint(
+                'Delete also detaches the selected attachments from the list',
+                TextButton.icon(
+                  onPressed: detach,
+                  icon: const Icon(ViewerIcons.detach),
+                  label: const Text('Detach (Alt+X)'),
                 ),
+                tooltip: 'Detach selected attachments (Delete on the attachment list)',
               ),
             ],
           ),
-          if (c.disabledReason != null) Text(c.disabledReason!),
-          if (c.notice != null) Text(c.notice!),
+          // Keep the text readable without naming the entire list after it.
+          if (c.disabledReason case final reason?)
+            Semantics(container: true, child: Text(reason)),
+          if (c.notice case final notice?)
+            Semantics(container: true, child: Text(notice)),
           if (c.clipboardRetryAvailable)
             TextButton(
               onPressed: c.enabled ? paste : null,

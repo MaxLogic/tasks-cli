@@ -1,20 +1,13 @@
-use crate::bulk::BulkRun;
 use crate::error::AppError;
 use crate::model::{
-    render_keyed_task_id, AddedAttachment, AttachmentRecord, HistoryEvent, ImportProblem,
-    ImportReport, ProblemCounts, RuleRecord, ShowTask, TaskSummary,
+    render_keyed_task_id, AddedAttachment, AttachmentRecord, HistoryEvent, RuleRecord, ShowTask,
+    TaskSummary,
 };
 use crate::viewer::{
     ViewerArchivePayload, ViewerInfoPayload, ViewerProjectsPayload, ViewerShowPayload,
     ViewerTasksPayload, ViewerUpdatePayload,
 };
 use serde::Serialize;
-
-#[derive(Serialize)]
-pub struct ImportFileReport {
-    pub path: String,
-    pub report: ImportReport,
-}
 
 /// `show` with one ID: the task fields at top level, plus the shared rules
 /// only when `--rules` was passed.
@@ -170,43 +163,9 @@ pub enum CommandPayload {
     RulesSet {
         version: u64,
     },
-    Import {
-        path: String,
-        report: ImportReport,
-        problems: Vec<ImportProblem>,
-        problem_counts: ProblemCounts,
-        already_imported: bool,
-        applied: bool,
-    },
-    ImportBatch {
-        files: Vec<ImportFileReport>,
-        problems: Vec<ImportProblem>,
-        problem_counts: ProblemCounts,
-        already_imported: bool,
-        applied: bool,
-    },
     Export {
         out: String,
         task_count: usize,
-    },
-    BulkImport(BulkRun),
-    Backup {
-        out: String,
-        bytes: u64,
-    },
-    Migrate {
-        from_version: i32,
-        to_version: i32,
-        backup_path: Option<String>,
-    },
-    Doctor {
-        db_path: String,
-        project_id: String,
-        schema_version: i32,
-        sqlite_version: String,
-        attachment_blobs: u64,
-        attachment_stored_bytes: u64,
-        attachment_quota_bytes: u64,
     },
     ViewerArchive(ViewerArchivePayload),
     ViewerInfo(ViewerInfoPayload),
@@ -320,127 +279,80 @@ impl Envelope {
     }
 
     fn bound_title(title: &str) -> String {
-        let trimmed = title.trim();
-        if trimmed.chars().count() > 120 {
-            trimmed.chars().take(120).collect::<String>()
-        } else {
-            trimmed.to_string()
-        }
-    }
-
-    fn import_report_lines(&self, report: &ImportReport) -> String {
-        let mut out = format!("tasks: {}\n", report.task_count);
-        out.push_str(&format!("rules: {}\n", report.rules.len()));
-        let duplicates = report
-            .duplicate_ids
-            .iter()
-            .map(|id| self.rid(*id))
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push_str(&format!(
-            "duplicates: {}\n",
-            if duplicates.is_empty() {
-                "none"
-            } else {
-                &duplicates
-            }
-        ));
-        out.push_str(&format!("source_sha256: {}\n", report.source_sha256));
-        for task in &report.tasks {
-            let consumed = task.consumed_metadata.join(",");
-            let deps = task
-                .deps
-                .iter()
-                .map(|dep| self.rid(*dep))
-                .collect::<Vec<_>>()
-                .join(",");
-            out.push_str(&format!(
-                "{0} {1} {2} consumed=[{3}] deps=[{4}] {5}\n",
-                self.rid(task.id),
-                task.status,
-                task.section,
-                consumed,
-                deps,
-                task.title
-            ));
-        }
-        for section in &report.sections {
-            let status = section
-                .status
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unmapped".to_string());
-            out.push_str(&format!(
-                "section: {} status={} contains_tasks={}\n",
-                section.heading, status, section.contains_tasks
-            ));
-        }
-        for range in &report.unassigned_ranges {
-            out.push_str(&format!(
-                "unassigned: {}-{} {}\n",
-                range.start_byte, range.end_byte, range.preview
-            ));
-        }
-        let ambiguous = report.ambiguous_sections.join(",");
-        out.push_str(&format!(
-            "ambiguous_sections: {}\n",
-            if ambiguous.is_empty() {
-                "none"
-            } else {
-                &ambiguous
-            }
-        ));
-        out.push_str(&format!(
-            "has_unknown_content: {}\n",
-            report.has_unknown_content
-        ));
-        out.push_str(&format!("has_bom: {}\n", report.has_bom));
-        for warning in &report.warnings {
-            out.push_str(&format!("warning: {warning}\n"));
-        }
-        out
-    }
-
-    /// The count line always comes first, then every problem in one list.
-    fn import_problem_lines(problems: &[ImportProblem], counts: &ProblemCounts) -> String {
-        let mut out = format!("problems: {}\n", counts.line());
-        for problem in problems {
-            out.push_str(&format!("problem: {}\n", problem.message));
-        }
-        out
+        title.trim().chars().take(120).collect()
     }
 
     pub fn text(&self) -> String {
         match &self.data {
-            CommandPayload::AttachmentAdd { display_id, status, version, event_id, attachments, .. } => {
-                let mut out = format!("id: {display_id}\nstatus: {status}\nversion: {version}\nevent_id: {}\n", event_id.map_or_else(|| "null".into(), |id| id.to_string()));
+            CommandPayload::AttachmentAdd {
+                display_id,
+                status,
+                version,
+                event_id,
+                attachments,
+                ..
+            } => {
+                let mut out = format!(
+                    "id: {display_id}\nstatus: {status}\nversion: {version}\nevent_id: {}\n",
+                    event_id.map_or_else(|| "null".into(), |id| id.to_string())
+                );
                 for item in attachments {
-                    out.push_str(&format!("attached: {}\n", Self::attachment_line(&item.attachment)));
+                    out.push_str(&format!(
+                        "attached: {}\n",
+                        Self::attachment_line(&item.attachment)
+                    ));
                 }
                 out
             }
-            CommandPayload::AttachmentDetach { display_id, status, version, event_id, detached, .. } => {
-                let mut out = format!("id: {display_id}\nstatus: {status}\nversion: {version}\nevent_id: {}\n", event_id.map_or_else(|| "null".into(), |id| id.to_string()));
-                for id in detached { out.push_str(&format!("detached: A{id}\n")); }
+            CommandPayload::AttachmentDetach {
+                display_id,
+                status,
+                version,
+                event_id,
+                detached,
+                ..
+            } => {
+                let mut out = format!(
+                    "id: {display_id}\nstatus: {status}\nversion: {version}\nevent_id: {}\n",
+                    event_id.map_or_else(|| "null".into(), |id| id.to_string())
+                );
+                for id in detached {
+                    out.push_str(&format!("detached: A{id}\n"));
+                }
                 out
             }
-            CommandPayload::AttachmentList { items, has_more, next_after, .. } => {
+            CommandPayload::AttachmentList {
+                items,
+                has_more,
+                next_after,
+                ..
+            } => {
                 let mut out = String::new();
                 for item in items {
                     out.push_str(&Self::attachment_line(&item.attachment));
-                    if item.detached_ms.is_some() { out.push_str("\tdetached"); }
+                    if item.detached_ms.is_some() {
+                        out.push_str("\tdetached");
+                    }
                     out.push('\n');
                 }
                 out.push_str(&format!("has_more: {has_more}\n"));
-                if let Some(next) = next_after { out.push_str(&format!("next_after: {next}\n")); }
+                if let Some(next) = next_after {
+                    out.push_str(&format!("next_after: {next}\n"));
+                }
                 out
             }
-            CommandPayload::AttachmentGet { items, .. } => items.iter().map(|item| format!("{}\n", item.path)).collect(),
+            CommandPayload::AttachmentGet { items, .. } => items
+                .iter()
+                .map(|item| format!("{}\n", item.path))
+                .collect(),
             CommandPayload::AttachmentClipboard { items, token, .. } => {
                 let mut out = String::new();
                 for item in items {
                     let description = item.path.as_deref().unwrap_or(&item.name);
-                    out.push_str(&format!("{}\t{} bytes\t{description}\n", item.source, item.original_size));
+                    out.push_str(&format!(
+                        "{}\t{} bytes\t{description}\n",
+                        item.source, item.original_size
+                    ));
                 }
                 out.push_str(&format!("token: {token}\n"));
                 out
@@ -508,16 +420,29 @@ impl Envelope {
                     .map(|item| self.summary_line(item))
                     .collect::<String>();
                 out.push_str(&format!("has_more: {has_more}\n"));
-                if let Some(next) = next_after { out.push_str(&format!("next_after: {next}\n")); }
+                if let Some(next) = next_after {
+                    out.push_str(&format!("next_after: {next}\n"));
+                }
                 out
             }
-            CommandPayload::Unlocks { items, has_more, next_offset } => {
+            CommandPayload::Unlocks {
+                items,
+                has_more,
+                next_offset,
+            } => {
                 let mut out = String::new();
                 for item in items {
-                    out.push_str(&format!("{}\tdirect_open_dependents={}\timmediately_runnable={}\n", self.summary_line(&item.task).trim_end(), item.direct_open_dependents, item.immediately_runnable));
+                    out.push_str(&format!(
+                        "{}\tdirect_open_dependents={}\timmediately_runnable={}\n",
+                        self.summary_line(&item.task).trim_end(),
+                        item.direct_open_dependents,
+                        item.immediately_runnable
+                    ));
                 }
                 out.push_str(&format!("has_more: {has_more}\n"));
-                if let Some(next) = next_offset { out.push_str(&format!("next_offset: {next}\n")); }
+                if let Some(next) = next_offset {
+                    out.push_str(&format!("next_offset: {next}\n"));
+                }
                 out
             }
             CommandPayload::Search {
@@ -545,7 +470,7 @@ impl Envelope {
                 }
                 out
             }
-            CommandPayload::Enrich {text,..} => text.clone(),
+            CommandPayload::Enrich { text, .. } => text.clone(),
             CommandPayload::Show(show) => {
                 let mut out = self.show_lines(&show.task);
                 out.push_str(&Self::rules_lines(show.rule_version, show.rules.as_deref()));
@@ -599,121 +524,36 @@ impl Envelope {
                 }
                 out
             }
-            CommandPayload::ProjectHistory { items, has_more, next_after } => {
+            CommandPayload::ProjectHistory {
+                items,
+                has_more,
+                next_after,
+            } => {
                 let mut out = String::new();
                 for event in items {
-                    out.push_str(&format!("{}\t{}\t{}\n", event.event_id, event.operation, event.created_ms));
-                    out.push_str(&format!("snapshot: {}\nattribution: {}\n", event.snapshot, serde_json::json!(event.attribution)));
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\n",
+                        event.event_id, event.operation, event.created_ms
+                    ));
+                    out.push_str(&format!(
+                        "snapshot: {}\nattribution: {}\n",
+                        event.snapshot,
+                        serde_json::json!(event.attribution)
+                    ));
                 }
                 out.push_str(&format!("has_more: {has_more}\n"));
-                if let Some(next) = next_after { out.push_str(&format!("next_after: {next}\n")); }
+                if let Some(next) = next_after {
+                    out.push_str(&format!("next_after: {next}\n"));
+                }
                 out
             }
             CommandPayload::RulesShow(rules) => {
                 format!("version: {}\n{}\n", rules.version, rules.body)
             }
             CommandPayload::RulesSet { version } => format!("version: {version}\n"),
-            CommandPayload::Import {
-                path,
-                report,
-                problems,
-                problem_counts,
-                already_imported,
-                applied,
-            } => {
-                let mut out = format!(
-                    "file: {path}\napplied: {applied}\nalready_imported: {already_imported}\n{}",
-                    self.import_report_lines(report)
-                );
-                out.push_str(&Self::import_problem_lines(problems, problem_counts));
-                out
-            }
-            CommandPayload::ImportBatch {
-                files,
-                problems,
-                problem_counts,
-                already_imported,
-                applied,
-            } => {
-                let mut out = format!(
-                    "files: {}\napplied: {applied}\nalready_imported: {already_imported}\n",
-                    files.len()
-                );
-                for entry in files {
-                    out.push_str(&format!("file: {}\n", entry.path));
-                    out.push_str(&self.import_report_lines(&entry.report));
-                }
-                out.push_str(&Self::import_problem_lines(problems, problem_counts));
-                out
-            }
             CommandPayload::Export { out, task_count } => {
                 format!("out: {out}\ntasks: {task_count}\n")
             }
-            CommandPayload::BulkImport(run) => {
-                let summary = &run.summary;
-                let mut out = format!(
-                    "mode: {}\nscan_root: {}\nreport_dir: {}\ncandidates: {}\nrecognized: {}\nrecognized_with_warnings: {}\nunrecognized: {}\nexcluded: {}\napplied_projects: {}\nverified_projects: {}\nfailed_projects: {}\nquarantined_files: {}\ndeleted_quarantined_files: {}\nreports: run.jsonl={} summary.md={} unrecognized.md={}\n",
-                    if summary.apply { "apply" } else { "dry run" },
-                    summary.scan_root,
-                    summary.report_dir,
-                    summary.candidates,
-                    summary.recognized,
-                    summary.recognized_with_warnings,
-                    summary.unrecognized,
-                    summary.excluded,
-                    summary.applied_projects,
-                    summary.verified_projects,
-                    summary.failed_projects,
-                    summary.quarantined_files,
-                    summary.deleted_quarantined_files,
-                    run.reports.run_jsonl,
-                    run.reports.summary_md,
-                    run.reports.unrecognized_md,
-                );
-                for candidate in &run.candidates {
-                    if let Some(problem) = &candidate.key_problem {
-                        out.push_str(&format!("key_problem: {problem}\n"));
-                    }
-                }
-                if let Some(manifest) = &run.reports.quarantine_manifest {
-                    out.push_str(&format!("quarantine_manifest: {manifest}\n"));
-                }
-                for candidate in &run.candidates {
-                    out.push_str(&format!(
-                        "- {} [{}] project={} key={} tasks={} applied={} verified={}\n",
-                        candidate.relative_directory,
-                        candidate.bucket,
-                        candidate.project_id,
-                        candidate.project_key.as_deref().unwrap_or("none"),
-                        candidate.task_count,
-                        candidate.applied,
-                        candidate.verified
-                    ));
-                }
-                out
-            }
-            CommandPayload::Backup { out, bytes } => {
-                format!("out: {out}\nbytes: {bytes}\n")
-            }
-            CommandPayload::Migrate {
-                from_version,
-                to_version,
-                backup_path,
-            } => format!(
-                "migrated: {from_version} -> {to_version}\nbackup_path: {}\n",
-                backup_path.as_deref().unwrap_or("null")
-            ),
-            CommandPayload::Doctor {
-                db_path,
-                project_id,
-                schema_version,
-                sqlite_version,
-                attachment_blobs,
-                attachment_stored_bytes,
-                attachment_quota_bytes,
-            } => format!(
-                "db_path: {db_path}\nproject_id: {project_id}\nschema_version: {schema_version}\nsqlite_version: {sqlite_version}\nattachment_blobs: {attachment_blobs}\nattachment_stored_bytes: {attachment_stored_bytes}\nattachment_quota_bytes: {attachment_quota_bytes}\n"
-            ),
             // The viewer protocol is JSON-only; main.rs rejects text mode before
             // dispatch, so this arm exists to keep the renderer exhaustive.
             CommandPayload::ViewerArchive(_)
@@ -897,75 +737,6 @@ mod tests {
         let text = envelope.text();
         assert!(text.contains("title"));
         assert!(!text.contains("body:"));
-    }
-
-    #[test]
-    fn import_text_preview_is_line_oriented() {
-        let problem = ImportProblem {
-            kind: "nonconforming-deps".to_string(),
-            message: "input.md: line 3: task T-001: nonconforming Deps line 'Deps: T-099'"
-                .to_string(),
-            file: Some("input.md".to_string()),
-            line: Some(3),
-            task_id: Some(1),
-            value: Some("T-099".to_string()),
-            keepable_ids: Vec::new(),
-            group: Vec::new(),
-            fix: Some(
-                "keep only these IDs in Deps and move the rest of the original text to Notes"
-                    .to_string(),
-            ),
-        };
-        let envelope = Envelope {
-            schema_version: 1,
-            project_id: None,
-            data: CommandPayload::Import {
-                path: "input.md".to_string(),
-                report: ImportReport {
-                    source_sha256: "hash".to_string(),
-                    has_bom: true,
-                    task_count: 1,
-                    tasks: vec![crate::model::ImportTaskPreview {
-                        priority: Default::default(),
-                        labels: vec![],
-                        id: 1,
-                        title: "Title".to_string(),
-                        section: "ready".to_string(),
-                        status: crate::model::TaskStatus::Ready,
-                        deps: Vec::new(),
-                        consumed_metadata: vec!["Status".to_string(), "Body".to_string()],
-                    }],
-                    sections: vec![crate::model::ImportSectionPreview {
-                        heading: "ready".to_string(),
-                        status: Some(crate::model::TaskStatus::Ready),
-                        contains_tasks: true,
-                    }],
-                    rules: String::new(),
-                    duplicate_ids: Vec::new(),
-                    unmapped_sections: Vec::new(),
-                    ambiguous_sections: Vec::new(),
-                    unassigned_ranges: vec![crate::model::SourceRange {
-                        start_byte: 4,
-                        end_byte: 8,
-                        preview: "leftover".to_string(),
-                    }],
-                    has_unknown_content: true,
-                    warnings: vec!["input.md: line 2: task T-001: section warning".to_string()],
-                },
-                problem_counts: ProblemCounts::of(std::slice::from_ref(&problem)),
-                problems: vec![problem],
-                already_imported: false,
-                applied: false,
-            },
-            id_key: None,
-        };
-        let text = envelope.text();
-        assert!(text.contains("T-001 todo ready consumed=[Status,Body] deps=[] Title"));
-        assert!(text.contains("section: ready status=todo contains_tasks=true"));
-        assert!(text.contains("unassigned: 4-8 leftover"));
-        assert!(text.contains("has_bom: true"));
-        assert!(text.contains("warning: input.md: line 2"));
-        assert!(!text.contains("ImportTaskPreview"));
     }
 
     /// A writer failing every write or flush with one error kind.

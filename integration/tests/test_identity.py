@@ -1,4 +1,4 @@
-"""Disposable, real CLI and Git worktree identity proof. No default store access."""
+"""Git worktree identity with a synthetic client and an isolated PostgreSQL schema."""
 import json
 import hashlib
 import os
@@ -19,18 +19,26 @@ def default_executable():
     return target_root / "debug" / FIXTURE_BINARY
 
 
-EXE = Path(
-    os.environ.get("TASKS_TEST_EXE", default_executable())
-)
+EXE = Path(os.environ.get("TASKS_TEST_EXE", default_executable())).resolve()
+HOST = EXE.with_name("tasks-test-fixture" + EXE.suffix)
 
 
 class IdentityTest(unittest.TestCase):
     def setUp(self):
+        if not HOST.is_file() or not os.environ.get("TASKS_TEST_PG_CONFIG"):
+            self.fail("Build --bins --features server,test-hooks and set TASKS_TEST_PG_CONFIG for a dedicated test database")
         self.tmp = tempfile.TemporaryDirectory(prefix="tasks-identity-")
+        self.addCleanup(self.remove_fixture)
         self.base = Path(self.tmp.name)
         self.root = self.base / "main"
         self.root.mkdir()
         self.store = self.base / "store"
+        server = subprocess.Popen(
+            [str(HOST), "--data-root", str(self.store)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        self.addCleanup(self.close_server, server)
+        self.assertIn("server_id", json.loads(server.stdout.readline()))
         self.run_cmd(["git", "init", str(self.root)])
         result = self.run_cmd([str(EXE), "--data-root", str(self.store), "--format", "json", "init", "--root", str(self.root), "--key", "IDT"])
         self.project = json.loads(result.stdout)["project_id"]
@@ -38,7 +46,16 @@ class IdentityTest(unittest.TestCase):
         self.run_cmd(["git", "-C", str(self.root), "add", ".tasks.json"])
         self.run_cmd(["git", "-C", str(self.root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "identity fixture"])
 
-    def tearDown(self):
+    def close_server(self, server):
+        try:
+            server.communicate(input="\n", timeout=30)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
+            self.fail("fixture shutdown timed out")
+        self.assertEqual(server.returncode, 0)
+
+    def remove_fixture(self):
         # All paths belong to the unique TemporaryDirectory created above.
         for child in self.base.rglob("*"):
             if child.is_file():

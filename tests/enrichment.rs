@@ -1,78 +1,75 @@
 #[path = "support/enrich_base.rs"]
 mod enrich_base;
-#[path = "support/process.rs"]
-#[allow(dead_code)]
-mod process;
-
-use rusqlite::Connection;
 use tasks_cli::enrich;
-use tasks_cli::store::{create_project_db, Store};
-use uuid::Uuid;
-fn fixture() -> (tempfile::TempDir, Store) {
-    let root = tempfile::tempdir().unwrap();
-    let id = Uuid::new_v4();
-    create_project_db(root.path(), &id).unwrap();
-    let mut store = Store::open_rw(root.path(), &id.to_string()).unwrap();
-    store
-        .create_task(
-            "Repair cache Ω",
-            "body must not be loaded into the output",
-            tasks_cli::model::TaskStatus::Ready,
-            vec![],
-        )
-        .unwrap();
-    store
-        .create_task(
-            "Review security",
-            "private body",
-            tasks_cli::model::TaskStatus::Done,
-            vec![],
-        )
-        .unwrap();
-    (root, store)
+
+type Titles = std::cell::RefCell<std::collections::BTreeMap<u64, String>>;
+
+fn fixture() -> Titles {
+    Titles::new([(1, "Repair cache Ω".into()), (2, "Review security".into())].into())
+}
+
+fn add_task(titles: &Titles, id: u64, title: &str) {
+    titles.borrow_mut().insert(id, title.into());
+}
+
+fn annotate(
+    titles: &Titles,
+    key: Option<&str>,
+    input: &str,
+) -> Result<enrich::EnrichedText, tasks_cli::AppError> {
+    enrich::enrich_using(input, key, |requests| {
+        let mut result = enrich::TitleResolution::default();
+        for id in requests.get(&None).into_iter().flatten() {
+            if let Some(title) = titles.borrow().get(id) {
+                result.titles.insert((None, *id), title.clone());
+            }
+        }
+        Ok(result)
+    })
 }
 #[test]
 fn enriches_references_preserving_text_and_unknown_ids() {
-    let (_root, store) = fixture();
+    let titles = fixture();
     let input="Ω T001, T-1 and T0002.\r\nAgain T001; unknown T999. AT001 T001suffix T0 T99999999999999999999999999";
-    let result = enrich::enrich(&store.conn, input).unwrap();
+    let result = annotate(&titles, None, input).unwrap();
     assert_eq!(result.text,"Ω T001 (Repair cache Ω), T-1 (Repair cache Ω) and T0002 (Review security).\r\nAgain T001 (Repair cache Ω); unknown T999. AT001 T001suffix T0 T99999999999999999999999999");
     assert_eq!(result.replacements, 4);
     assert_eq!(result.unknown_ids, vec![999]);
     assert!(!result.text.contains("private body"));
     assert_eq!(
-        enrich::enrich(&store.conn, &result.text).unwrap().text,
+        annotate(&titles, None, &result.text).unwrap().text,
         result.text
     );
-    let version: i64 = store
-        .conn
-        .query_row("SELECT sum(version) FROM tasks", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 2);
 }
 #[test]
 fn handles_large_documents_with_bounded_batches_and_no_database_scan_for_plain_text() {
-    let (_root, store) = fixture();
+    let titles = fixture();
     let input = "ordinary paragraph Ω\r\n".repeat(20000) + "T001";
-    let result = enrich::enrich(&store.conn, &input).unwrap();
+    let result = annotate(&titles, None, &input).unwrap();
     assert!(result.text.ends_with("T001 (Repair cache Ω)"));
     assert_eq!(result.replacements, 1);
-    let conn = Connection::open_in_memory().unwrap();
     assert_eq!(
-        enrich::enrich(&conn, "No task references.").unwrap().text,
+        enrich::enrich_using("No task references.", None, |_| panic!(
+            "unnecessary lookup"
+        ))
+        .unwrap()
+        .text,
         "No task references."
     );
-    assert!(enrich::enrich(&conn, &"x".repeat(enrich::MAX_INPUT_BYTES + 1)).is_err());
+    assert!(
+        enrich::enrich_using(&"x".repeat(enrich::MAX_INPUT_BYTES + 1), None, |_| panic!(
+            "invalid document reached resolver"
+        ))
+        .is_err()
+    );
 }
 #[test]
 fn does_not_rewrite_obvious_urls_or_read_titles_from_inserted_text() {
-    let (_root, store) = fixture();
-    store
-        .conn
-        .execute("UPDATE tasks SET title='See T002' WHERE id=1", [])
-        .unwrap();
-    let result = enrich::enrich(
-        &store.conn,
+    let titles = fixture();
+    add_task(&titles, 1, "See T002");
+    let result = annotate(
+        &titles,
+        None,
         "https://example.test/T001 [T001](https://example.test/T001) T001",
     )
     .unwrap();
@@ -84,17 +81,14 @@ fn does_not_rewrite_obvious_urls_or_read_titles_from_inserted_text() {
 
 #[test]
 fn unknown_ids_inside_existing_annotations_do_not_hide_outside_unknowns() {
-    let (_root, store) = fixture();
-    store
-        .conn
-        .execute("UPDATE tasks SET title='See T999' WHERE id=1", [])
-        .unwrap();
-    let protected = enrich::enrich(&store.conn, "T1 (See T999)").unwrap();
+    let titles = fixture();
+    add_task(&titles, 1, "See T999");
+    let protected = annotate(&titles, None, "T1 (See T999)").unwrap();
     assert_eq!(protected.text, "T1 (See T999)");
     assert_eq!(protected.replacements, 0);
     assert!(protected.unknown_ids.is_empty(), "{protected:?}");
     let input = "T1 (See T999) and T999";
-    let result = enrich::enrich(&store.conn, input).unwrap();
+    let result = annotate(&titles, None, input).unwrap();
     assert_eq!(result.text, input);
     assert_eq!(result.replacements, 0);
     assert_eq!(result.unknown_ids, vec![999]);
@@ -102,24 +96,16 @@ fn unknown_ids_inside_existing_annotations_do_not_hide_outside_unknowns() {
 
 #[test]
 fn refuses_excessive_title_expansion_without_partial_output() {
-    let (_root, store) = fixture();
-    store
-        .conn
-        .execute("UPDATE tasks SET title=?1 WHERE id=1", ["x".repeat(1024)])
-        .unwrap();
-    assert!(enrich::enrich(&store.conn, &"T001 ".repeat(70000)).is_err());
+    let titles = fixture();
+    add_task(&titles, 1, &"x".repeat(1024));
+    assert!(annotate(&titles, None, &"T001 ".repeat(70000)).is_err());
 }
 
 #[test]
 fn reserved_prefixes_are_never_task_references() {
-    let (_root, store) = fixture();
-    let context = enrich::EnrichContext {
-        own_key: store.project_key.as_deref(),
-        own_project: Some(&store.project_id),
-        data_root: Some(&store.data_root),
-    };
+    let titles = fixture();
     let input = "See UTF-8, SHA-256 and ISO-8601 plus T1.";
-    let result = enrich::enrich_with(&store.conn, input, context).unwrap();
+    let result = annotate(&titles, None, input).unwrap();
     assert_eq!(
         result.text,
         "See UTF-8, SHA-256 and ISO-8601 plus T1 (Repair cache Ω)."
@@ -128,11 +114,11 @@ fn reserved_prefixes_are_never_task_references() {
     assert!(result.unknown_refs.is_empty(), "{:?}", result.unknown_refs);
     assert!(result.unknown_ids.is_empty(), "{:?}", result.unknown_ids);
 
-    // Reserved-only text must not touch the data-root key scan/cache.
-    let cache = store.data_root.join("project-keys.json");
-    assert!(!cache.exists(), "no scan should have happened yet");
     let reserved_only = "UTF-8, SHA-256, ISO-8601, IEEE-754, CVE-2024, RFC-822, AES-256, RSA-2048, CRC-32, CWE-79, ECMA-262, CP-1252, X86-64.";
-    let result2 = enrich::enrich_with(&store.conn, reserved_only, context).unwrap();
+    let result2 = enrich::enrich_using(reserved_only, None, |_| {
+        panic!("reserved-only text reached resolver")
+    })
+    .unwrap();
     assert_eq!(result2.text, reserved_only);
     assert_eq!(result2.replacements, 0);
     assert!(
@@ -140,23 +126,16 @@ fn reserved_prefixes_are_never_task_references() {
         "{:?}",
         result2.unknown_refs
     );
-    assert!(
-        !cache.exists(),
-        "reserved-only text must not trigger a data-root scan"
-    );
 }
 
 #[test]
 fn enriches_slash_separated_task_references_without_rewriting_paths() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
-        .unwrap();
+    let titles = Titles::default();
     for (id, title) in [(226, "NativeWind"), (227, "Zustand"), (228, "Mobile API")] {
-        conn.execute("INSERT INTO tasks(id, title) VALUES (?1, ?2)", (id, title))
-            .unwrap();
+        add_task(&titles, id, title);
     }
     let input = "3. **Architecture drift (T-226/T-227/T-228):** spec.md and AGENTS.md say NativeWind, Zustand, and mobile plus API only. The code uses StyleSheet with brand tokens, module-level stores, and also ships a Tauri desktop app. Should the docs change to match the code, or the code to match the docs?";
-    let result = enrich::enrich(&conn, input).unwrap();
+    let result = annotate(&titles, None, input).unwrap();
     assert_eq!(result.replacements, 3);
     assert_eq!(result.unknown_ids, Vec::<u64>::new());
     assert_eq!(
@@ -168,7 +147,7 @@ fn enriches_slash_separated_task_references_without_rewriting_paths() {
     );
 
     let paths = "https://example.test/T-226/T-227 C:\\work\\T-228 /T-226/T-227 T-226/file";
-    let unchanged = enrich::enrich(&conn, paths).unwrap();
+    let unchanged = annotate(&titles, None, paths).unwrap();
     assert_eq!(unchanged.text, paths);
     assert_eq!(unchanged.replacements, 0);
 }
@@ -304,7 +283,7 @@ fn base_run(input: &str, local: Table) -> (enrich::EnrichedText, enrich::TitleRe
 
 #[test]
 fn binding_examples_from_the_task() {
-    let (_root, store) = fixture();
+    let titles = fixture();
     for (id, title) in [
         (16, "Sixteenth"),
         (400, "Last"),
@@ -315,13 +294,9 @@ fn binding_examples_from_the_task() {
         (443, "MFA reset"),
         (444, "Session cap"),
     ] {
-        add_task(&store, id, title);
+        add_task(&titles, id, title);
     }
-    let context = enrich::EnrichContext {
-        own_key: Some("AUTH"),
-        ..Default::default()
-    };
-    let enrich_text = |input: &str| enrich::enrich_with(&store.conn, input, context).unwrap();
+    let enrich_text = |input: &str| annotate(&titles, Some("AUTH"), input).unwrap();
     let first = enrich_text("AUTH-438–441, 443.");
     assert_eq!(
         first.text,
@@ -366,8 +341,8 @@ fn binding_examples_from_the_task() {
         "T-1 (Repair cache Ω), T-2 (Review security) and T1 (Repair cache Ω), T2 (Review security)."
     );
     // The reviewer's re-enrichment case: titles with references and lists.
-    add_task(&store, 6, "See T-4 (draft), 2");
-    add_task(&store, 3, "Voir T4");
+    add_task(&titles, 6, "See T-4 (draft), 2");
+    add_task(&titles, 3, "Voir T4");
     let twice = enrich_text("T-6, 3.");
     assert_eq!(twice.text, "T-6 (See T-4 (draft), 2), T-3 (Voir T4).");
     let again = enrich_text(&twice.text);
@@ -465,23 +440,19 @@ fn historical_inputs_are_stable_and_paths_equal_base() {
 
 #[test]
 fn a_list_never_continues_past_a_parenthetical() {
-    let (_root, store) = fixture();
-    add_task(&store, 3, "SSO (redirect");
-    add_task(&store, 4, "Audit log");
-    let context = enrich::EnrichContext {
-        own_key: Some("AUTH"),
-        ..Default::default()
-    };
+    let titles = fixture();
+    add_task(&titles, 3, "SSO (redirect");
+    add_task(&titles, 4, "Audit log");
     let input = "AUTH-001 (Repair cache Ω), 3 (SSO (redirect), 4.";
-    let result = enrich::enrich_with(&store.conn, input, context).unwrap();
+    let result = annotate(&titles, Some("AUTH"), input).unwrap();
     assert_eq!(result.text, input);
     assert_eq!(result.replacements, 0);
-    let bare = enrich::enrich_with(&store.conn, "AUTH-001, 3, 4.", context).unwrap();
+    let bare = annotate(&titles, Some("AUTH"), "AUTH-001, 3, 4.").unwrap();
     assert_eq!(
         bare.text,
         "AUTH-001 (Repair cache Ω), AUTH-3 (SSO (redirect), AUTH-4 (Audit log)."
     );
-    let again = enrich::enrich_with(&store.conn, &bare.text, context).unwrap();
+    let again = annotate(&titles, Some("AUTH"), &bare.text).unwrap();
     assert_eq!(again.text, bare.text);
     assert_eq!(again.replacements, 0);
 }
@@ -528,64 +499,21 @@ fn ignored_and_protected_references_do_not_inflate_lookups() {
 }
 
 #[test]
-fn every_list_is_read_in_one_snapshot_with_one_lookup() {
-    thread_local! {
-        static SELECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
-    }
-    fn trace(event: rusqlite::trace::TraceEvent<'_>) {
-        let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
-            return;
-        };
-        if !sql.contains("SELECT id,title") {
-            return;
-        }
-        let seen = SELECTS.with(|count| {
-            count.set(count.get() + 1);
-            count.get()
-        });
-        if seen == 2 {
-            WRITER.with(|writer| {
-                let writer = writer.borrow();
-                let writer = writer.as_ref().expect("writer connection");
-                writer
-                    .execute_batch("UPDATE tasks SET title = 'new-' || id")
-                    .unwrap();
-            });
-        }
-    }
-    let (root, store) = fixture();
-    for id in 3..=600u64 {
-        add_task(&store, id, &format!("old-{id}"));
-    }
-    store
-        .conn
-        .execute("UPDATE tasks SET title = 'old-' || id", [])
-        .unwrap();
-    let reader = Store::open_readonly(root.path(), &store.project_id.to_string()).unwrap();
-    WRITER.with(|writer| *writer.borrow_mut() = Some(Connection::open(&store.db_path).unwrap()));
-    reader.conn.trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(trace),
-    );
+fn every_list_is_resolved_in_one_lookup() {
     let input = std::iter::once("T-1".to_string())
         .chain((2..=600).map(|n| n.to_string()))
         .collect::<Vec<_>>()
         .join(", ");
-    let result =
-        enrich::enrich_with(&reader.conn, &input, enrich::EnrichContext::default()).unwrap();
-    WRITER.with(|writer| writer.borrow_mut().take());
-    // A second lookup would run two more SELECTs.
-    assert_eq!(
-        SELECTS.with(|count| count.get()),
-        2,
-        "one lookup reads two batches: 500 and 100 IDs"
-    );
-    let committed: String = Connection::open(&store.db_path)
-        .unwrap()
-        .query_row("SELECT title FROM tasks WHERE id = 600", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(committed, "new-600", "the concurrent write committed");
+    let result = enrich::enrich_using(&input, None, |requests| {
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[&None].len(), 600);
+        let mut result = enrich::TitleResolution::default();
+        for &id in &requests[&None] {
+            result.titles.insert((None, id), format!("old-{id}"));
+        }
+        Ok(result)
+    })
+    .unwrap();
     assert_eq!(result.replacements, 600);
     for n in 1..=600 {
         assert!(result.text.contains(&format!("T-{n} (old-{n})")), "{n}");
@@ -595,10 +523,10 @@ fn every_list_is_read_in_one_snapshot_with_one_lookup() {
 
 #[test]
 fn unknown_list_items_are_reported_in_struct_and_json() {
-    let (root, store) = fixture();
-    add_task(&store, 4, "Audit log");
+    let titles = fixture();
+    add_task(&titles, 4, "Audit log");
     let input = "T-1, 2–4, 006. T-8–10. ZZ-1–4.";
-    let result = enrich::enrich(&store.conn, input).unwrap();
+    let result = annotate(&titles, None, input).unwrap();
     assert_eq!(
         result.text,
         "T-1 (Repair cache Ω), T-2 (Review security), T-3, T-4 (Audit log), 006. T-8–10. ZZ-1–4."
@@ -606,52 +534,27 @@ fn unknown_list_items_are_reported_in_struct_and_json() {
     assert_eq!(result.replacements, 3);
     assert_eq!(result.unknown_ids, [3, 6, 8, 9, 10]);
     assert_eq!(result.unknown_refs, ["T-3", "T-6", "T-8", "T-9", "T-10"]);
-    let input_file = root.path().join("input.txt");
-    std::fs::write(&input_file, input).unwrap();
-    let output = process::command(env!("CARGO_BIN_EXE_tasks"))
-        .arg("--data-root")
-        .arg(root.path())
-        .arg("--project")
-        .arg(store.project_id.to_string())
-        .args(["--format", "json", "enrich", "--file"])
-        .arg(input_file)
-        .env_remove("TASKS_WINDOWS_EXE")
-        .env_remove("TASKS_PROJECT")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        json["data"]["unknown_refs"],
-        serde_json::json!(result.unknown_refs)
-    );
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["unknown_refs"], serde_json::json!(result.unknown_refs));
 }
 
 #[test]
-fn resolves_foreign_lists_in_their_own_project_read_only() {
-    let (root, store) = fixture();
-    let id = Uuid::new_v4();
-    tasks_cli::store::create_project_db_with_key(root.path(), &id, Some("AUTH")).unwrap();
-    let foreign = Store::open_rw(root.path(), &id.to_string()).unwrap();
-    add_task(&foreign, 1, "Remote login");
-    add_task(&foreign, 2, "Remote audit");
-    let before: i64 = foreign
-        .conn
-        .query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap();
-    let result = enrich::enrich_with(
-        &store.conn,
-        "AUTH-1 and 2, 3. T-1 and 2.",
-        enrich::EnrichContext {
-            own_project: Some(&store.project_id),
-            data_root: Some(root.path()),
-            ..Default::default()
-        },
-    )
+fn resolves_foreign_lists_in_their_own_project() {
+    let result = enrich::enrich_using("AUTH-1 and 2, 3. T-1 and 2.", None, |requested| {
+        let mut result = enrich::TitleResolution::default();
+        let other = Some("AUTH".to_owned());
+        assert_eq!(requested[&None], [1, 2]);
+        assert_eq!(requested[&other], [1, 2, 3]);
+        result.known_keys.insert("AUTH".into());
+        for (slot, one, two) in [
+            (None, "Repair cache Ω", "Review security"),
+            (other, "Remote login", "Remote audit"),
+        ] {
+            result.titles.insert((slot.clone(), 1), one.into());
+            result.titles.insert((slot, 2), two.into());
+        }
+        Ok(result)
+    })
     .unwrap();
     assert_eq!(
         result.text,
@@ -660,11 +563,6 @@ fn resolves_foreign_lists_in_their_own_project_read_only() {
     assert_eq!(result.replacements, 4);
     assert_eq!(result.unknown_refs, ["AUTH-3"]);
     assert!(result.unknown_ids.is_empty());
-    let after: i64 = foreign
-        .conn
-        .query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(before, after);
 }
 
 #[test]
@@ -681,12 +579,12 @@ fn range_interiors_count_toward_the_distinct_id_limit() {
 
 #[test]
 fn expanded_ranges_cannot_exceed_the_output_limit() {
-    let (_root, store) = fixture();
+    let titles = fixture();
     let title = "x".repeat(500);
     for id in 3..=50 {
-        add_task(&store, id, &title);
+        add_task(&titles, id, &title);
     }
-    let result = enrich::enrich(&store.conn, &"T-1–50. ".repeat(3000));
+    let result = annotate(&titles, None, &"T-1–50. ".repeat(3000));
     assert!(matches!(
         result,
         Err(tasks_cli::error::AppError::Validation(message)) if message.contains("64 MiB")
@@ -1561,17 +1459,6 @@ fn base_differential_on_inputs_without_bare_numbers() {
     }
     eprintln!("base differential: compared {compared}, protect-shaped excluded {protect_shaped}");
     assert!(compared > 2000, "{compared} compared");
-}
-
-fn add_task(store: &Store, id: u64, title: &str) {
-    store
-        .conn
-        .execute(
-            "INSERT INTO tasks (id, title, body, status, version, created_ms, updated_ms)
-             VALUES (?1, ?2, '', 'todo', 1, 0, 0)",
-            (id, title),
-        )
-        .unwrap();
 }
 
 /// Titles that broke re-enrichment of the bare-number output (review r3):
