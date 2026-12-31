@@ -122,6 +122,7 @@ class ScriptedLauncher implements ProcessLauncher {
   bool answer = true;
 
   final List<LaunchedProcess> launches = <LaunchedProcess>[];
+  final List<List<String>> receipts = [];
 
   /// Scripts a successful read that writes [text] to stdout.
   void replyWith(String text) {
@@ -136,6 +137,21 @@ class ScriptedLauncher implements ProcessLauncher {
     final error = startError;
     if (error != null) {
       throw error;
+    }
+    if (arguments.contains('recovery') || arguments.contains('acknowledge')) {
+      receipts.add(arguments);
+      final response = jsonEncode({
+        'schema_version': 1,
+        'project_id': null,
+        'data': arguments.contains('recovery')
+            ? {'command': 'viewer_recovery', 'items': []}
+            : {
+                'command': 'viewer_acknowledge',
+                'request_id': arguments.last,
+                'acknowledged': true,
+              },
+      });
+      return FakeProcessHandle(stdoutBytes: [utf8.encode(response)]);
     }
     final handle = FakeProcessHandle(
       stdoutBytes: stdoutBytes,
@@ -167,6 +183,7 @@ class GatedMutationLauncher extends ScriptedLauncher {
 
 String infoDocument({int protocolVersion = 1}) =>
     '{"schema_version":1,"project_id":null,"data":{"command":"viewer_info",'
+    '"backend":"remote","receipt_recovery":true,'
     '"protocol_version":$protocolVersion,'
     '"operations":["projects","tasks","show","update"],'
     '"statuses":["draft","todo","in-progress","blocked","done","cancelled"],'
@@ -400,6 +417,58 @@ void main() {
   });
 
   group('handshake', () {
+    test('the info flag gates typed selection lookup on both lists', () async {
+      final launcher = ScriptedLauncher();
+      final client = await probedClient(launcher);
+      expect(client.supportsSelectionLookup, isFalse);
+      launcher.replyWith(
+        infoDocument().replaceFirst(
+          '"backend"',
+          '"selection_lookup":true,"backend"',
+        ),
+      );
+      await client.probe(force: true);
+      expect(client.supportsSelectionLookup, isTrue);
+      Object? sentId() =>
+          (jsonDecode(utf8.decode(launcher.launches.last.handle.stdinBytes))
+              as Map)['locate_id'];
+      launcher.replyWith(
+        tasksDocument().replaceFirst(
+          '"items"',
+          '"location":{"id":42,"index":0},"items"',
+        ),
+      );
+      final tasks = await client.fetchTasks(
+        projectUuid,
+        const TaskQuery(locateId: 42),
+      );
+      expect(tasks.location, (id: 42, index: 0));
+      expect(sentId(), 42);
+      launcher.replyWith(
+        projectsDocument().replaceFirst(
+          '"items"',
+          '"location":{"id":"$projectUuid","index":0},"items"',
+        ),
+      );
+      final projects = await client.fetchProjects(
+        const ProjectQuery(locateId: projectUuid),
+      );
+      expect(projects.location, (id: projectUuid, index: 0));
+      expect(sentId(), projectUuid);
+      for (final malformed in ['{"id":"42","index":0}', '{"id":42}', 'null']) {
+        launcher.replyWith(
+          tasksDocument().replaceFirst(
+            '"items"',
+            '"location":$malformed,"items"',
+          ),
+        );
+        await expectLater(
+          client.fetchTasks(projectUuid, const TaskQuery(locateId: 42)),
+          throwsA(isA<ViewerMalformedResponseFailure>()),
+        );
+      }
+    });
+
     test('a probe is required before any data command', () async {
       final launcher = ScriptedLauncher();
       final client = buildClient(launcher: launcher);
@@ -410,26 +479,54 @@ void main() {
       expect(launcher.launches, isEmpty);
     });
 
-    test('a passing probe is cached and is a plain viewer info call', () async {
-      final launcher = ScriptedLauncher();
-      launcher.replyWith(infoDocument());
-      final client = buildClient(launcher: launcher);
-      final info = await client.probe();
-      expect(info.protocolVersion, 1);
-      expect(info.statuses, contains('cancelled'));
-      expect(info.editableFieldLimits.bodyMaxUtf8Bytes, 1048576);
-      expect(info.editableFieldLimits.depsMaxCount, 1000);
-      expect(await client.probe(), same(info));
-      expect(launcher.launches.length, 1);
-      expect(launcher.launches.single.arguments, <String>[
-        '--data-root',
-        r'C:\store',
-        '--format',
-        'json',
-        'viewer',
-        'info',
-      ]);
-    });
+    test(
+      'a passing probe checks pending receipts and caches viewer info',
+      () async {
+        final launcher = ScriptedLauncher();
+        launcher.replyWith(infoDocument());
+        final client = buildClient(launcher: launcher);
+        final info = await client.probe();
+        expect(info.protocolVersion, 1);
+        expect(info.statuses, contains('cancelled'));
+        expect(info.editableFieldLimits.bodyMaxUtf8Bytes, 1048576);
+        expect(info.editableFieldLimits.depsMaxCount, 1000);
+        expect(await client.probe(), same(info));
+        expect(launcher.receipts.single.last, 'recovery');
+        expect(launcher.launches.length, 1);
+        expect(launcher.launches.single.arguments, <String>[
+          '--data-root',
+          r'C:\store',
+          '--format',
+          'json',
+          'viewer',
+          'info',
+        ]);
+      },
+    );
+
+    test(
+      'a viewer requires an enrolled hosted CLI with receipt recovery',
+      () async {
+        for (final (backend, recovery) in [
+          (null, null),
+          ('local', true),
+          ('remote', false),
+        ]) {
+          final info = jsonDecode(infoDocument()) as Map<String, dynamic>;
+          final data = info['data'] as Map<String, dynamic>;
+          data['backend'] = backend;
+          data['receipt_recovery'] = recovery;
+          final launcher = ScriptedLauncher()..replyWith(jsonEncode(info));
+          final client = buildClient(launcher: launcher);
+          await expectLater(
+            client.probe(),
+            throwsA(isA<ViewerMalformedResponseFailure>()),
+          );
+          expect(client.probePassed, isFalse);
+          expect(client.info, isNull);
+        }
+      },
+    );
 
     test('a future protocol version fails the handshake', () async {
       final launcher = ScriptedLauncher()
@@ -507,7 +604,10 @@ void main() {
         'json',
         'viewer',
         'archive',
+        '--request-id',
+        launcher.receipts.last.last,
       ]);
+      expect(launcher.receipts.last, contains('acknowledge'));
 
       launcher.replyWith(
         '{"schema_version":1,"project_id":"$projectUuid","data":'
@@ -596,12 +696,12 @@ void main() {
 
     test('a missing data root is refused without running the CLI', () async {
       final launcher = ScriptedLauncher();
-      final client = await probedClient(
-        launcher,
+      final client = buildClient(
+        launcher: launcher,
         environment: viewerEnvironmentForTest(dataRoot: null),
       );
       await expectLater(
-        client.fetchProjects(const ProjectQuery()),
+        client.probe(),
         throwsA(
           isA<ViewerCliErrorFailure>()
               .having((failure) => failure.code, 'code', 'no_store')
@@ -612,7 +712,7 @@ void main() {
               ),
         ),
       );
-      expect(launcher.launches.length, 1, reason: 'only the probe ran');
+      expect(launcher.launches, isEmpty);
     });
   });
 
@@ -788,50 +888,51 @@ void main() {
   });
 
   group('timing and cancellation', () {
-    test('queued local writers share one detail timeout budget', () async {
-      final launcher = ScriptedLauncher()..replyWith(infoDocument());
-      final client = buildClient(
-        launcher: launcher,
-        readTimeout: const Duration(seconds: 1),
-      );
-      await client.probe();
-      launcher.answer = false;
-      final firstOutcome = expectLater(
-        client.setProjectArchived(projectUuid, archived: true),
-        throwsA(isA<ViewerTimeoutFailure>()),
-      );
-      await firstOutcome;
-      final first = launcher.launches.last.handle;
-      final secondOutcome = expectLater(
-        client.setProjectArchived(projectUuid, archived: false),
-        throwsA(isA<ViewerTimeoutFailure>()),
-      );
-      Object? detailFailure;
-      final detailOutcome = client
-          .fetchTaskDetail(projectUuid, 42)
-          .then<void>(
-            (_) => fail('a detail read must not launch while its writer runs'),
-            onError: (Object error) {
-              detailFailure = error;
-            },
-          );
-      await Future<void>.delayed(const Duration(milliseconds: 600));
-      first.finishWithoutResponse();
-      await pumpEventQueue();
-      await Future<void>.delayed(const Duration(milliseconds: 600));
-      final failureAtDeadline = detailFailure;
-      final second = launcher.launches.last.handle;
-      second.finishWithoutResponse();
-      await pumpEventQueue();
-      await secondOutcome;
-      await detailOutcome;
-      expect(failureAtDeadline, isA<ViewerTimeoutFailure>());
-      expect(launcher.launches, hasLength(3));
-      expect(second.killCount, 0);
-    });
+    test(
+      'a timed-out hosted writer reserves its receipt until explicitly checked',
+      () async {
+        final launcher = ScriptedLauncher()..replyWith(infoDocument());
+        final client = buildClient(
+          launcher: launcher,
+          readTimeout: const Duration(milliseconds: 80),
+        );
+        await client.probe();
+        launcher.answer = false;
+        await expectLater(
+          client.setProjectArchived(projectUuid, archived: true),
+          throwsA(isA<ViewerTimeoutFailure>()),
+        );
+        final writer = launcher.launches.last.handle;
+        final requestId = client.pendingReceipts.single.requestId;
+        await expectLater(
+          client.checkPendingChange(requestId),
+          throwsA(isA<ViewerPendingReceiptFailure>()),
+        );
+        await expectLater(
+          client.setProjectArchived(projectUuid, archived: false),
+          throwsA(isA<ViewerPendingReceiptFailure>()),
+        );
+        expect(launcher.launches, hasLength(2));
+        expect(writer.killCount, 0);
+        writer.finishWithoutResponse();
+        await pumpEventQueue();
+        await expectLater(
+          client.checkPendingChange(requestId),
+          throwsA(
+            isA<ViewerCliErrorFailure>().having(
+              (e) => e.code,
+              'code',
+              'write_not_dispatched',
+            ),
+          ),
+        );
+        expect(client.pendingReceipts, isEmpty);
+        expect(launcher.launches, hasLength(2));
+      },
+    );
 
     test(
-      'a detail wait can be cancelled without killing its local writer',
+      'a detail wait can be cancelled without killing its CLI writer',
       () async {
         final launcher = ScriptedLauncher()..replyWith(infoDocument());
         final client = buildClient(
@@ -861,44 +962,7 @@ void main() {
       },
     );
 
-    test(
-      'detail read rechecks a queued local writer after the first exits',
-      () async {
-        final launcher = ScriptedLauncher()..replyWith(infoDocument());
-        final client = buildClient(
-          launcher: launcher,
-          readTimeout: const Duration(milliseconds: 80),
-        );
-        await client.probe();
-        launcher.answer = false;
-        await expectLater(
-          client.setProjectArchived(projectUuid, archived: true),
-          throwsA(isA<ViewerTimeoutFailure>()),
-        );
-        final first = launcher.launches.last.handle;
-        final secondOutcome = expectLater(
-          client.setProjectArchived(projectUuid, archived: false),
-          throwsA(isA<ViewerTimeoutFailure>()),
-        );
-        final detailOutcome = expectLater(
-          client.fetchTaskDetail(projectUuid, 42),
-          throwsA(isA<ViewerTimeoutFailure>()),
-        );
-        first.finishWithoutResponse();
-        await secondOutcome;
-        await detailOutcome;
-        expect(
-          launcher.launches,
-          hasLength(3),
-          reason: 'probe and two writers only',
-        );
-        expect(launcher.launches.last.handle.killCount, 0);
-        launcher.launches.last.handle.finishWithoutResponse();
-        await pumpEventQueue();
-      },
-    );
-
-    test('a failed local mutation launch releases its reservation', () async {
+    test('a failed CLI mutation launch releases its reservation', () async {
       final launcher = ScriptedLauncher();
       final client = await probedClient(launcher);
       launcher.startError = StateError('synthetic launch failure');
@@ -920,7 +984,7 @@ void main() {
     });
 
     test(
-      'local mutation reserves its writer before asynchronous launch',
+      'CLI mutation reserves its writer before asynchronous launch',
       () async {
         final launcher = GatedMutationLauncher()..replyWith(infoDocument());
         final client = buildClient(
@@ -936,7 +1000,7 @@ void main() {
         await launcher.mutationStarted.future;
         await expectLater(
           client.setProjectArchived(projectUuid, archived: false),
-          throwsA(isA<ViewerTimeoutFailure>()),
+          throwsA(isA<ViewerPendingReceiptFailure>()),
         );
         await expectLater(
           client.fetchTaskDetail(projectUuid, 42),
@@ -961,7 +1025,7 @@ void main() {
     );
 
     test(
-      'a running local writer blocks reconciliation and another write',
+      'a running CLI writer protects detail reads and rejects another write',
       () async {
         final launcher = ScriptedLauncher()..replyWith(infoDocument());
         final client = buildClient(
@@ -982,7 +1046,7 @@ void main() {
         );
         await expectLater(
           client.setProjectArchived(projectUuid, archived: false),
-          throwsA(isA<ViewerTimeoutFailure>()),
+          throwsA(isA<ViewerPendingReceiptFailure>()),
         );
         client.cancelScope('project-archive');
         expect(writer.killCount, 0);
@@ -1353,27 +1417,18 @@ void main() {
       expect(launcher.launches, isEmpty, reason: 'no process before a probe');
     });
 
-    test('a missing data root is reported before a process starts', () async {
+    test('a missing root leaves task reads gated by the probe', () async {
       final launcher = ScriptedLauncher();
-      final client = await probedClient(
-        launcher,
+      final client = buildClient(
+        launcher: launcher,
         environment: viewerEnvironmentForTest(dataRoot: null),
       );
-      final launchesAfterProbe = launcher.launches.length;
-
+      await expectLater(client.probe(), throwsA(isA<ViewerCliErrorFailure>()));
       await expectLater(
         client.fetchTasks(projectUuid, const TaskQuery()),
-        throwsA(
-          isA<ViewerCliErrorFailure>()
-              .having((failure) => failure.code, 'code', 'no_store')
-              .having(
-                (failure) => failure.message,
-                'message',
-                contains('Settings'),
-              ),
-        ),
+        throwsA(isA<ViewerProbeRequiredFailure>()),
       );
-      expect(launcher.launches, hasLength(launchesAfterProbe));
+      expect(launcher.launches, isEmpty);
     });
   });
 }

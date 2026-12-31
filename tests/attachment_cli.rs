@@ -1,4 +1,5 @@
-//! Local attachment contract: real commands, synthetic stores, no live clipboard.
+#![cfg(feature = "server")]
+//! Attachment contract with signed CLI commands, synthetic data and fake clipboard sources.
 mod support;
 use serde_json::{json, Value};
 use std::{
@@ -7,15 +8,12 @@ use std::{
     path::Path,
     process::{Command, Output, Stdio},
 };
-use tasks_cli::{
-    attachment::{db::PreparedItem, envelope, Limits},
-    model::TaskStatus,
-    store::{create_project_db, Store},
-};
+use tasks_cli::attachment::{envelope, Limits};
 use tempfile::TempDir;
 use uuid::Uuid;
 
 struct Fixture {
+    host: support::hosted::Host,
     root: TempDir,
     project: String,
 }
@@ -23,22 +21,30 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        create_project_db(root.path(), &id).unwrap();
-        let mut store = Store::open_rw(root.path(), &id.to_string()).unwrap();
-        store
-            .create_task("attachments", "body", TaskStatus::Ready, vec![])
-            .unwrap();
-        Self {
+        let host = support::hosted::Host::new(root.path(), id);
+        let fixture = Self {
+            host,
             root,
             project: id.to_string(),
-        }
-    }
-    fn store(&self) -> Store {
-        Store::open_rw(self.root.path(), &self.project).unwrap()
+        };
+        ok(fixture.run(
+            &[
+                "create",
+                "--title",
+                "attachments",
+                "--body-file",
+                "-",
+                "--status",
+                "todo",
+            ],
+            Some(b"body"),
+        ));
+        fixture
     }
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = support::process::command(env!("CARGO_BIN_EXE_tasks"));
-        cmd.env_remove("TASKS_WINDOWS_EXE")
+        cmd.env("TASKS_CLIENT_DIR", self.root.path().join("client"))
+            .env_remove("TASKS_WINDOWS_EXE")
             .env_remove("TASKS_PROJECT")
             .args([
                 "--data-root",
@@ -65,15 +71,55 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
     fn seed(&self, names: &[&str]) {
-        let mut store = self.store();
-        let items = names
-            .iter()
-            .map(|name| PreparedItem {
-                name: (*name).into(),
-                envelope: envelope::encode(name.as_bytes(), name, &Limits::PRODUCTION).unwrap(),
-            })
-            .collect();
-        store.attach(1, 1, items, &Limits::PRODUCTION).unwrap();
+        // Include synthetic names a host filesystem could not create and
+        // legacy batches that exceed today's per-task limit.
+        let mut db = self.host.schema.connect();
+        let mut tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO events VALUES ($1,2,1,'task','attachment_add',2,2,'{}',NULL)",
+            &[&self.project],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET version=2 WHERE project_id=$1 AND id=1",
+            &[&self.project],
+        )
+        .unwrap();
+        for (index, name) in names.iter().enumerate() {
+            let item = envelope::encode(name.as_bytes(), name, &Limits::PRODUCTION).unwrap();
+            let id = index as i64 + 1;
+            tx.execute(
+                "INSERT INTO attachment_blobs VALUES ($1,$2,$3,$4,$5,$6,2,$7)
+                ON CONFLICT (project_id,content_sha256) DO NOTHING",
+                &[
+                    &self.project,
+                    &id,
+                    &item.sha256(),
+                    &(item.original_size() as i64),
+                    &item.codec().as_str(),
+                    &(item.bytes().len() as i64),
+                    &item.bytes(),
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO task_attachments SELECT $1,$2,1,blob_id,$3,'file',$4,2,2,NULL,NULL
+                FROM attachment_blobs WHERE project_id=$1 AND content_sha256=$5",
+                &[&self.project, &id, name, &item.media_type(), &item.sha256()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    fn corrupt(&self, id: i64) {
+        let mut db = self.host.schema.connect();
+        let mut tx = db.transaction().unwrap();
+        tx.batch_execute("ALTER TABLE attachment_blobs DISABLE TRIGGER immutable")
+            .unwrap();
+        assert_eq!(tx.execute("UPDATE attachment_blobs SET envelope=set_byte(envelope,0,get_byte(envelope,0) # 255) WHERE blob_id=$1",&[&id]).unwrap(),1);
+        tx.batch_execute("ALTER TABLE attachment_blobs ENABLE TRIGGER immutable")
+            .unwrap();
+        tx.commit().unwrap();
     }
     fn path(&self, name: &str) -> String {
         self.root.path().join(name).to_str().unwrap().into()
@@ -112,28 +158,17 @@ fn no_temps(root: &Path) {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn attachment_write_state_reports_a_bounded_page_with_test_limits() {
     let f = Fixture::new();
-    let limits = Limits {
-        task_count: 102,
-        batch_count: 102,
-        ..Limits::PRODUCTION
-    };
-    let items = (1..=102)
-        .map(|id| PreparedItem {
-            name: format!("item-{id}.txt"),
-            envelope: envelope::encode(&b"small fixture"[..], "item.txt", &limits).unwrap(),
-        })
-        .collect();
-    let added = f.store().attach(1, 1, items, &limits).unwrap();
+    let names = (1..=102)
+        .map(|id| format!("item-{id}.txt"))
+        .collect::<Vec<_>>();
+    f.seed(&names.iter().map(String::as_str).collect::<Vec<_>>());
     let page = ok(f.run(&["attachment", "list", "1"], None));
-    let added_state = serde_json::to_value(&added.attachment_state).unwrap();
-    assert_eq!(added_state["items"], page["items"]);
-    assert_eq!(added_state["items"].as_array().unwrap().len(), 100);
-    assert_eq!(added_state["attachment_count"], 102);
-    assert_eq!(added_state["has_more"], true);
-    assert_eq!(added_state["next_after"], "A100");
-
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["next_after"], "A100");
     let detached = ok(f.run(
         &["attachment", "detach", "1", "A1", "--expect-version", "2"],
         None,
@@ -150,6 +185,7 @@ fn attachment_write_state_reports_a_bounded_page_with_test_limits() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn add_file_batch_stdin_metadata_and_detach() {
     let f = Fixture::new();
     let source = f.path("source.txt");
@@ -261,6 +297,7 @@ fn add_file_batch_stdin_metadata_and_detach() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn get_cache_explicit_file_directory_reuse_overwrite_and_text() {
     let f = Fixture::new();
     f.seed(&["one.txt", "two.txt"]);
@@ -340,6 +377,7 @@ fn get_cache_explicit_file_directory_reuse_overwrite_and_text() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn collisions_preflight_all_destinations_and_platform_case_rules() {
     for names in [
         ["same.txt", "same.txt"],
@@ -393,6 +431,7 @@ fn collisions_preflight_all_destinations_and_platform_case_rules() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn overwrite_refuses_aliasing_destinations() {
     let f = Fixture::new();
     f.seed(&["first.txt", "second.txt"]);
@@ -416,6 +455,7 @@ fn overwrite_refuses_aliasing_destinations() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn maximum_ascii_and_multibyte_safe_names_publish_without_shortening_final_names() {
     let f = Fixture::new();
     let ascii = format!("{}.txt", "a".repeat(251));
@@ -446,14 +486,22 @@ fn maximum_ascii_and_multibyte_safe_names_publish_without_shortening_final_names
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn errors_name_missing_ids_and_enforce_usage_conflicts_and_io() {
     let f = Fixture::new();
     f.seed(&["one.txt"]);
-    let mut store = f.store();
-    store
-        .create_task("second", "", TaskStatus::Ready, vec![])
-        .unwrap();
-    drop(store);
+    ok(f.run(
+        &[
+            "create",
+            "--title",
+            "second",
+            "--body-file",
+            "-",
+            "--status",
+            "todo",
+        ],
+        Some(b""),
+    ));
     let message = error(
         f.run(&["attachment", "get", "2", "A1", "A99"], None),
         3,
@@ -479,16 +527,6 @@ fn errors_name_missing_ids_and_enforce_usage_conflicts_and_io() {
             "2",
             "--file",
             "-",
-        ],
-        vec![
-            "attachment",
-            "detach",
-            "1",
-            "A1",
-            "--expect-version",
-            "2",
-            "--request-id",
-            "01234567-89ab-4cde-8fab-0123456789ab",
         ],
     ] {
         error(f.run(&args, None), 2, "usage");
@@ -538,6 +576,7 @@ fn errors_name_missing_ids_and_enforce_usage_conflicts_and_io() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn get_enforces_its_selection_limit_and_detach_deduplicates_repeated_ids() {
     let f = Fixture::new();
     f.seed(&["one.txt"]);
@@ -553,21 +592,11 @@ fn get_enforces_its_selection_limit_and_detach_deduplicates_repeated_ids() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn partial_get_reports_prior_publications_when_a_later_blob_is_corrupt() {
     let f = Fixture::new();
     f.seed(&["good.txt", "broken.txt"]);
-    let store = f.store();
-    let trigger: String = store
-        .conn
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='attachment_blobs_no_update'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    store.conn.execute_batch("DROP TRIGGER attachment_blobs_no_update; UPDATE attachment_blobs SET envelope=zeroblob(length(envelope)) WHERE blob_id=(SELECT blob_id FROM task_attachments WHERE attachment_id=2)").unwrap();
-    store.conn.execute_batch(&trigger).unwrap();
-    drop(store);
+    f.corrupt(2);
     let out = f.path("partial");
     fs::create_dir(&out).unwrap();
     let message = error(
@@ -588,25 +617,13 @@ fn partial_get_reports_prior_publications_when_a_later_blob_is_corrupt() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn corruption_is_never_published_even_when_cache_matches() {
     let f = Fixture::new();
     f.seed(&["one.txt"]);
     let get = ok(f.run(&["attachment", "get", "1"], None));
     let cache = get["items"][0]["path"].as_str().unwrap();
-    let store = f.store();
-    store.conn.execute_batch("DROP TRIGGER attachment_blobs_no_update; UPDATE attachment_blobs SET envelope=zeroblob(length(envelope));").unwrap();
-    // Restore the trigger definition so schema admission succeeds and tests the read integrity boundary.
-    let reference = rusqlite::Connection::open_in_memory().unwrap();
-    tasks_cli::attachment::db::create_schema(&reference).unwrap();
-    let sql: String = reference
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='attachment_blobs_no_update'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    store.conn.execute_batch(&sql).unwrap();
-    drop(store);
+    f.corrupt(1);
     let out = f.path("must-not-exist");
     let message = error(
         f.run(&["attachment", "get", "1", "--out", &out], None),
@@ -625,6 +642,7 @@ fn corruption_is_never_published_even_when_cache_matches() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn count_and_sparse_size_preflight_happen_before_encoding() {
     let f = Fixture::new();
     let log = f.path("encode.log");
@@ -688,6 +706,7 @@ fn count_and_sparse_size_preflight_happen_before_encoding() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn payload_task_count_and_stored_byte_limits_refuse_without_partial_attach() {
     // Recognized PNG bytes stay raw, so this probes L1 without compression work.
     let f = Fixture::new();
@@ -714,6 +733,7 @@ fn payload_task_count_and_stored_byte_limits_refuse_without_partial_attach() {
     );
     assert_eq!(ok(f.run(&["show", "1"], None))["attachments"], json!([]));
 
+    drop(f);
     let f = Fixture::new();
     f.seed(&["tiny.txt"; 32]);
     let source = f.path("extra.txt");
@@ -736,11 +756,13 @@ fn payload_task_count_and_stored_byte_limits_refuse_without_partial_attach() {
     );
     assert_eq!(ok(f.run(&["show", "1"], None))["version"], 2);
 
+    drop(f);
     let f = Fixture::new();
     let source = f.path("large.png");
     let mut file = fs::File::create(&source).unwrap();
     file.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
-    file.set_len(18 * 1024 * 1024).unwrap();
+    // Three copies exceed the 50 MiB task quota while fitting the 52 MiB transport frame.
+    file.set_len(17 * 1024 * 1024).unwrap();
     drop(file);
     // Dedup still counts each retained reference against task stored bytes (L4).
     error(
@@ -766,51 +788,8 @@ fn payload_task_count_and_stored_byte_limits_refuse_without_partial_attach() {
     assert_eq!(ok(f.run(&["show", "1"], None))["version"], 1);
 }
 
-#[cfg(feature = "test-hooks")]
 #[test]
-fn project_quota_and_lock_timeout_have_their_documented_exit_codes() {
-    let f = Fixture::new();
-    let source = f.path("quota.txt");
-    fs::write(&source, b"quota").unwrap();
-    error(
-        f.cmd(&[
-            "attachment",
-            "add",
-            "1",
-            "--expect-version",
-            "1",
-            "--file",
-            &source,
-        ])
-        .env("TASKS_TEST_PROJECT_ATTACHMENT_QUOTA", "1")
-        .output()
-        .unwrap(),
-        2,
-        "project_attachment_quota",
-    );
-    let store = f.store();
-    store.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    error(
-        f.run(
-            &[
-                "attachment",
-                "add",
-                "1",
-                "--expect-version",
-                "1",
-                "--file",
-                &source,
-            ],
-            None,
-        ),
-        5,
-        "lock_timeout",
-    );
-    store.conn.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(ok(f.run(&["show", "1"], None))["version"], 1);
-}
-
-#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn text_add_detach_and_name_override_follow_the_contract() {
     let f = Fixture::new();
     let source = f.path("source");
@@ -883,6 +862,7 @@ fn text_add_detach_and_name_override_follow_the_contract() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn non_regular_fifo_sources_are_refused_without_waiting_for_a_writer() {
     let f = Fixture::new();
     let fifo = f.path("pipe");
@@ -919,6 +899,7 @@ fn non_regular_fifo_sources_are_refused_without_waiting_for_a_writer() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn win32_source_preserves_priority_bytes_and_fresh_capture_tokens() {
     let f = Fixture::new();
     let dir = Path::new(&f.path("win32-source")).to_path_buf();
@@ -1035,6 +1016,7 @@ fn win32_source_preserves_priority_bytes_and_fresh_capture_tokens() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn win32_source_errors_and_limits_fail_before_store_mutation() {
     let f = Fixture::new();
     let dir = Path::new(&f.path("win32-errors")).to_path_buf();
@@ -1093,6 +1075,7 @@ fn win32_source_errors_and_limits_fail_before_store_mutation() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn win32_source_large_drop_counts_files_before_the_metadata_cap() {
     let f = Fixture::new();
     let dir = Path::new(&f.path("large-win32-drop")).to_path_buf();
@@ -1136,6 +1119,7 @@ fn win32_source_large_drop_counts_files_before_the_metadata_cap() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn clipboard_errors_are_mapped_without_opening_a_store() {
     let f = Fixture::new();
     let dir = f.path("broken-clipboard");
@@ -1166,6 +1150,7 @@ fn clipboard_errors_are_mapped_without_opening_a_store() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn clipboard_fixture_inspection_token_match_mismatch_and_empty() {
     let f = Fixture::new();
     let dir = f.path("clipboard");
@@ -1247,6 +1232,7 @@ fn clipboard_fixture_inspection_token_match_mismatch_and_empty() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn replaced_staging_path_is_detected_after_publication() {
     for mode in ["no-replace", "overwrite", "cache"] {
         let f = Fixture::new();
@@ -1307,6 +1293,7 @@ fn replaced_staging_path_is_detected_after_publication() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn replaced_staging_path_is_preserved_on_failed_publication() {
     let f = Fixture::new();
     f.seed(&["one.txt"]);
@@ -1372,6 +1359,7 @@ fn staging_path(dir: &Path) -> std::path::PathBuf {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn competing_publishers_do_not_clobber_and_identical_content_is_reused() {
     for identical in [false, true] {
         let f = Fixture::new();

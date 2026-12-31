@@ -1,7 +1,7 @@
 //! Cross-project operations use stable UUIDs and project-local numbers.
 use super::{
     api,
-    postgres::Authority,
+    postgres::{Authority, PgConn},
     receipts::{self, ReceiptIdentity, ReceiptResponse},
     signatures::AuthenticatedRequest,
     ServiceError,
@@ -11,7 +11,7 @@ use crate::{
     AppError,
 };
 use http::{Method, Uri};
-use postgres::Transaction;
+use postgres::{types::Type, Transaction};
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -21,7 +21,7 @@ fn output(data: Value, text: String) -> Result<Value> {
     Ok(reply)
 }
 
-fn projects(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
+fn projects(db: &Authority, uri: &Uri) -> Result<Value> {
     let key = uri
         .query()
         .map(|q| {
@@ -30,11 +30,25 @@ fn projects(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
                 .and_then(|k| parse_project_key(k).map_err(AppError::validation))
         })
         .transpose()?;
-    let rows=tx.query("SELECT d.project_id,d.name,d.project_key,d.archived,count(t.id),
-     count(t.id) FILTER(WHERE status NOT IN ('done','cancelled'))
-     FROM directory d LEFT JOIN tasks t USING(project_id)
-     WHERE $1::text IS NULL OR project_key=$1
-     GROUP BY d.project_id,d.name,d.project_key,d.archived ORDER BY d.project_key,d.name,d.project_id LIMIT 10001",&[&key])?;
+    // Aggregate tasks per project before joining the directory view so
+    // archived-watermark subqueries execute once per project, not per task row.
+    let rows = db.read_rows(
+        "WITH task_counts AS (
+           SELECT project_id,
+                  count(*) AS total,
+                  count(*) FILTER (WHERE status NOT IN ('done','cancelled')) AS open
+           FROM tasks
+           GROUP BY project_id
+         )
+         SELECT d.project_id, d.name, d.project_key, d.archived,
+                COALESCE(tc.total, 0), COALESCE(tc.open, 0)
+         FROM directory d
+         LEFT JOIN task_counts tc USING (project_id)
+         WHERE $1::text IS NULL OR d.project_key = $1
+         ORDER BY d.project_key, d.name, d.project_id
+         LIMIT 10001",
+        &[(&key, Type::TEXT)],
+    )?;
     if rows.len() > 10000 {
         return Err(AppError::ResponseLimit(
             "directory exceeds 10000 projects; select a key".into(),
@@ -43,7 +57,7 @@ fn projects(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
     if key.is_some() && rows.is_empty() {
         return Err(AppError::NotFound("unknown project key".into()));
     }
-    let mut items = vec![];
+    let mut items = Vec::with_capacity(rows.len());
     let mut text = String::new();
     for row in rows {
         let (id, name, key, archived, total, open): (&str, &str, Option<&str>, bool, i64, i64) = (
@@ -64,7 +78,7 @@ fn projects(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
     output(json!({"command":"projects","items":items}), text)
 }
 
-fn report(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
+fn report(db: &Authority, uri: &Uri) -> Result<Value> {
     let mut args = std::collections::HashMap::new();
     for pair in uri
         .query()
@@ -96,19 +110,36 @@ fn report(tx: &mut Transaction<'_>, uri: &Uri) -> Result<Value> {
         ));
     }
     let n = limit + 1;
-    let changes=tx.query("SELECT d.project_id,d.name,d.project_key,t.id,t.title,e.event_id,e.resulting_version,e.created_ms,e.operation
-    FROM events e JOIN tasks t ON (t.project_id,t.id)=(e.project_id,e.task_id)
-    JOIN directory d ON d.project_id=e.project_id
-    WHERE e.created_ms >= (extract(epoch from now())*1000)::bigint-$1::bigint*3600000
-    ORDER BY e.created_ms DESC,e.project_id,e.event_id DESC LIMIT $2 OFFSET $3",&[&hours,&n,&start])?;
-    let decisions = tx.query(
-        "SELECT d.project_id,d.name,d.project_key,t.id,t.title,t.status
-    FROM task_labels l JOIN tasks t ON (t.project_id,t.id)=(l.project_id,l.task_id)
-    JOIN directory d ON d.project_id=t.project_id
-    WHERE l.label='needs-human' AND t.status NOT IN ('done','cancelled') AND NOT d.archived
-    ORDER BY t.priority,t.updated_ms,d.project_id,t.id LIMIT $1 OFFSET $2",
-        &[&n, &decisions_start],
-    )?;
+    let (changes, decisions) = db.reader()?.run(|reader| {
+        let mut tx = reader.transaction()?;
+        let changes = tx.query_typed(
+            "SELECT c.project_id, c.name, p.project_key, t.id, t.title,
+                e.event_id, e.resulting_version, e.created_ms, e.operation
+         FROM events e
+         JOIN tasks t ON (t.project_id, t.id) = (e.project_id, e.task_id)
+         JOIN projects c ON c.project_id = e.project_id
+         JOIN project p ON p.project_id = e.project_id
+         WHERE e.created_ms >= (extract(epoch from now())*1000)::bigint - $1::bigint*3600000
+         ORDER BY e.created_ms DESC, e.project_id, e.event_id DESC
+         LIMIT $2 OFFSET $3",
+            &[(&hours, Type::INT8), (&n, Type::INT8), (&start, Type::INT8)],
+        )?;
+        let decisions = tx.query_typed(
+            "WITH dir AS MATERIALIZED (
+           SELECT project_id, name, project_key FROM directory WHERE NOT archived
+         )
+         SELECT d.project_id, d.name, d.project_key, t.id, t.title, t.status
+         FROM task_labels l
+         JOIN tasks t ON (t.project_id, t.id) = (l.project_id, l.task_id)
+         JOIN dir d ON d.project_id = t.project_id
+         WHERE l.label = 'needs-human' AND t.status NOT IN ('done','cancelled')
+         ORDER BY t.priority, t.updated_ms, d.project_id, t.id
+         LIMIT $1 OFFSET $2",
+            &[(&n, Type::INT8), (&decisions_start, Type::INT8)],
+        )?;
+        tx.commit()?;
+        Ok((changes, decisions))
+    })?;
     let mut data = json!({"command":"report","hours":hours});
     let mut text = String::new();
     for (name, heading, rows, offset) in [
@@ -172,16 +203,37 @@ fn resolve(tx: &mut Transaction<'_>, input: &str) -> Result<Task> {
         .ok_or_else(||AppError::NotFound(format!("unknown task {key}")))?;
     Ok((project.get(0), id))
 }
-fn links(tx: &mut Transaction<'_>, input: &str) -> Result<Value> {
+fn links(pg: &mut PgConn, input: &str) -> Result<Value> {
     let source = crate::cli::qualified_task(input).map_err(AppError::validation)?;
-    let (p, t) = resolve(tx, &source)?;
-    let rows=tx.query("SELECT l.id,l.kind,l.url,d.project_key,CASE WHEN (l.project_id,l.task_id)=($1,$2) THEN l.other_task ELSE l.task_id END
-     FROM links l LEFT JOIN directory d ON d.project_id=CASE WHEN (l.project_id,l.task_id)=($1,$2) THEN l.other_project ELSE l.project_id END
-     WHERE (l.project_id,l.task_id)=($1,$2) OR (l.other_project,l.other_task)=($1,$2) ORDER BY l.id LIMIT 1001",&[&p,&t])?;
+    let task = parse_task_ref(&source).map_err(AppError::validation)?;
+    let id = task.id as i64;
+    let resolve_stmt = pg.cached_query(
+        "resolve_qualified_task",
+        "SELECT t.project_id FROM tasks t
+         JOIN projects c USING (project_id)
+         JOIN project p USING (project_id)
+         WHERE p.project_key = $1 AND t.id = $2",
+    )?;
+    let project_row = pg
+        .client
+        .query_opt(&resolve_stmt, &[&task.key, &id])?
+        .ok_or_else(|| AppError::NotFound(format!("unknown task {source}")))?;
+    let p: String = project_row.get(0);
+    let links_stmt = pg.cached_query(
+        "links_for_task",
+        "SELECT l.id, l.kind, l.url, p.project_key,
+                CASE WHEN (l.project_id, l.task_id) = ($1, $2) THEN l.other_task ELSE l.task_id END
+         FROM links l
+         LEFT JOIN projects c ON c.project_id = CASE WHEN (l.project_id, l.task_id) = ($1, $2) THEN l.other_project ELSE l.project_id END
+         LEFT JOIN project p ON p.project_id = c.project_id
+         WHERE (l.project_id, l.task_id) = ($1, $2) OR (l.other_project, l.other_task) = ($1, $2)
+         ORDER BY l.id LIMIT 1001",
+    )?;
+    let rows = pg.client.query(&links_stmt, &[&p, &id])?;
     if rows.len() > 1000 {
         return Err(AppError::ResponseLimit("too many links on one task".into()));
     }
-    let mut items = vec![];
+    let mut items = Vec::with_capacity(rows.len());
     let mut text = format!("Links for {source}\n");
     for r in rows {
         let (id, kind, url): (i64, &str, Option<String>) = (r.get(0), r.get(1), r.get(2));
@@ -295,22 +347,24 @@ pub(super) fn handle(
     uri: &Uri,
     bytes: &[u8],
 ) -> std::result::Result<ReceiptResponse, ServiceError> {
-    let mut pg = db.lock()?;
-    let mut tx = pg.transaction()?;
-    let reply = match (method.as_str(), uri.path()) {
-        ("GET", "/v1/directory") => api::response(projects(&mut tx, uri))?,
-        ("GET", "/v1/report") => api::response(report(&mut tx, uri))?,
+    match (method.as_str(), uri.path()) {
+        ("GET", "/v1/directory") => api::response(projects(db, uri)),
+        ("GET", "/v1/report") => api::response(report(db, uri)),
         ("GET", path) if path.starts_with("/v1/links/") && uri.query().is_none() => {
-            api::response(links(&mut tx, &path[10..]))?
+            let mut pg = db.lock_conn()?;
+            api::response(links(&mut pg, &path[10..]))
         }
         ("POST", "/v1/links") if uri.query().is_none() => {
-            match write(&mut tx, api::identity(auth, method, uri)?, bytes) {
+            let id = api::identity(auth, method, uri)?;
+            let mut pg = db.lock_conn()?;
+            let mut tx = pg.client.transaction()?;
+            let reply = match write(&mut tx, id, bytes) {
                 Ok(r) => r,
                 Err(e) => return api::response(Err(e)),
-            }
+            };
+            super::postgres::commit_write(tx);
+            Ok(reply)
         }
-        _ => return api::response(Err(AppError::validation("invalid directory route"))),
-    };
-    tx.commit()?;
-    Ok(reply)
+        _ => api::response(Err(AppError::validation("invalid directory route"))),
+    }
 }

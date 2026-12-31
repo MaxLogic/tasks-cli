@@ -8,16 +8,17 @@ If Windows reports a missing Visual C++ runtime DLL, install Microsoft's
 x64 Visual C++ Redistributable:
 https://aka.ms/vs/17/release/vc_redist.x64.exe.
 
-In Settings, select the bundled CLI and your task data root. To create a
-backlog, use the CLI quickstart in `QUICKSTART-cli.md`. For a disposable trial,
-follow the architect walkthrough linked there.
+Follow `QUICKSTART-cli.md` to enroll the bundled CLI. Confirm that
+`tasks.exe projects` shows the expected server projects. In Settings, choose
+that CLI and the client directory containing `client.toml`. Keep the private
+key and any pending change files available across upgrades.
 
 The viewer enables "Start with Windows" on its first normal packaged launch.
 Turn it off in Settings if you only want to try the viewer. Move the bundle
 before enabling startup; its next normal launch updates the owned shortcut
 after a move.
 Updates are manual: close the viewer, extract a new bundle into a new directory,
-and launch it. Your task database and settings remain outside the bundle.
+and launch it. Your client profile and settings remain outside the bundle.
 
 Keyboard controls and NVDA verification:
 https://github.com/MaxLogic/tasks-cli/blob/main/viewer/README.md.

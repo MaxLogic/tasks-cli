@@ -10,8 +10,7 @@ library;
 import 'dart:async';
 import 'dart:ui' show Tristate;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/data/models.dart';
@@ -52,7 +51,7 @@ void main() {
     final semantics = tester.ensureSemantics();
     harness.shell.handlesFor(ViewerRegion.tasks).list.focusRegion();
     await tester.pumpAndSettle();
-    final actions = find.byTooltip('Actions for T-001');
+    final actions = visualTooltip('Actions for T-001');
     final button = find.descendant(
       of: actions,
       matching: find.byType(IconButton),
@@ -95,7 +94,7 @@ void main() {
         final harness = await pumpRealViewer(tester, update: writer);
         harness.model.selectProjectIndex(0);
         await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Actions for T-002'));
+        await tester.tap(visualTooltip('Actions for T-002'));
         await tester.pumpAndSettle();
         await pressKey(tester, entry.value);
         await tester.pumpAndSettle();
@@ -154,8 +153,8 @@ void main() {
     );
     await pumpTaskBrowser(tester, reads: reads);
     expect(find.text('Project 1 (DAK)'), findsWidgets);
-    expect(find.byTooltip('Actions for DAK-002'), findsOneWidget);
-    expect(find.byTooltip('Actions for T-002'), findsNothing);
+    expect(visualTooltip('Actions for DAK-002'), findsOneWidget);
+    expect(visualTooltip('Actions for T-002'), findsNothing);
     expect(find.bySemanticsLabel(RegExp(r'^DAK-001, ')), findsWidgets);
     await pressKey(tester, LogicalKeyboardKey.f2);
     await pressKey(tester, LogicalKeyboardKey.keyC);
@@ -194,7 +193,7 @@ void main() {
     expect(find.text('Block task (B)'), findsOneWidget);
     expect(find.text('Cancel task (X)'), findsOneWidget);
     await pressKey(tester, LogicalKeyboardKey.escape);
-    await tester.tap(find.byTooltip('Actions for T-002'));
+    await tester.tap(visualTooltip('Actions for T-002'));
     await tester.pumpAndSettle();
     await pressKey(tester, LogicalKeyboardKey.keyC);
     await tester.pumpAndSettle();
@@ -281,7 +280,7 @@ void main() {
     );
     await pumpRealViewer(tester);
     expect(find.bySemanticsLabel('Actions for Project 1'), findsOneWidget);
-    await tester.tap(find.byTooltip('Actions for Project 1'));
+    await tester.tap(visualTooltip('Actions for Project 1'));
     await tester.pumpAndSettle();
     expect(find.text('Open in Explorer (E)'), findsOneWidget);
     expect(find.text('Open in Alacritty (R)'), findsOneWidget);

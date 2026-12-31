@@ -12,13 +12,12 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../app_environment.dart';
 import '../controllers/announcement_controller.dart';
-import '../data/models.dart' show ReportReader;
+import '../data/models.dart' show ReportNavigation, ReportReader;
 import '../data/settings_draft.dart';
 import '../platform/crash_reporting.dart';
 import '../platform/viewer_startup.dart';
@@ -100,6 +99,12 @@ class ViewerRegionHandles {
   }
 }
 
+/// Only the Settings dialog can change the active CLI or client profile.
+typedef ViewerSettingsChanged = void Function(
+  ViewerSettingsDraft draft, {
+  required bool fromDialog,
+});
+
 /// Callbacks the shell runs when a global command needs real work.
 ///
 /// A null callback means the operation does not exist yet in this build; the
@@ -107,6 +112,10 @@ class ViewerRegionHandles {
 class ViewerShellActions {
   const ViewerShellActions({
     this.report,
+    this.navigateReport,
+    this.canReturnFromReport,
+    this.reportReturnNotice,
+    this.onReportFocused,
     this.onRefresh,
     this.onEditTask,
     this.onMarkDone,
@@ -130,6 +139,10 @@ class ViewerShellActions {
 
   final VoidCallback? onRefresh;
   final ReportReader? report;
+  final ReportNavigation? navigateReport;
+  final bool Function()? canReturnFromReport;
+  final String Function()? reportReturnNotice;
+  final VoidCallback? onReportFocused;
   final VoidCallback? onEditTask;
   final VoidCallback? onMarkDone;
   final VoidCallback? onEnrichClipboard;
@@ -147,15 +160,12 @@ class ViewerShellActions {
   final VoidCallback? onTestConnection;
   final ValueChanged<ViewerRegion>? onRegionChanged;
 
-  /// Asked before the window accepts a settings draft that names a different
-  /// task store. False means the change was refused (a dirty editor said
-  /// Cancel), so the rest of the draft is refused with it. The reader swap
-  /// itself happens in the settings slice; this only keeps the guard here.
-  final Future<bool> Function(String? dataRoot)? onStoreChangeRequested;
+  /// Asked before replacing the CLI or profile. Refusal cancels the draft.
+  final Future<bool> Function()? onStoreChangeRequested;
 
   /// Reports saved preferences to the application root so the window theme and
   /// text scale follow Settings without a restart.
-  final ValueChanged<ViewerSettingsDraft>? onSettingsChanged;
+  final ViewerSettingsChanged? onSettingsChanged;
 }
 
 /// Services the workspace is allowed to use.
@@ -192,7 +202,7 @@ abstract class ViewerShellApi {
 
   void announce(String text, {String? clipId, bool dynamic = false});
 
-  void announceProgress(String text, {String? clipId});
+  void announceProgress(String text, {String? clipId, bool immediate = false});
 
   /// Opens the searchable keyboard help.
   Future<void> openHelp();
@@ -378,6 +388,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
   );
 
   ViewerRegion _activeRegion = ViewerRegion.projects;
+  ({ViewerRegion region, FocusNode? control})? _reportFocus;
   ViewerRegion _lastCollectionRegion = ViewerRegion.projects;
   ViewerRegion _revealedRegion = ViewerRegion.projects;
   int _modalDepth = 0;
@@ -412,7 +423,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     setState(
       () => _settings = _settings.copyWith(skippedConfirmations: skipped),
     );
-    widget.actions.onSettingsChanged?.call(_settings);
+    widget.actions.onSettingsChanged?.call(_settings, fromDialog: false);
   }
 
   @override
@@ -502,8 +513,12 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
   }
 
   @override
-  void announceProgress(String text, {String? clipId}) {
-    widget.announcements.announceProgress(text, clipId: clipId);
+  void announceProgress(String text, {String? clipId, bool immediate = false}) {
+    widget.announcements.announceProgress(
+      text,
+      clipId: clipId,
+      immediate: immediate,
+    );
   }
 
   @override
@@ -913,11 +928,20 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
       return;
     }
     final key = GlobalKey<ReportDialogState>();
-    await showModal<void>(
+    final region = _activeRegion;
+    final origin = (
+      region: region,
+      control: handlesFor(region).list.hasListFocus
+          ? null
+          : FocusManager.instance.primaryFocus,
+    );
+    final returning = await showModal<bool>(
       CommandScope.report,
       (context) => ReportDialog(
         key: key,
         reader: reader,
+        navigate: widget.actions.navigateReport,
+        canReturn: widget.actions.canReturnFromReport?.call() ?? false,
         preview: (row) => showModal<void>(
           CommandScope.reportPreview,
           (context) => ReportPreview(reader: reader, row: row),
@@ -925,12 +949,37 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
       ),
       onCommand: (id) => key.currentState?.handle(id) ?? KeyEventResult.ignored,
     );
+    if (!mounted || returning == null) return;
+    final previous = _reportFocus;
+    _reportFocus = returning ? null : origin;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || hasOpenModal) return;
+    final target = returning
+        ? previous?.region ?? ViewerRegion.projects
+        : ViewerRegion.tasks;
+    final node = returning ? previous?.control : null;
+    if (node != null && node.context != null && node.canRequestFocus) {
+      _requestFocusAfterReveal(target, node);
+    } else {
+      _focusRegion(target);
+    }
+    announce(
+      returning
+          ? widget.actions.reportReturnNotice?.call() ??
+                'Returned to the previous location.'
+          : 'Opened task. Press Ctrl+R, then Alt+B to return.',
+      dynamic: true,
+    );
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) widget.actions.onReportFocused?.call();
   }
 
   @override
   Future<void> openSettings() => _openSettings(firstSetup: false);
 
   Future<void> _openSettings({required bool firstSetup}) async {
+    final previousMode = widget.announcements.mode;
+    final previousVolume = widget.announcements.volume;
     final draft = await showModal<ViewerSettingsDraft>(
       CommandScope.settings,
       (context) => SettingsDialog(
@@ -941,23 +990,22 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
         firstSetup: firstSetup,
       ),
     );
-    if (draft == null) {
-      return;
-    }
-    if (draft.dataRoot != _settings.dataRoot) {
-      final guard = widget.actions.onStoreChangeRequested;
-      if (guard != null) {
-        final allowed = await guard(draft.dataRoot);
-        if (!mounted) {
-          return;
-        }
-        if (!allowed) {
-          announce(
-            'Store change cancelled. Settings were not saved.',
-            dynamic: true,
-          );
-          return;
-        }
+    if (!mounted) return;
+    // The dialog previews voice changes live. Use the original voice while
+    // asking about a dirty editor and keep it if either dialog is cancelled.
+    widget.announcements.setMode(previousMode);
+    widget.announcements.setVolume(previousVolume);
+    if (draft == null) return;
+    final guard = widget.actions.onStoreChangeRequested;
+    if (guard != null && widget.environment.changesConnection(draft)) {
+      final allowed = await guard();
+      if (!mounted) return;
+      if (!allowed) {
+        announce(
+          'Store change cancelled. Settings were not saved.',
+          dynamic: true,
+        );
+        return;
       }
     }
     setState(() {
@@ -965,7 +1013,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     });
     widget.announcements.setMode(draft.announcementMode);
     widget.announcements.setVolume(draft.bellaVolume);
-    widget.actions.onSettingsChanged?.call(draft);
+    widget.actions.onSettingsChanged?.call(draft, fromDialog: true);
     announce('Settings saved.', clipId: 'settings_saved');
   }
 
@@ -978,8 +1026,9 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     assert(isDialogScope(scope), 'showModal needs a dialog scope.');
     final previousFocus = FocusManager.instance.primaryFocus;
     _modalDepth++;
+    T? result;
     try {
-      return await showDialog<T>(
+      result = await showDialog<T>(
         context: context,
         barrierDismissible: false,
         animationStyle: viewerDialogAnimationStyle(context),
@@ -996,9 +1045,15 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
           child: builder(dialogContext),
         ),
       );
+      return result;
     } finally {
       _modalDepth--;
-      if (previousFocus != null && previousFocus.canRequestFocus) {
+      if (scope == CommandScope.report && result != null && mounted) {
+        // Navigation replaces the old rows. Park focus on their stable
+        // ancestor until _openReport can focus the newly built selection.
+        // Restoring a disappearing row can make Flutter select another one.
+        handlesFor(_activeRegion).regionFocus.requestFocus();
+      } else if (previousFocus != null && previousFocus.canRequestFocus) {
         previousFocus.requestFocus();
       }
       _schedulePendingCrashReportCheck();
@@ -1064,7 +1119,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
             crashReporting: ViewerCrashReportingMode.always,
           );
           setState(() => _settings = updated);
-          widget.actions.onSettingsChanged?.call(updated);
+          widget.actions.onSettingsChanged?.call(updated, fromDialog: false);
           await reporter.sendPendingReport(report);
           await reporter.applyMode(ViewerCrashReportingMode.always);
           announce(
@@ -1230,28 +1285,95 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
     );
   }
 
-  void _resizePanes(int boundary, double delta, double width) {
-    final weights = [
-      _settings.projectsPanePercent,
-      _settings.tasksPanePercent,
-      _settings.detailsPanePercent,
-    ];
-    final total = weights.reduce((a, b) => a + b);
-    final shift = (delta / width * total).round();
-    final minimum = (260 / width * total).ceil();
-    final right = boundary + 1;
-    final lower = math.min(0, minimum - weights[boundary]);
-    final upper = math.max(0, weights[right] - minimum);
-    final allowed = shift.clamp(lower, upper);
-    if (allowed != 0) {
-      setState(
-        () => _settings = _settings.copyWith(
-          projectsPanePercent: weights[0] + (boundary == 0 ? allowed : 0),
-          tasksPanePercent: weights[1] + (boundary == 0 ? -allowed : allowed),
-          detailsPanePercent: weights[2] - (boundary == 1 ? allowed : 0),
-        ),
+  PaneSplitter _paneSplitter(
+    double width, {
+    bool afterTasks = false,
+    bool twoPane = false,
+  }) {
+    final total = math.max(
+      1,
+      _settings.projectsPanePercent +
+          _settings.tasksPanePercent +
+          _settings.detailsPanePercent,
+    );
+    final minimum = math.max(
+      viewerMinPanePercent,
+      (260 / width * total).ceil(),
+    );
+    final rightMin = twoPane
+        ? math.max(minimum, 2 * viewerMinPanePercent)
+        : minimum;
+    final rightMax = twoPane ? 2 * viewerMaxPanePercent : viewerMaxPanePercent;
+
+    // Consecutive drag updates can arrive before the next build. Use the same
+    // live weights for movement and for the values offered to accessibility.
+    int shift(double delta) {
+      final left = afterTasks
+          ? _settings.tasksPanePercent
+          : _settings.projectsPanePercent;
+      final right = switch ((twoPane, afterTasks)) {
+        (true, _) => _settings.tasksPanePercent + _settings.detailsPanePercent,
+        (_, true) => _settings.detailsPanePercent,
+        _ => _settings.tasksPanePercent,
+      };
+      final shrink = math.min(left - minimum, rightMax - right);
+      final grow = math.min(viewerMaxPanePercent - left, right - rightMin);
+      // A pane can start below the pixel minimum after a window resize.
+      // Never move it in the opposite direction to the requested step.
+      return (delta / width * total).round().clamp(
+        -math.max(0, shrink),
+        math.max(0, grow),
       );
     }
+
+    int splitTasks(int remaining) {
+      final combined =
+          _settings.tasksPanePercent + _settings.detailsPanePercent;
+      final share = combined > 0
+          ? (remaining * _settings.tasksPanePercent / combined).round()
+          : remaining ~/ 2;
+      final low = math.max(
+        viewerMinPanePercent,
+        remaining - viewerMaxPanePercent,
+      );
+      final high = math.min(
+        viewerMaxPanePercent,
+        remaining - viewerMinPanePercent,
+      );
+      // Older settings may leave too little room for both minimum weights.
+      return low <= high ? share.clamp(low, high) : share;
+    }
+
+    return PaneSplitter(
+      pixelsPerUnit: width / total,
+      label: afterTasks
+          ? 'Resize Tasks and Task details'
+          : 'Resize Projects and Tasks',
+      positionPercent: (delta) {
+        final position =
+            _settings.projectsPanePercent +
+            (afterTasks ? _settings.tasksPanePercent : 0);
+        return (100 * (position + shift(delta)) / total).round();
+      },
+      onResize: (delta) {
+        final move = shift(delta);
+        if (move == 0) return;
+        final projects =
+            _settings.projectsPanePercent + (afterTasks ? 0 : move);
+        final tasks = twoPane
+            ? splitTasks(total - projects)
+            : _settings.tasksPanePercent + (afterTasks ? move : -move);
+        setState(
+          () => _settings = _settings.copyWith(
+            projectsPanePercent: projects,
+            tasksPanePercent: tasks,
+            detailsPanePercent: total - projects - tasks,
+          ),
+        );
+      },
+      onResizeEnd: () =>
+          widget.actions.onSettingsChanged?.call(_settings, fromDialog: false),
+    );
   }
 
   Widget _buildPanes(
@@ -1270,19 +1392,9 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
             return Row(
               children: [
                 Expanded(flex: _settings.projectsPanePercent, child: projects),
-                PaneSplitter(
-                  label: 'Resize Projects and Tasks',
-                  onResize: (delta) => _resizePanes(0, delta, width),
-                  onResizeEnd: () =>
-                      widget.actions.onSettingsChanged?.call(_settings),
-                ),
+                _paneSplitter(width),
                 Expanded(flex: _settings.tasksPanePercent, child: tasks),
-                PaneSplitter(
-                  label: 'Resize Tasks and Task details',
-                  onResize: (delta) => _resizePanes(1, delta, width),
-                  onResizeEnd: () =>
-                      widget.actions.onSettingsChanged?.call(_settings),
-                ),
+                _paneSplitter(width, afterTasks: true),
                 Expanded(flex: _settings.detailsPanePercent, child: details),
               ],
             );
@@ -1293,38 +1405,7 @@ class ViewerShellState extends State<ViewerShell> implements ViewerShellApi {
           builder: (context, constraints) => Row(
             children: <Widget>[
               Expanded(flex: _settings.projectsPanePercent, child: projects),
-              PaneSplitter(
-                label: 'Resize Projects and Tasks',
-                onResize: (delta) {
-                  final total =
-                      _settings.projectsPanePercent +
-                      _settings.tasksPanePercent +
-                      _settings.detailsPanePercent;
-                  final minimum = (260 / (constraints.maxWidth - 8) * total)
-                      .ceil();
-                  final next =
-                      (_settings.projectsPanePercent +
-                              delta / (constraints.maxWidth - 8) * total)
-                          .round()
-                          .clamp(minimum, total - minimum);
-                  final remaining = total - next;
-                  final task =
-                      (remaining *
-                              _settings.tasksPanePercent /
-                              (_settings.tasksPanePercent +
-                                  _settings.detailsPanePercent))
-                          .round();
-                  setState(
-                    () => _settings = _settings.copyWith(
-                      projectsPanePercent: next,
-                      tasksPanePercent: task,
-                      detailsPanePercent: remaining - task,
-                    ),
-                  );
-                },
-                onResizeEnd: () =>
-                    widget.actions.onSettingsChanged?.call(_settings),
-              ),
+              _paneSplitter(constraints.maxWidth - 8, twoPane: true),
               Expanded(
                 flex: _settings.tasksPanePercent + _settings.detailsPanePercent,
                 child: Stack(

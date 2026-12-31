@@ -1,18 +1,13 @@
 //! Attachment admission, header preflight and decode outside write transactions.
 use super::{
-    api,
-    receipts::{self, ReceiptIdentity, ReceiptResponse},
-    signatures::AuthenticatedRequest,
-    OwnedServer, ServiceError,
+    api, receipts::ReceiptResponse, signatures::AuthenticatedRequest, OwnedServer, ServiceError,
 };
 use crate::{
     attachment::{
-        db::{self, BorrowedPreparedItem},
-        frame, Limits,
+        frame,
+        prepare::{self, BorrowedPreparedItem},
+        Limits,
     },
-    model::Attribution,
-    output::CommandPayload,
-    store::Store,
     AppError,
 };
 use http::{Method, Uri};
@@ -68,22 +63,10 @@ pub(super) fn upload(
         Err(e) => return api::response(Err(e)),
     };
     let identity = api::identity(auth, &Method::POST, uri)?;
-    if let Some(_guard) = api::missing_guard(server, project)? {
-        let attribution = api::context(auth, Attribution::default())?;
-        crate::store::prepare_server_project(server.data_root(), &project, &attribution)?;
-        return Ok(receipts::execute_hosted(
-            server.pg.as_ref(),
-            Store::open_rw(server.data_root(), &project.to_string())?,
-            &identity,
-            bytes,
-            |_| Err(AppError::NotFound("unknown server project".into())),
-        )?);
-    }
-    {
-        let store = Store::open_readonly(server.data_root(), &project.to_string())?;
-        if let Some(reply) = receipts::lookup(&store, &identity, &crate::markdown::sha256(bytes))? {
-            return Ok(reply);
-        }
+    let pg = &server.pg;
+    let body_sha = crate::markdown::sha256(bytes);
+    if let Some(reply) = pg.lookup_receipt(project, &identity, &body_sha)? {
+        return Ok(reply);
     }
     let prepared = (|| {
         let frame = frame::preflight_upload(bytes, &Limits::PRODUCTION)?;
@@ -92,15 +75,12 @@ pub(super) fn upload(
             frame.metadata.items.iter().map(|i| i.stored_size).sum(),
             frame.metadata.items.iter().map(|i| i.original_size).sum(),
         );
-        let store = Store::open_readonly(server.data_root(), &project.to_string())?;
-        if store.resolve_ref(&frame.metadata.task_ref)? != task {
-            return Err(AppError::validation(
-                "task reference does not match the route ID",
-            ));
-        }
-        let (mut metadata, items) = prepare(bytes, frame)?;
-        metadata.attribution = api::context(auth, metadata.attribution)?;
-        Ok((metadata, items))
+        pg.upload_reference(project, task, &frame.metadata.task_ref)?;
+        let (metadata, items) = prepare(bytes, frame)?;
+        Ok((
+            api::context(auth, metadata.attribution.clone())?,
+            (metadata, items),
+        ))
     })()
     .map_err(application_input);
     let _permit = tokio::runtime::Handle::current()
@@ -109,7 +89,14 @@ pub(super) fn upload(
         })
         .map_err(|_| ServiceError::Capacity)?
         .map_err(|_| ServiceError::Capacity)?;
-    execute(server, project, task, &identity, bytes, prepared)
+    Ok(pg.mutate(
+        project,
+        &identity,
+        body_sha,
+        false,
+        prepared,
+        |write, (metadata, items)| write.upload(task, metadata, items),
+    )?)
 }
 fn prepare(
     bytes: &[u8],
@@ -122,54 +109,13 @@ fn prepare(
         .zip(frame.ranges)
         .map(|(item, range)| (item.name.clone(), &bytes[range]))
         .collect();
-    let prepared = db::prepare_borrowed(items, &Limits::PRODUCTION)?;
+    let prepared = prepare::prepare_borrowed(items, &Limits::PRODUCTION)?;
     Ok((frame.metadata, prepared))
-}
-fn execute(
-    server: &OwnedServer,
-    project: Uuid,
-    task: u64,
-    identity: &ReceiptIdentity,
-    bytes: &[u8],
-    prepared: Result<(frame::UploadMetadata, Vec<BorrowedPreparedItem<'_>>), AppError>,
-) -> Result<ReceiptResponse, ServiceError> {
-    let mut store = Store::open_rw(server.data_root(), &project.to_string())?;
-    store.conn.pragma_update(None, "temp_store", "MEMORY")?;
-    if let Ok((metadata, _)) = &prepared {
-        store.set_attribution(&metadata.attribution)?;
-    }
-    Ok(receipts::execute_hosted(
-        server.pg.as_ref(),
-        store,
-        identity,
-        bytes,
-        |store| {
-            let (metadata, items) = prepared?;
-            let result = store.attach_borrowed(
-                task,
-                metadata.expect_version,
-                &items,
-                &Limits::PRODUCTION,
-            )?;
-            api::output(
-                store,
-                CommandPayload::AttachmentAdd {
-                    id: result.id,
-                    display_id: store.display_id(result.id),
-                    status: result.status.to_string(),
-                    version: result.version,
-                    event_id: result.event_id,
-                    attachments: result.attachments,
-                    attachment_state: result.attachment_state,
-                },
-            )
-        },
-    )?)
 }
 pub(crate) struct Download {
     pub metadata: frame::DownloadMetadata,
     pub prefix: Vec<u8>,
-    pub envelope: Vec<u8>,
+    pub envelope: axum::body::Bytes,
 }
 
 pub(crate) fn download(server: &OwnedServer, uri: &Uri) -> Result<Download, AppError> {
@@ -189,9 +135,7 @@ pub(crate) fn download(server: &OwnedServer, uri: &Uri) -> Result<Download, AppE
         .parse()
         .map_err(|_| AppError::validation("invalid attachment route"))?;
     let (project, task) = route(&numeric)?;
-    if !api::catalogued(server, project)
-        .map_err(|_| AppError::Database("server catalog unavailable".into()))?
-    {
+    if !server.pg.is_catalogued(project) {
         return Err(AppError::NotFound("unknown server project".into()));
     }
     let id_text = uri
@@ -205,40 +149,5 @@ pub(crate) fn download(server: &OwnedServer, uri: &Uri) -> Result<Download, AppE
     if id == 0 || id > i64::MAX as u64 || id.to_string() != id_text {
         return Err(AppError::validation("invalid attachment ID"));
     }
-    let mut store = Store::open_readonly(server.data_root(), &project.to_string())?;
-    let snapshot = store.conn.unchecked_transaction()?;
-    store.project_key = crate::keys::read_key(&snapshot)?;
-    if let Some(reference) = task_ref {
-        if store.resolve_ref(reference)? != task {
-            return Err(AppError::validation(
-                "task reference does not match the route ID",
-            ));
-        }
-    }
-    let (record, bytes) = db::read_envelope(&snapshot, task, id)?;
-    let context = task_ref.map(|_| frame::DownloadContext {
-        id_key: store.project_key.clone(),
-        detached_ms: record.detached_ms,
-    });
-    snapshot.commit()?;
-    let metadata = frame::DownloadMetadata {
-        format: 1,
-        project_id: project,
-        task_id: task,
-        attachment: record.attachment,
-        context,
-    };
-    // Keep the existing bounded SQLite read, but do not copy its full BLOB into
-    // another frame Vec. The transport sends this prefix and envelope in order.
-    let prefix = frame::download(&metadata, &[])?;
-    if bytes.len() > frame::MAX_DOWNLOAD_BYTES.saturating_sub(prefix.len()) {
-        return Err(AppError::validation(
-            "attachment download exceeds its frame bound",
-        ));
-    }
-    Ok(Download {
-        metadata,
-        prefix,
-        envelope: bytes,
-    })
+    server.pg.download_attachment(project, task, id, task_ref)
 }

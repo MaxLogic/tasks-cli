@@ -12,8 +12,7 @@ library;
 import 'dart:async';
 import 'dart:ui' show SemanticsRole;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../controllers/detail_controller.dart';
@@ -186,6 +185,8 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
           }
         },
         announce: (text) => widget.api.announce(text, dynamic: true),
+        announceProgress: (text) =>
+            widget.api.announceProgress(text, immediate: true),
       );
     }
     _attachments!.task = detail;

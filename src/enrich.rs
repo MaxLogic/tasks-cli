@@ -1,8 +1,6 @@
 use crate::error::AppError;
 use regex::Regex;
-use rusqlite::{params_from_iter, Connection};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 
 #[derive(Debug, serde::Serialize)]
 pub struct EnrichedText {
@@ -14,16 +12,6 @@ pub struct EnrichedText {
     pub unknown_refs: Vec<String>,
 }
 
-/// Where references resolve: `T-N` and `own_key` references in the current
-/// project's connection; other `KEY-N` in that key's project under
-/// `data_root`, read-only. References with a key no project has stay
-/// unchanged and unreported (they are often words such as UTF-8).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EnrichContext<'a> {
-    pub own_key: Option<&'a str>,
-    pub own_project: Option<&'a uuid::Uuid>,
-    pub data_root: Option<&'a Path>,
-}
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DISTINCT_IDS: usize = 10_000;
 
@@ -33,57 +21,7 @@ fn eligible(text: &str, start: usize, end: usize) -> bool {
     !text[..start].ends_with(['/', '\\', '#', '=']) && !text[end..].starts_with(['/', '\\'])
 }
 
-/// Enriches `T-N`/`TN` references against the current project only.
-pub fn enrich(conn: &Connection, text: &str) -> Result<EnrichedText, AppError> {
-    enrich_with(conn, text, EnrichContext::default())
-}
-
-/// A reference target: the current project (`None`) or another project's key.
 type Slot = Option<String>;
-
-pub(crate) fn read_titles(
-    conn: &Connection,
-    ids: &[u64],
-    titles: &mut HashMap<(Slot, u64), String>,
-    slot: &Slot,
-) -> Result<(), AppError> {
-    read_titles_with_budget(conn, ids, titles, slot, None)
-}
-pub(crate) fn read_titles_with_budget(
-    conn: &Connection,
-    ids: &[u64],
-    titles: &mut HashMap<(Slot, u64), String>,
-    slot: &Slot,
-    budget: Option<u64>,
-) -> Result<(), AppError> {
-    let snapshot = conn.unchecked_transaction()?;
-    let mut remaining = budget;
-    for batch in ids.chunks(500) {
-        let slots = std::iter::repeat_n("?", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        if let Some(left) = remaining {
-            let bytes: u64=conn.query_row(&format!("SELECT COALESCE(SUM(length(CAST(title AS BLOB))),0) FROM tasks WHERE id IN ({slots})"),params_from_iter(batch.iter()),|row| row.get(0))?;
-            if bytes > left {
-                return Err(AppError::ResponseLimit(
-                    "title lookup exceeds the response budget; request fewer references".into(),
-                ));
-            }
-            remaining = Some(left - bytes);
-        }
-        let mut stmt =
-            conn.prepare(&format!("SELECT id,title FROM tasks WHERE id IN ({slots})"))?;
-        let rows = stmt.query_map(params_from_iter(batch.iter()), |r| {
-            Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, title) = row?;
-            titles.insert((slot.clone(), id), title);
-        }
-    }
-    snapshot.commit()?;
-    Ok(())
-}
 
 #[derive(Default)]
 pub struct TitleResolution {
@@ -92,47 +30,6 @@ pub struct TitleResolution {
 }
 pub type TitleRequests = BTreeMap<Option<String>, Vec<u64>>;
 
-pub fn enrich_with(
-    conn: &Connection,
-    text: &str,
-    context: EnrichContext<'_>,
-) -> Result<EnrichedText, AppError> {
-    enrich_using(text, context.own_key, |by_slot| {
-        let mut titles = HashMap::<(Slot, u64), String>::new();
-        // Keys whose project was found; references to any other key are left alone.
-        let mut known_keys = BTreeSet::<String>::new();
-        if let Some(local) = by_slot.get(&None) {
-            read_titles(conn, local, &mut titles, &None)?;
-        }
-        let has_foreign = by_slot.keys().any(Option::is_some);
-        if has_foreign {
-            if let Some(data_root) = context.data_root {
-                // One read-only pass over the data root, only when the text names
-                // another project's key; unreadable projects are skipped.
-                let projects = crate::keys::scan_cached(data_root)?;
-                for (slot, slot_ids) in by_slot.iter().filter(|(slot, _)| slot.is_some()) {
-                    let Some(project) = projects.iter().find(|project| {
-                        project.key.as_deref() == slot.as_deref()
-                            && Some(&project.project_id) != context.own_project
-                    }) else {
-                        continue;
-                    };
-                    let Ok(store) = crate::store::Store::open_readonly(
-                        data_root,
-                        &project.project_id.to_string(),
-                    ) else {
-                        continue;
-                    };
-                    read_titles(&store.conn, slot_ids, &mut titles, slot)?;
-                    if let Some(key) = slot {
-                        known_keys.insert(key.clone());
-                    }
-                }
-            }
-        }
-        Ok(TitleResolution { titles, known_keys })
-    })
-}
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// A range of at most this many IDs expands into a list.
 const MAX_EXPANDED_RANGE: u64 = 50;

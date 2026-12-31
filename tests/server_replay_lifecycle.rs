@@ -8,7 +8,7 @@ use std::{
     process::Child,
     time::{Duration, Instant},
 };
-use tasks_cli::server::{signatures::SigningIdentity, OwnedServer, Registration, ServiceError};
+use tasks_cli::server::{signatures::SigningIdentity, Registration, ServiceError};
 use uuid::Uuid;
 
 struct Process(Child);
@@ -19,10 +19,8 @@ impl Drop for Process {
     }
 }
 
-#[test]
-fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
-    let root = tempfile::tempdir().unwrap();
-    let server = OwnedServer::initialize(root.path()).unwrap();
+fn enroll(schema: &support::pg::Schema) -> SigningIdentity {
+    let server = schema.open();
     let key = SigningKey::from_bytes(&[41; 32]);
     let credential = server
         .register(&Registration {
@@ -39,20 +37,19 @@ fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
         key,
     };
     drop(server);
+    signer
+}
+
+fn start(root: &std::path::Path, schema: &support::pg::Schema) -> (Process, std::net::SocketAddr) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let mut process = Process(
         support::process::command(env!("CARGO_BIN_EXE_tasks-server"))
-            .args([
-                "--data-root",
-                root.path().to_str().unwrap(),
-                "serve",
-                "--listen",
-                &address.to_string(),
-            ])
+            .env("TASKS_PG_CONFIG", &schema.2)
+            .args(["serve", "--listen", &address.to_string()])
             .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(root.path().join("server.log")).unwrap())
+            .stderr(std::fs::File::create(root.join("server.log")).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -65,14 +62,22 @@ fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
         assert!(Instant::now() < deadline, "server startup deadline");
         std::thread::sleep(Duration::from_millis(10));
     }
+    (process, address)
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn committed_nonces_survive_server_kill() {
+    let root = tempfile::tempdir().unwrap();
+    let mut schema = support::pg::Schema::new(root.path());
+    let signer = enroll(&schema);
+    let (mut process, address) = start(root.path(), &schema);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let uri: Uri = "/v1/info".parse().unwrap();
     let mut signed = Vec::new();
-    let wal = root.path().join("server.sqlite-wal");
-    let mut previous_bytes = 0;
     for nonce in [1, 2] {
         let headers = signer
             .sign(&Method::GET, &uri, b"", None, now, &[nonce; 32])
@@ -89,16 +94,15 @@ fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        let bytes = std::fs::metadata(&wal).expect("nonce admission must reuse WAL rather than checkpoint and unlink it on every request").len();
-        assert!(
-            bytes > previous_bytes,
-            "second request should append to the existing WAL"
-        );
-        previous_bytes = bytes;
+        let n: i64 = schema
+            .0
+            .query_one("SELECT count(*) FROM replay_nonces", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(n, i64::from(nonce));
         signed.push(headers);
     }
-    // A project route reads the catalog through the retained connection, so
-    // the checkpoint below also proves that those reads release their snapshot.
+    // Even an unknown project consumes the signed request nonce.
     let project_uri: Uri = format!("/v1/projects/{}/tasks/1/attachments/1", Uuid::new_v4())
         .parse()
         .unwrap();
@@ -124,15 +128,17 @@ fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
         response.starts_with("HTTP/1.1 404"),
         "an admitted request for an unknown project must reach the catalog: {response}"
     );
-    // The retained connection must not pin a read snapshot or prevent SQLite's
-    // normal checkpointing. Do this before one more admitted nonce, so crash
-    // recovery still has to recover a committed record from an uncheckpointed WAL.
-    let checkpoint = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
-    let busy: i64 = checkpoint
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(busy, 0, "idle anchor must not block checkpoints");
-    drop(checkpoint);
+    // A completed request must not pin the authority's transaction snapshot.
+    let idle: i64 = schema
+        .0
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+        AND usename=current_user AND state='idle in transaction'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(idle, 0);
     let headers = signer
         .sign(&Method::GET, &uri, b"", None, now, &[3; 32])
         .unwrap();
@@ -153,20 +159,125 @@ fn replay_wal_is_reused_and_committed_nonce_survives_server_kill() {
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     signed.push(headers);
-    // Terminate without dropping the server's SQLite connections. Successful
-    // admission must remain durable in the WAL, without a shutdown checkpoint.
+    // Kill the process with no graceful shutdown. Nonce admission is already durable.
     process.0.kill().unwrap();
     process.0.wait().unwrap();
-    let recovered = OwnedServer::open(root.path()).unwrap();
+    let recovered = schema.open();
     for headers in &signed {
         assert!(matches!(
             recovered.authenticate(&Method::GET, &uri, headers, now),
             Err(ServiceError::Unauthorized(_))
         ));
     }
-    let db = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
-    let count: i64 = db
-        .query_row("SELECT count(*) FROM replay_nonces", [], |row| row.get(0))
-        .unwrap();
+    let count: i64 = schema
+        .0
+        .query_one("SELECT count(*) FROM replay_nonces", &[])
+        .unwrap()
+        .get(0);
     assert_eq!(count, 4);
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn lost_postgres_session_fails_closed_and_recovers_the_original_request() {
+    let root = tempfile::tempdir().unwrap();
+    let mut schema = support::pg::Schema::new(root.path());
+    let signer = enroll(&schema);
+    let project = Uuid::new_v4();
+    support::hosted::insert_project(&mut schema.0, project, Some("FIX"), "Fixture");
+    let path: Uri = format!("/v1/projects/{project}/tasks").parse().unwrap();
+    let request_id = Uuid::new_v4();
+    let body = br#"{"title":"once","body":"signed recovery"}"#;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let submit = |address: std::net::SocketAddr| {
+        let headers = signer
+            .sign_now(&Method::POST, &path, body, Some(request_id))
+            .unwrap();
+        client
+            .post(format!("http://{address}{path}"))
+            .headers(headers)
+            .body(body.as_slice())
+            .send()
+    };
+
+    // The trigger can only end its own connection in this disposable schema.
+    // The deferred variant fires after all task and receipt statements succeeded.
+    schema
+        .0
+        .batch_execute(
+            "CREATE FUNCTION lose_connection() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$",
+        )
+        .unwrap();
+    for (table, timing, expected) in [
+        (
+            "replay_nonces",
+            "TRIGGER lose BEFORE INSERT",
+            "PostgreSQL session closed",
+        ),
+        (
+            "mutation_receipts",
+            "CONSTRAINT TRIGGER lose AFTER INSERT",
+            "uncertain PostgreSQL commit",
+        ),
+    ] {
+        let deferred = if table == "mutation_receipts" {
+            "DEFERRABLE INITIALLY DEFERRED"
+        } else {
+            ""
+        };
+        schema.0.batch_execute(&format!("CREATE {timing} ON {table} {deferred} FOR EACH ROW EXECUTE FUNCTION lose_connection()")).unwrap();
+        let (mut process, address) = start(root.path(), &schema);
+        let response = submit(address);
+        assert!(
+            response.is_err(),
+            "lost lease during {table} still replied: {response:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while process.0.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "server failed to exit after session loss"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(process.0.wait().unwrap().code(), Some(5));
+        let log = std::fs::read_to_string(root.path().join("server.log")).unwrap();
+        assert!(log.contains(expected), "{log}");
+        schema
+            .0
+            .batch_execute(&format!("DROP TRIGGER lose ON {table}"))
+            .unwrap();
+        for name in ["tasks", "events", "mutation_receipts"] {
+            let count: i64 = schema
+                .0
+                .query_one(&format!("SELECT count(*) FROM {name}"), &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(count, 0, "partial {name} at {table}");
+        }
+    }
+    let (_process, address) = start(root.path(), &schema);
+    let recover = || {
+        let response = submit(address).unwrap();
+        assert_eq!(response.status(), 200);
+        serde_json::from_slice::<serde_json::Value>(&response.bytes().unwrap()).unwrap()
+    };
+    let saved = recover();
+    assert_eq!(saved["receipt"]["request_id"], request_id.to_string());
+    assert_eq!(saved["output"]["data"]["id"], 1);
+    assert_eq!(recover(), saved);
+    for name in ["tasks", "events", "mutation_receipts"] {
+        let count: i64 = schema
+            .0
+            .query_one(&format!("SELECT count(*) FROM {name}"), &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1, "duplicate {name}");
+    }
 }

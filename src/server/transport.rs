@@ -80,7 +80,7 @@ impl ConnectionControl {
         if self.0.cancelled.load(Ordering::Acquire) {
             Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "attachment transfer expired",
+                "transfer expired",
             ))
         } else {
             Ok(())
@@ -98,6 +98,9 @@ impl axum::serve::Listener for TransferListener {
     type Addr = std::net::SocketAddr;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (socket, address) = axum::serve::Listener::accept(&mut self.0).await;
+        // A short final frame must not wait for the peer's delayed ACK of
+        // the preceding chunk. The stream still works if the OS declines.
+        let _ = socket.set_nodelay(true);
         (
             TransferIo {
                 socket,
@@ -342,7 +345,7 @@ async fn dispatch(
     let (parts, body) = request.into_parts();
     let server = state.server.clone();
     // The blocking worker owns the permit. Cancellation cannot release capacity
-    // while synchronous SQLite work is still running.
+    // while synchronous PostgreSQL work is still running.
     let queued = Instant::now();
     let authenticated = tokio::task::spawn_blocking(move || {
         super::timing::capture(queued, super::timing::Phase::Auth, || {
@@ -519,6 +522,7 @@ async fn dispatch(
         };
         let (sender, body) =
             http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(2);
+        let length = download.prefix.len() + download.envelope.len();
         let mut download_log = log.handoff();
         download_log.attachment_sizes(
             1,
@@ -531,19 +535,13 @@ async fn dispatch(
             let released = Arc::new(tokio::sync::Notify::new());
             let started = std::time::Instant::now();
             let mut sender = sender;
-            for chunk in download
-                .prefix
-                .chunks(256 * 1024)
-                .chain(download.envelope.chunks(256 * 1024))
-            {
+            let envelope = download.envelope;
+            let chunks = envelope.chunks(256 * 1024).map(|s| envelope.slice_ref(s));
+            for chunk in std::iter::once(download.prefix.into()).chain(chunks) {
                 let timeout = Duration::from_secs(600)
                     .saturating_sub(started.elapsed())
                     .min(Duration::from_secs(15));
-                let data = axum::body::Bytes::from_owner(TransferBytes {
-                    bytes: chunk.to_vec(),
-                    permit: Some(transfer.clone()),
-                    released: released.clone(),
-                });
+                let data = TransferBytes::frame(chunk, &transfer, &released);
                 if !matches!(
                     tokio::time::timeout(timeout, sender.send_data(data)).await,
                     Ok(Ok(()))
@@ -562,7 +560,7 @@ async fn dispatch(
             // send_data means queued, not consumed by the socket. Keep the
             // same deadlines over final buffered chunks after closing the queue.
             drop(sender);
-            drop(download);
+            drop(envelope);
             while Arc::strong_count(&transfer) > 1 {
                 let timeout = Duration::from_secs(600)
                     .saturating_sub(started.elapsed())
@@ -578,11 +576,15 @@ async fn dispatch(
             }
             download_log.attachment_finished(true);
         });
-        return (
+        let mut response = (
             [("content-type", "application/octet-stream")],
             axum::body::Body::new(body),
         )
             .into_response();
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, length.into());
+        return response;
     }
     if parts
         .headers
@@ -632,12 +634,25 @@ async fn dispatch(
     }
     let server = state.server.clone();
     if parts.method == axum::http::Method::GET && parts.uri.path().ends_with("/export") {
+        let Some(connection) = connection else {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "transport",
+                "exports require cancellable transport",
+            );
+        };
+        // A slow export retains an operation permit. Cap its dedicated
+        // read-only sessions at the existing transfer budget so it cannot
+        // consume every operation slot. Never queue while holding a permit.
+        let Ok(transfer) = state.transfers.clone().try_acquire_owned() else {
+            return ServiceError::Capacity.into_response();
+        };
         let prepared = tokio::task::spawn_blocking(move || {
             let prepared = super::api::prepare_export(&server, &parts.uri);
-            (prepared, permit, server)
+            (prepared, permit, transfer, server)
         })
         .await;
-        let (prepared, permit, server) = match prepared {
+        let (prepared, permit, transfer, server) = match prepared {
             Ok(value) => value,
             Err(_) => {
                 return error(
@@ -647,8 +662,8 @@ async fn dispatch(
                 )
             }
         };
-        let store = match prepared {
-            Ok(super::api::ExportPreparation::Ready(store)) => store,
+        let (project, source) = match prepared {
+            Ok(super::api::ExportPreparation::Ready(project, source)) => (project, source),
             Ok(super::api::ExportPreparation::Refused(reply)) => {
                 return json_response(reply, permit)
             }
@@ -658,8 +673,14 @@ async fn dispatch(
             http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(2);
         let mut stream_log = log.handoff();
         tokio::task::spawn_blocking(move || {
-            let _server = server;
-            let result = super::export::ExportWriter::new(sender, permit).run(*store);
+            let _transfer = transfer;
+            let result =
+                super::export::ExportWriter::new(sender, permit).run(&server, project, source);
+            if result.is_err() {
+                // A full socket write queue can retain frames and operation
+                // permits after the body channel has already been aborted.
+                connection.abort();
+            }
             stream_log.export_finished(result.is_ok());
         });
         return (
@@ -671,8 +692,13 @@ async fn dispatch(
     let queued = Instant::now();
     match tokio::task::spawn_blocking(move || {
         super::timing::capture(queued, super::timing::Phase::Handler, || {
-            let reply =
-                super::api::handle(&server, &authenticated, &parts.method, &parts.uri, &bytes);
+            let reply = super::api::handle_encoded(
+                &server,
+                &authenticated,
+                &parts.method,
+                &parts.uri,
+                &bytes,
+            );
             (reply, permit)
         })
     })
@@ -681,7 +707,20 @@ async fn dispatch(
         log.timings(timings);
         result
     }) {
-        Ok((Ok(reply), permit)) => {
+        Ok((
+            Ok(super::api::EncodedReply::JsonBytes {
+                status,
+                bytes,
+                attachment_log,
+            }),
+            permit,
+        )) => {
+            if let Some((op, count, stored, original)) = attachment_log {
+                log.set_attachment_log(op, count, stored, original);
+            }
+            raw_json_response(status, bytes, Some(permit))
+        }
+        Ok((Ok(super::api::EncodedReply::Structured(reply)), permit)) => {
             log.attachment_output(&reply.body);
             let started = Instant::now();
             let response = json_response(reply, permit);
@@ -701,10 +740,23 @@ struct ResponseBytes {
     bytes: Vec<u8>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
-struct TransferBytes {
-    bytes: Vec<u8>,
+pub(super) struct TransferBytes {
+    bytes: axum::body::Bytes,
     permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     released: Arc<tokio::sync::Notify>,
+}
+impl TransferBytes {
+    pub(super) fn frame(
+        bytes: impl Into<axum::body::Bytes>,
+        permit: &Arc<tokio::sync::OwnedSemaphorePermit>,
+        released: &Arc<tokio::sync::Notify>,
+    ) -> axum::body::Bytes {
+        axum::body::Bytes::from_owner(Self {
+            bytes: bytes.into(),
+            permit: Some(permit.clone()),
+            released: released.clone(),
+        })
+    }
 }
 impl Drop for TransferBytes {
     fn drop(&mut self) {
@@ -730,6 +782,28 @@ fn json_response(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
     render_json_response(reply, Some(permit))
+}
+fn raw_json_response(
+    status: u16,
+    bytes: Vec<u8>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
+    match StatusCode::from_u16(status) {
+        Ok(status) => (
+            status,
+            [("content-type", "application/json")],
+            axum::body::Body::from(axum::body::Bytes::from_owner(ResponseBytes {
+                bytes,
+                _permit: permit,
+            })),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "worker",
+            "invalid response status",
+        ),
+    }
 }
 fn render_json_response(
     mut reply: super::receipts::ReceiptResponse,
@@ -764,22 +838,7 @@ fn render_json_response(
             }
         }
     };
-    match StatusCode::from_u16(reply.status) {
-        Ok(status) => (
-            status,
-            [("content-type", "application/json")],
-            axum::body::Body::from(axum::body::Bytes::from_owner(ResponseBytes {
-                bytes,
-                _permit: permit,
-            })),
-        )
-            .into_response(),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "worker",
-            "invalid response status",
-        ),
-    }
+    raw_json_response(reply.status, bytes, permit)
 }
 
 #[cfg(test)]

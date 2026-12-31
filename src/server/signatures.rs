@@ -318,7 +318,7 @@ impl OwnedServer {
                 receipt: idempotency_key.map(|request_id| crate::remote::protocol::RequestReceipt {
                     request_id,
                     route: format!("{method} {uri}"),
-                    payload_sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+                    payload_sha256: crate::format_hash(&digest),
                     status: 426,
                 }),
             });

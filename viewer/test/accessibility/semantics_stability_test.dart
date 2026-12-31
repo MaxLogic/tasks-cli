@@ -9,9 +9,9 @@
 library;
 
 import 'dart:async';
+import 'dart:ui' show Tristate;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/app.dart';
@@ -20,6 +20,7 @@ import 'package:tasks_viewer/data/cli_client.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/data/settings_draft.dart';
 import 'package:tasks_viewer/ui/accessible_virtual_list.dart';
+import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/projects_pane.dart';
 import 'package:tasks_viewer/ui/status_bar.dart';
 import 'package:tasks_viewer/ui/workspace_model.dart';
@@ -29,6 +30,103 @@ import '../helpers/semantics_audit.dart';
 import '../support/viewer_test_support.dart';
 
 void main() {
+  for (final mode in AnnouncementMode.values) {
+    testWidgets('F6 focuses the current Status in ${mode.name}', (
+      tester,
+    ) async {
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(supportsAnnounce: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      final viewer = await pumpViewer(tester, mode: mode);
+      await pressKey(tester, LogicalKeyboardKey.f3);
+      final status = find.byKey(const ValueKey<String>('status-bar-text'));
+      final id = tester.getSemantics(status).id;
+      tester.takeAnnouncements();
+      const result = 'Detached birch.txt';
+      const name = 'Status. $result';
+      for (var i = 0; i < 2; i++) {
+        viewer.announcements.announceStatus(result, dynamic: true);
+        await tester.pump();
+        expect(
+          tester.takeAnnouncements().map((a) => a.message),
+          mode == AnnouncementMode.off ? <String>[] : [result],
+        );
+        expect(find.text(result), findsOneWidget);
+        final before = tester.getSemantics(status).label;
+        await pressKey(tester, LogicalKeyboardKey.f6);
+        expect(viewer.shell.activeRegion, ViewerRegion.status);
+        final focused = tester.getSemantics(status);
+        expect(focused.id, id);
+        expect(
+          focused.getSemanticsData().flagsCollection.isFocused,
+          Tristate.isTrue,
+        );
+        expect(focused.label, name);
+        expect(
+          focused.getSemanticsData().flagsCollection.isLiveRegion,
+          isFalse,
+        );
+        await pressShift(tester, LogicalKeyboardKey.f6);
+        expect(viewer.shell.activeRegion, ViewerRegion.details);
+        final unfocused = tester.getSemantics(status);
+        expect(unfocused.id, id);
+        expect(
+          unfocused.getSemanticsData().flagsCollection.isFocused,
+          Tristate.isFalse,
+        );
+        expect(
+          unfocused.label,
+          name,
+          reason: 'NVDA reads a changed name again as focus leaves Status',
+        );
+        expect(before, name);
+        expect(tester.takeAnnouncements(), isEmpty);
+      }
+    });
+  }
+
+  testWidgets('Status focus is separate from Details and Retry', (
+    tester,
+  ) async {
+    final region = FocusNode();
+    addTearDown(region.dispose);
+    final feedback = AnnouncementController(clipPlayer: RecordingClipPlayer());
+    addTearDown(feedback.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatusBar(
+            controller: feedback,
+            focusNode: region,
+            onDetails: () {},
+            onRetry: () {},
+          ),
+        ),
+      ),
+    );
+    final text = find.byKey(const ValueKey<String>('status-bar-text'));
+    region.requestFocus();
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(text).label, 'Status');
+    final id = tester.getSemantics(text).id;
+    feedback.announceStatus('Could not save');
+    await tester.pump();
+    expect(tester.getSemantics(text).id, id);
+    expect(tester.getSemantics(text).label, 'Status. Could not save');
+    for (final name in ['Details', 'Retry']) {
+      await pressKey(tester, LogicalKeyboardKey.tab);
+      final button = tester.getSemantics(find.bySemanticsLabel(name));
+      expect(
+        button.getSemanticsData().flagsCollection.isFocused,
+        Tristate.isTrue,
+      );
+      expect(tester.getSemantics(text).label, 'Status. Could not save');
+      expect(region.hasPrimaryFocus, isFalse);
+    }
+  });
+
   testWidgets('StatusBar keeps one semantics node across live flips', (
     WidgetTester tester,
   ) async {
@@ -56,7 +154,7 @@ void main() {
         find.byKey(const ValueKey<String>('status-bar-text')),
       );
       final initialId = idleNode.id;
-      expect(idleNode.label, 'Idle status');
+      expect(idleNode.label, 'Status. Idle status');
       expect(idleNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
 
       announcements.setMode(AnnouncementMode.nvdaOnly);
@@ -70,7 +168,7 @@ void main() {
         initialId,
         reason: 'live-region toggle must update in place without reparenting',
       );
-      expect(liveNode.label, 'Clipboard enriched.');
+      expect(liveNode.label, 'Status. Clipboard enriched.');
       expect(liveNode.getSemanticsData().flagsCollection.isLiveRegion, isTrue);
 
       announcements.setMode(AnnouncementMode.off);
@@ -80,7 +178,7 @@ void main() {
         find.byKey(const ValueKey<String>('status-bar-text')),
       );
       expect(quietNode.id, initialId);
-      expect(quietNode.label, 'Back to quiet status');
+      expect(quietNode.label, 'Status. Back to quiet status');
       expect(
         quietNode.getSemanticsData().flagsCollection.isLiveRegion,
         isFalse,

@@ -1,12 +1,13 @@
 #![allow(dead_code)]
 use super::https::{HttpBackend, Reply, TlsFixture};
+use super::pg::Schema;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{atomic::AtomicBool, Arc},
 };
-use tasks_cli::server::{transport::ServiceState, OwnedServer, Registration};
+use tasks_cli::server::{transport::ServiceState, Registration};
 use uuid::Uuid;
 
 enum Backend {
@@ -29,7 +30,7 @@ struct BinaryServer {
 }
 
 impl BinaryServer {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, config: &Path) -> Self {
         use std::{net::TcpStream, time::Duration};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -37,7 +38,8 @@ impl BinaryServer {
         let log = root.join("server.log");
         let mut server = Self {
             child: super::process::command(env!("CARGO_BIN_EXE_tasks-server"))
-                .args(["--data-root", root.to_str().unwrap(), "serve", "--listen"])
+                .env("TASKS_PG_CONFIG", config)
+                .args(["serve", "--listen"])
                 .arg(address.to_string())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::fs::File::create(&log).unwrap())
@@ -110,7 +112,8 @@ pub struct Fixture {
     pub truncate_export: Arc<AtomicBool>,
     pub substitute_write: Arc<AtomicBool>,
     // Fields drop in declaration order: stop proxies and join the server before
-    // removing files held by its persistent catalog and nonce connections.
+    // dropping the schema and then the profile files.
+    pub schema: Schema,
     pub root: super::temp::TempDir,
 }
 impl Fixture {
@@ -130,7 +133,8 @@ impl Fixture {
     fn with_backend(binary: bool) -> Self {
         let root = super::temp::TempDir::new();
         let clients = [root.path().join("client-a"), root.path().join("client-b")];
-        let server = OwnedServer::initialize(&root.path().join("server")).unwrap();
+        let schema = Schema::new(root.path());
+        let server = schema.open();
         let server_id = server.server_id();
         let mut credentials = vec![];
         for client in &clients {
@@ -147,7 +151,7 @@ impl Fixture {
             // Do not retain library-owned connections while the process owns
             // this synthetic store, or while the checked root is removed.
             drop(server);
-            Backend::Binary(BinaryServer::new(&root.path().join("server")))
+            Backend::Binary(BinaryServer::new(root.path(), &schema.2))
         } else {
             Backend::InProcess(HttpBackend::new(ServiceState::new(server)))
         };
@@ -187,6 +191,7 @@ impl Fixture {
             root,
             clients,
             _backend: backend,
+            schema,
             gateway,
             drop_write,
             truncate_export,

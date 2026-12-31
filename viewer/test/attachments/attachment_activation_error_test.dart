@@ -2,8 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/ui/attachment_dialogs.dart';
@@ -77,7 +76,8 @@ void main() {
       );
       expect(find.byType(AttachmentPreviewDialog), findsOneWidget);
       expect(state.item?.displayId, 'A12');
-      expect(rig.announcements.last, 'Opened run.log');
+      expect(rig.progress, ['Opening run.log...']);
+      expect(rig.announcements, ['Opened run.log']);
       expect(
         rig.launcher.launches.where((call) => call.arguments.contains('get')),
         hasLength(1),

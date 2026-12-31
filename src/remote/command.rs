@@ -1,4 +1,4 @@
-//! CLI dispatch selects remote authority before Windows SQLite delegation.
+//! Hosted CLI dispatch and workspace binding.
 use super::{
     client::{api_output, parse_reply, transport_error, RemoteClient},
     config::{self, Profile},
@@ -71,11 +71,7 @@ fn text(path: &Path) -> Result<String, AppError> {
 }
 fn project(cli: &Cli, root: &Path) -> Result<String, AppError> {
     let env = std::env::var("TASKS_PROJECT").ok();
-    registry::resolve_project(
-        root,
-        cli.project.as_deref().or(env.as_deref()),
-        cli.route_root.as_deref(),
-    )
+    registry::resolve_project(root, cli.project.as_deref().or(env.as_deref()), None)
 }
 fn query(
     client: &RemoteClient,
@@ -90,6 +86,7 @@ fn query(
 }
 pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppError> {
     match command {
+        RemoteCommand::Doctor => super::doctor::run(root, cli.format)?,
         RemoteCommand::Keygen { directory } => {
             if !directory.is_absolute() {
                 return Err(AppError::Usage("key directory must be absolute".into()));
@@ -134,12 +131,7 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
                     server_id: old_server,
                     credential_id: old_credential,
                     ..
-                } = config::load(root)?
-                else {
-                    return Err(AppError::Validation(
-                        "pending writes require their original remote profile".into(),
-                    ));
-                };
+                } = config::load(root)?;
                 if old_server != *server_id || old_credential != *credential_id {
                     return Err(AppError::Validation(
                         "reconcile pending writes before changing server or credential identity"
@@ -172,17 +164,6 @@ pub fn setup(cli: &Cli, root: &Path, command: &RemoteCommand) -> Result<(), AppE
     Ok(())
 }
 pub fn execute(cli: &Cli, root: &Path, profile: &Profile) -> Result<(), AppError> {
-    // Refuse server-local maintenance before opening even a credential file.
-    if matches!(
-        cli.command,
-        Command::Import { .. }
-            | Command::BulkImport { .. }
-            | Command::Backup { .. }
-            | Command::Migrate
-            | Command::Doctor
-    ) {
-        return Err(AppError::Remote { code:"unsupported_remote_operation", message:"this maintenance operation requires server-local administration; no local database or input file was opened".into(),request_id:None });
-    }
     let client = RemoteClient::new(profile)?;
     execute_inner(cli, root, &client)
 }
@@ -204,6 +185,15 @@ fn execute_inner(cli: &Cli, root: &Path, client: &RemoteClient) -> Result<(), Ap
     if let Command::Viewer(command) = &cli.command {
         return execute_viewer(cli, root, client, command);
     }
+    // Keep choosing a project UUID, creating it and publishing the client binding
+    // indivisible with respect to other init/bind processes on this profile.
+    let _binding_lock = if matches!(cli.command, Command::Init { .. } | Command::Bind { .. }) {
+        Some(crate::storage::acquire_exclusive_lock(
+            &root.join("binding.lock"),
+        )?)
+    } else {
+        None
+    };
     if let Command::Init {
         root: workspace,
         key,

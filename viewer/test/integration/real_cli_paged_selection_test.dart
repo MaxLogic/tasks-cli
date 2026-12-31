@@ -1,8 +1,7 @@
 /// Synthetic-store smoke of the real CLI path; never uses the default backlog.
 library;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/controllers/task_controller.dart';
@@ -105,9 +104,11 @@ void main() {
       });
       await real.waitFor(tester, () => !model.tasks!.isLoading);
       expect(model.tasks!.totalCount, 500);
-      expect(model.tasks!.selectedTaskId, 951);
+      // The signed lookup proves 951 is absent, even with five pages of
+      // results. The old server could only report that it was unlocated.
+      expect(model.tasks!.selectedTaskId, isNull);
       expect(list.selectedIndex, isNull);
-      expect(model.detail!.detail!.id, 951);
+      expect(model.detail!.detail, isNull);
       expect(
         h.launcher.calls
             .skip(before)
@@ -116,8 +117,14 @@ void main() {
         1,
       );
       await support.pressKey(tester, LogicalKeyboardKey.f2);
-      expect(list.focusedRowIndex, isNull);
-      expect(model.tasks!.selectedTaskId, 951);
+      expect(list.focusedRowIndex, 0);
+      expect(list.selectedIndex, 0);
+      expect(model.tasks!.selectedTaskId, 1000);
+      await tester.pump(const Duration(milliseconds: 300));
+      await real.waitFor(
+        tester,
+        () => model.detail?.detail?.id == 1000 && !model.detail!.isLoading,
+      );
       // A committed reply refreshes the list token before the next jump.
       await tester.runAsync(() async {
         model.tasks!.restoreState(
@@ -152,9 +159,11 @@ void main() {
             model.detail?.detail?.title == 'Real CLI saved before End',
       );
       expect(
-        h.launcher.calls.skip(before),
-        hasLength(2),
-        reason: 'One update plus one fresh list read; no detail read',
+        h.launcher.calls
+            .skip(before)
+            .map((args) => args[args.indexOf('viewer') + 1]),
+        ['update', 'acknowledge', 'tasks'],
+        reason: 'One edit, the receipt acknowledgement and one fresh list read',
       );
       list.focusRegion();
       await tester.pumpAndSettle();

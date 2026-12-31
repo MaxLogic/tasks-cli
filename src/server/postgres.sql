@@ -21,6 +21,7 @@ CREATE TABLE events(project_id text REFERENCES project,event_id bigint,task_id b
  resulting_version bigint NOT NULL,created_ms bigint NOT NULL,snapshot_json text NOT NULL,attribution_json text,
  PRIMARY KEY(project_id,event_id),FOREIGN KEY(project_id,task_id) REFERENCES tasks);
 CREATE INDEX recent_events ON events(created_ms DESC,project_id,event_id DESC);
+CREATE INDEX task_events ON events(project_id,task_id,event_id);
 CREATE TABLE metadata_events(project_id text REFERENCES project,event_id bigint,operation text NOT NULL,created_ms bigint NOT NULL,
  snapshot_json text NOT NULL,attribution_json text NOT NULL,PRIMARY KEY(project_id,event_id));
 CREATE TABLE imports(project_id text REFERENCES project,input_sha256 text,source_name text NOT NULL,original_source bytea NOT NULL,
