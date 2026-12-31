@@ -177,6 +177,25 @@ A task can have up to 32 active attachments totaling 50 MiB of stored data.
 The project limit is 1 GiB of unique stored bytes, including files retained
 only in history.
 
+## Check a connection
+
+Run `tasks remote doctor` with the same profile as the failing command.
+Use `tasks --format json remote doctor` in a script. It checks enrollment,
+certificate trust, server identity, readiness and protocol compatibility.
+It counts pending request files without opening their contents or resending
+a write. The count can change while another command is running.
+
+DNS, TCP and TLS timings come from a connection that sends no HTTP request.
+The signed check measures one `GET /v1/info` over a new connection, including
+connection setup and the reply. The server records its normal replay nonce.
+No task data is requested. The timing connection gets up to 250 ms to
+close within its connection deadline. This counts toward total time,
+which excludes process startup.
+
+A failed check exits with code 5. JSON errors on stderr include
+`error.stage`, recovery guidance and the available `data.timings_ms`.
+Keep the original profile and pending files while resolving a failure.
+
 ## Recover a write
 
 **Version conflict (exit 4).** The stale update made no change. Read the task

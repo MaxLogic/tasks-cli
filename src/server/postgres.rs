@@ -646,7 +646,7 @@ impl Authority {
         task_ref: Option<&str>,
     ) -> Result<Download> {
         let pid = project.to_string();
-        let row = self.reader()?.run(|reader| {
+        let row = self.download_reader()?.run(|reader| {
             let mut tx = reader.transaction()?;
             let row = tx
                 .query_typed_opt(

@@ -413,6 +413,8 @@ pub(crate) fn qualified_task(value: &str) -> Result<String, String> {
 #[cfg(feature = "remote")]
 #[derive(Subcommand, Debug, Clone)]
 pub enum RemoteCommand {
+    /// Run read-only enrollment, DNS, TCP, TLS and signed server checks. Count pending writes without resending them.
+    Doctor,
     /// Generate a fresh protected installation key; print public enrollment only.
     Keygen {
         /// New private directory for this installation's signing key.

@@ -208,6 +208,24 @@ impl PendingStore {
             &self.root.parent().ok_or_else(invalid)?.join("client.lock"),
         )
     }
+    /// Keep this guard through receipt validation. A second process must not
+    /// treat an in-flight write as abandoned or bypass an unknown outcome.
+    pub(super) fn begin_write(&self) -> Result<crate::storage::ExclusiveLock, AppError> {
+        let guard = self.lock().map_err(|error| match error {
+            AppError::LockTimeout(_) => AppError::LockTimeout(
+                "this write was not sent. Wait for the other Tasks command using this profile to finish, then check `tasks remote pending` before retrying".into(),
+            ),
+            other => other,
+        })?;
+        if !self.list()?.is_empty() {
+            return Err(AppError::Remote {
+                code: "pending_write",
+                message: "a previous write needs reconciliation; run tasks remote pending before another mutation".into(),
+                request_id: None,
+            });
+        }
+        Ok(guard)
+    }
     pub fn new(root: &Path) -> Result<Self, AppError> {
         let private = root.join("client");
         private_fs::create_dir(&private)?;
@@ -340,6 +358,20 @@ impl PendingStore {
         }
         result
     }
+    /// A diagnostic snapshot of published names only. Do not initialize a
+    /// directory, create a lock, or read potentially large/private payloads.
+    pub(super) fn count_existing(root: &Path) -> Result<usize, AppError> {
+        let client = root.join("client");
+        let store = Self {
+            root: client.join("pending"),
+        };
+        match private_fs::validate_dir(&client).and_then(|_| store.list()) {
+            Ok(ids) => Ok(ids.len()),
+            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn list(&self) -> Result<Vec<Uuid>, AppError> {
         private_fs::validate_dir(&self.root)?;
         let mut ids = Vec::new();

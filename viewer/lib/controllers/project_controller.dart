@@ -98,6 +98,7 @@ class ProjectController extends ChangeNotifier {
   int get loadedRowCount => _core.loadedRowCount;
   int? get sampledAtMs => _core.sampledAtMs;
   bool get isLoading => _core.isLoading;
+  bool get isReading => _core.isReading;
   int get resultEpoch => _core.resultEpoch;
   bool get hasRows => totalCount > 0;
   bool get hasConfirmedData => _core.published != null;
@@ -186,15 +187,49 @@ class ProjectController extends ChangeNotifier {
     unawaited(reload());
   }
 
-  PagedSelectionSpec<ProjectItem, String> _spec() {
-    final q = buildQuery(offset: 0);
+  Future<VoidCallback?> prepareNavigation(
+    ProjectQuery q,
+    String? id, {
+    bool Function()? returning,
+  }) async {
+    Iterable<PagedSelectionSpec<ProjectItem, String>> outsideFilters() sync* {
+      for (final state in [
+        ProjectStateFilter.all,
+        ProjectStateFilter.archived,
+      ]) {
+        if (q.query.isEmpty && q.state == state) continue;
+        if (returning?.call() != true) return;
+        yield _spec(ProjectQuery(state: state));
+      }
+    }
+
+    final publish = await _core.prepareNavigation(
+      _spec(q),
+      id,
+      available: (project) => project.isAvailable,
+      outsideFilters: returning == null ? null : outsideFilters,
+    );
+    if (publish == null) return null;
+    return () {
+      _debounceTimer?.cancel();
+      _query = q.query;
+      _stateFilter = q.state;
+      _sort = q.sort;
+      _direction = q.direction;
+      publish();
+    };
+  }
+
+  PagedSelectionSpec<ProjectItem, String> _spec(ProjectQuery q) {
     Future<SelectionPage<ProjectItem>> read(
       int offset,
       String? token,
-      String query,
-    ) async {
+      String query, [
+      String? locateId,
+    ]) async {
       final page = await _reader.fetchProjects(
         q.copyWith(
+          locateId: locateId,
           query: query,
           offset: offset,
           snapshot: token,
@@ -202,6 +237,9 @@ class ProjectController extends ChangeNotifier {
         ),
       );
       return SelectionPage(
+        offset: page.offset,
+        limit: page.limit,
+        location: page.location,
         items: page.items,
         total: page.totalCount,
         snapshot: page.snapshot,
@@ -218,6 +256,11 @@ class ProjectController extends ChangeNotifier {
       direction: q.direction,
       emptySearch: q.query.trim().isEmpty,
       read: (offset, token) => read(offset, token, q.query),
+      locate:
+          _reader is SelectionLookupReader &&
+              (_reader as SelectionLookupReader).supportsSelectionLookup
+          ? (id, offset) => read(offset, null, q.query, id)
+          : null,
       membership: (id) => read(0, null, id),
     );
   }
@@ -225,7 +268,7 @@ class ProjectController extends ChangeNotifier {
   Future<void> refresh({bool userInitiated = true, String? savedId}) {
     _debounceTimer?.cancel();
     return _core.reload(
-      _spec(),
+      _spec(buildQuery(offset: 0)),
       userInitiated: userInitiated,
       savedId: savedId,
     );

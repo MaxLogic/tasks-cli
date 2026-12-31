@@ -1233,7 +1233,7 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
         for (project, id, title, body) in [
             (FIRST, 1i64, "z", "a\0Żółć %_\\000 FoO"),
             (FIRST, 2, "A", "AŻółć %_\\000 foo"),
-            (FIRST, 3, "FOO", "unrelated"),
+            (FIRST, 3, "FOO 東京", "unrelated"),
             (SECOND, 1, "other FOO", "a\0Żółć %_\\000 foo"),
         ] {
             db.execute(
@@ -1244,19 +1244,35 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
         }
     });
     let page = |request| ok(f.viewer(request))["data"].take();
-    for (needle, count) in [
-        ("A\0Ż", 1),
-        ("\0", 1),
-        ("żółć", 0),
-        ("Ż", 2),
-        (r"\000", 2),
-        ("%_", 2),
-        ("AŻ", 1),
-        ("xyz", 0),
+    let ids = |page: &serde_json::Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (needle, expected) in [
+        ("A\0Ż", &[1][..]),
+        ("\0", &[1]),
+        ("żółć", &[]),
+        ("Ż", &[1, 2]),
+        ("東京", &[3]),
+        (r"\000", &[1, 2]),
+        ("%_", &[1, 2]),
+        ("AŻ", &[2]),
+        ("fOo", &[1, 2, 3]),
+        ("xyz", &[]),
     ] {
-        let result = page(json!({"query":needle}));
-        assert_eq!(result["total_count"], count, "{needle:?}");
-        assert_eq!(result["items"].as_array().unwrap().len(), count);
+        let result = page(json!({"query":needle,"sort":"id"}));
+        assert_eq!(result["total_count"], expected.len(), "{needle:?}");
+        assert_eq!(ids(&result), expected, "viewer {needle:?}");
+        let search = send(f.query(json!({"operation":"search","text":needle})), 200);
+        assert_eq!(
+            ids(&search["output"]["data"]),
+            expected,
+            "search {needle:?}"
+        );
     }
     let first = page(json!({"query":"fOo","sort":"title","limit":1}));
     assert_eq!(first["total_count"], 3);
@@ -1270,15 +1286,7 @@ fn pg19_reads_literal_pages_preserve_bytes_and_project_boundaries() {
     assert_eq!(beyond["total_count"], 3);
     assert_eq!(beyond["items"], json!([]));
     let literal = f.exec(&["search", r"%_\000 FOO"]);
-    assert_eq!(
-        literal["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["id"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [1, 2]
-    );
+    assert_eq!(ids(&literal), [1, 2]);
 }
 
 #[test]
@@ -1375,6 +1383,134 @@ fn pg19_reads_blocked_search_does_not_hold_the_writer_or_mix_versions() {
     let row = &next["output"]["data"]["items"][0];
     assert_eq!(row["version"], 2);
     assert_eq!(row["status"], "in-progress");
+}
+
+#[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
+fn pg19_download_reuses_its_reader_without_reserving_it() {
+    use http::Method;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    fn blocked(tx: &mut postgres::Transaction<'_>, table: &str, count: usize) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows = tx
+                .query(
+                    "SELECT pid FROM pg_locks WHERE relation=$1::text::regclass AND NOT granted
+                     AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+                    &[&table],
+                )
+                .unwrap();
+            if rows.len() == count {
+                return rows[0].get(0);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} blocked on {table}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let mut f = Hosted::new(|db| {
+        db.batch_execute("INSERT INTO tasks SELECT project_id,1,'match','body','todo',1,1,1,'P2' FROM project;
+            INSERT INTO events SELECT project_id,id,id,'task','create',1,1,'{}',NULL FROM tasks;
+            INSERT INTO attachment_blobs SELECT project_id,1,encode(sha256('abc'),'hex'),3,'raw',55,1,
+              'TASKATT1'::bytea||decode('010000000300000000000000','hex')||sha256('abc')||'abc'::bytea FROM project;
+            INSERT INTO task_attachments SELECT project_id,1,1,1,'abc.txt','text','text/plain',1,1,NULL,NULL FROM project;").unwrap();
+    });
+    let path = format!("/v1/projects/{FIRST}/tasks/1/attachments/1");
+    let signer = f.signer();
+    let address = f._backend.address;
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let download = || {
+        let headers = signer
+            .sign_now(&Method::GET, &path.parse().unwrap(), b"", None)
+            .unwrap();
+        let reply = http
+            .get(format!("http://{address}{path}"))
+            .headers(headers)
+            .send()
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        assert!(reply.bytes().unwrap().ends_with(b"abc"));
+    };
+    let search = f.query(json!({"operation":"search","text":"match","ranked":true}));
+    let list = || f.query(json!({"operation":"list","limit":1}));
+    let (between, later, during) = (list(), list(), list());
+    let history = f.query(json!({"operation":"history","id":"1","limit":100}));
+    std::thread::scope(|scope| {
+        // Release the ordinary reader last. A pure LIFO pool would pick it next.
+        let mut tx = f.schema.0.transaction().unwrap();
+        tx.batch_execute(
+            "LOCK task_search IN ACCESS EXCLUSIVE MODE;
+            SAVEPOINT held; LOCK attachment_blobs IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+        let search = scope.spawn(|| send(search, 200));
+        blocked(&mut tx, "task_search", 1);
+        let first = scope.spawn(download);
+        let pid = blocked(&mut tx, "attachment_blobs", 1);
+        tx.batch_execute("ROLLBACK TO held").unwrap();
+        first.join().unwrap();
+        assert_eq!(send(between, 200)["output"]["data"]["items"][0]["id"], 1);
+        let readers: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename=current_user
+             AND datname=current_database() AND application_name='tasks-reader'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            readers, 2,
+            "ordinary reads should reuse the download reader"
+        );
+        tx.commit().unwrap();
+        search.join().unwrap();
+
+        // The same backend can reuse large allocations when comparing
+        // history. Return another reader last again before the next download.
+        let mut tx = f.schema.0.transaction().unwrap();
+        tx.batch_execute(
+            "LOCK dependencies IN ACCESS EXCLUSIVE MODE;
+             SAVEPOINT held; LOCK events IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+        let page = scope.spawn(|| send(history, 200));
+        let compared = blocked(&mut tx, "events", 1);
+        let ordinary = scope.spawn(|| send(later, 200));
+        blocked(&mut tx, "dependencies", 1);
+        tx.batch_execute("ROLLBACK TO held").unwrap();
+        assert_eq!(
+            page.join().unwrap()["output"]["data"]["items"][0]["event_id"],
+            1
+        );
+        tx.commit().unwrap();
+        assert_eq!(
+            ordinary.join().unwrap()["output"]["data"]["items"][0]["id"],
+            1
+        );
+        assert_eq!(compared, pid, "history missed the idle download reader");
+
+        let mut tx = f.schema.0.transaction().unwrap();
+        tx.batch_execute("LOCK attachment_blobs IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let second = scope.spawn(download);
+        let reused = blocked(&mut tx, "attachment_blobs", 1);
+        let third = scope.spawn(download);
+        blocked(&mut tx, "attachment_blobs", 2);
+        assert_eq!(send(during, 200)["output"]["data"]["items"][0]["id"], 1);
+        tx.commit().unwrap();
+        second.join().unwrap();
+        third.join().unwrap();
+        assert_eq!(reused, pid, "discarded the idle download reader");
+    });
 }
 
 #[test]

@@ -516,31 +516,6 @@ function Invoke-BundleLaunchTest {
     }
 }
 
-function Get-SourceIdentity {
-    <#
-    .SYNOPSIS
-    Reads the source commit and dirty flag recorded in the bundle metadata.
-    #>
-    param(
-        [Parameter(Mandatory)]
-        [string]$RepositoryRoot
-    )
-
-    $commit = $null
-    $dirty = $null
-    try {
-        $commit = (& git -C $RepositoryRoot rev-parse HEAD 2>$null | Select-Object -First 1)
-        $status = & git -C $RepositoryRoot status --porcelain 2>$null
-        $dirty = -not [string]::IsNullOrWhiteSpace(($status -join ''))
-    }
-    catch {
-        $commit = $null
-        $dirty = $null
-    }
-
-    return [pscustomobject]@{ Commit = $commit; Dirty = $dirty }
-}
-
 function Get-ViewerSourceFingerprint {
     <#
     .SYNOPSIS
@@ -773,9 +748,6 @@ function Invoke-PackageTool {
         $EvidenceRoot = Assert-ToolOutputPath -Path $EvidenceRoot
     }
     $sourceIdentity = Get-SourceIdentity -RepositoryRoot $repositoryFull
-    if ([string]::IsNullOrWhiteSpace($sourceIdentity.Commit)) {
-        throw 'Cannot resolve the current source commit; packaging requires a Git checkout.'
-    }
     $sourceFingerprint = Get-ViewerSourceFingerprint -ViewerRoot $viewerFull
     $stampPath = Join-Path $bundleSource 'viewer-build-stamp.json'
     if ($buildFlutter) {

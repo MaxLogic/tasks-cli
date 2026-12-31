@@ -9,10 +9,8 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-// ignore: deprecated_member_use
-import 'package:flutter/cupertino.dart' show CupertinoSlider;
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoSlider;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../app_environment.dart';
@@ -59,10 +57,10 @@ class SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<SettingsDialog> {
   late final TextEditingController _cliPath = TextEditingController(
-    text: widget.initial.cliPath ?? widget.environment.tasksExe ?? '',
+    text: widget.environment.tasksExe ?? widget.initial.cliPath ?? '',
   );
   late final TextEditingController _dataRoot = TextEditingController(
-    text: widget.initial.dataRoot ?? widget.environment.dataRoot ?? '',
+    text: widget.environment.dataRoot ?? widget.initial.dataRoot ?? '',
   );
   late final TextEditingController _projectsWidth = TextEditingController(
     text: '${widget.initial.projectsPanePercent}',
@@ -187,9 +185,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
       return;
     }
     for (final width in <int>[projects, tasks, details]) {
-      if (width < 10 || width > 60) {
+      if (width < viewerMinPanePercent || width > viewerMaxPanePercent) {
         _fail(
-          'Each pane width must be between 10 and 60 percent.',
+          'Each pane width must be between $viewerMinPanePercent and $viewerMaxPanePercent percent.',
           _projectsWidthNode,
         );
         return;

@@ -149,6 +149,30 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   int? _appliedTaskId;
   final Set<String> _offeredDrafts = <String>{};
   bool _leaving = false;
+  ({
+    ProjectQuery query,
+    String? project,
+    TaskListState? tasks,
+    bool saved,
+    bool temporary,
+  })?
+  _reportReturn;
+  bool _temporaryTaskList = false;
+  bool _openingReportTask = false;
+  bool _applyingReportLocation = false;
+  bool get applyingReportLocation => _applyingReportLocation;
+  bool get canReturnFromReport => _reportReturn != null;
+  String get reportReturnNotice => [
+    'Returned to the previous location.',
+    if (projectList.retainedText case final notice?) '$notice.',
+    if (_tasks?.retainedText case final notice?) '$notice.',
+  ].join(' ');
+  bool get _readingWorkspace =>
+      projectList.isReading ||
+      (_tasks?.isReading ?? false) ||
+      (_detail?.isLoading ?? false) ||
+      (_detail?.isHistoryLoading ?? false) ||
+      (_detail?.isEventLoading ?? false);
   bool _started = false;
   bool _disposed = false;
   ViewerFailure? _startupError;
@@ -308,7 +332,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   /// Nothing is read before the first successful load, so a window that was
   /// never used cannot turn focus into a network of CLI calls.
   Future<void> refreshIfStale() async {
-    if (!isStaleAt(DateTime.now())) {
+    if (_openingReportTask || !isStaleAt(DateTime.now())) {
       return;
     }
     await refresh(userInitiated: false);
@@ -442,16 +466,148 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     return true;
   }
 
-  void applyAttachmentWrite(
+  /// Keep the current controllers live until all three destination reads
+  /// succeed. A cancelled dialog or changed selection cannot publish them.
+  Future<String?> navigateReport(
+    ReportRow? row,
+    bool Function() stillOpen,
+  ) async {
+    const changed = 'The workspace changed. Try again.';
+    const unavailable = 'The task is unavailable.';
+    final back = _reportReturn;
+    if (row == null && back == null) return 'There is no previous location.';
+    if (_openingReportTask ||
+        editor.isSaving ||
+        editor.isAwaitingReconciliation ||
+        _readingWorkspace) {
+      return 'Finish the pending change or refresh before navigating.';
+    }
+    _openingReportTask = true;
+    TaskController? staged;
+    TaskDetail? initial;
+    try {
+      final project = row == null ? back!.project : row.projectId;
+      final reason = project == selectedProjectId
+          ? EditorLeaveReason.taskSwitch
+          : EditorLeaveReason.projectSwitch;
+      if (!await requestLeave(reason)) return 'Navigation cancelled.';
+      if (_disposed ||
+          !stillOpen() ||
+          editor.isDirty ||
+          editor.isSaving ||
+          _readingWorkspace) {
+        return changed;
+      }
+      final from = (
+        query: projectList.buildQuery(offset: 0),
+        project: selectedProjectId,
+        tasks: _tasks?.captureState(),
+        saved: _tasks?.selection.savedOrigin ?? false,
+        temporary: _temporaryTaskList,
+      );
+      final projectsEpoch = projectList.resultEpoch,
+          tasksEpoch = _tasks?.resultEpoch;
+      bool current() =>
+          !_disposed &&
+          stillOpen() &&
+          !_readingWorkspace &&
+          !editor.isDirty &&
+          !editor.isSaving &&
+          !editor.isAwaitingReconciliation &&
+          projectList.resultEpoch == projectsEpoch &&
+          _tasks?.resultEpoch == tasksEpoch &&
+          selectedProjectId == from.project &&
+          _tasks?.selectedTaskId == from.tasks?.selectedTaskId;
+      final query = row == null
+          ? back!.query
+          : ProjectQuery(
+              sort: from.query.sort,
+              direction: from.query.direction,
+            );
+      var publish = await projectList.prepareNavigation(
+        query,
+        project,
+        returning: row == null ? current : null,
+      );
+      if (!current()) return changed;
+      if (publish == null && row != null) {
+        // Archived projects are deliberately excluded from "All projects".
+        publish = await projectList.prepareNavigation(
+          query.copyWith(state: ProjectStateFilter.archived),
+          project,
+        );
+      }
+      if (!current()) return changed;
+      if (publish == null) {
+        return 'The project is unavailable.';
+      }
+      if (project != null) {
+        final destination = row == null
+            ? back!.tasks!
+            : TaskListState(scope: TaskScope.all, selectedTaskId: row.id);
+        staged = TaskController(projectId: project, reader: readers.tasks);
+        final found = await staged.prepareNavigation(
+          destination,
+          returning: row == null ? current : null,
+          savedOrigin: row == null && back!.saved,
+        );
+        if (!current()) return changed;
+        if (!found) return unavailable;
+        final id = destination.selectedTaskId;
+        if (id != null) {
+          initial = await readers.detail.fetchTaskDetail(project, id);
+          if (!current()) return changed;
+          if (initial.id != id) return unavailable;
+          if (initial.version != staged.selectedItem?.version) {
+            return 'The task changed while opening. Try again.';
+          }
+        }
+      }
+      _applyingReportLocation = true;
+      try {
+        editor.exitEdit();
+        _saveTaskState();
+        _replaceTaskControllers(
+          project,
+          staged,
+          project == null
+              ? null
+              : TaskDetailController(
+                  projectId: project,
+                  reader: readers.detail,
+                  initialDetail: initial,
+                ),
+        );
+        _temporaryTaskList = row != null || back!.temporary;
+        staged = null;
+        _reportReturn = row == null ? null : from;
+        publish();
+      } finally {
+        _applyingReportLocation = false;
+      }
+      return null;
+    } on ViewerFailure catch (error) {
+      return 'Could not open this location. ${error.message}';
+    } finally {
+      staged?.dispose();
+      _openingReportTask = false;
+    }
+  }
+
+  Future<void> applyAttachmentWrite(
     String projectId,
     TaskDetail updated,
     int count,
     int baseVersion, {
     required bool historyVisible,
-  }) {
+  }) async {
     if (selectedProjectId != projectId) return;
     _detail?.applyAttachmentWrite(updated, historyVisible: historyVisible);
-    _tasks?.applyAttachmentWrite(updated, count, baseVersion: baseVersion);
+    await _tasks?.applyAttachmentWrite(
+      updated,
+      count,
+      baseVersion: baseVersion,
+    );
   }
 
   /// Re-reads what a confirmed write changed: the task and its list row.
@@ -558,16 +714,9 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     return true;
   }
 
-  /// Settings asked for another task store (spec.md section 7).
-  ///
-  /// Swapping the reader bundle belongs to the settings slice; this call owns
-  /// the guard, so a requested change can never quietly drop a draft.
-  Future<bool> requestStoreChange(String? dataRoot) async {
-    if (dataRoot == environment.dataRoot) {
-      return true;
-    }
-    return requestLeave(EditorLeaveReason.storeChange);
-  }
+  /// Settings requested a different CLI or client profile (spec.md section 7).
+  Future<bool> requestStoreChange() =>
+      requestLeave(EditorLeaveReason.storeChange);
 
   // --------------------------------------------------------------- plumbing
 
@@ -612,12 +761,12 @@ class ViewerWorkspaceModel extends ChangeNotifier {
       _detail?.detail,
       projectId: _detail?.projectId ?? _appliedProjectId,
     );
-    _maybeOfferDraft();
+    offerCurrentDraft();
     _notify();
   }
 
   void _onEditorChanged() {
-    _maybeOfferDraft();
+    offerCurrentDraft();
     _notify();
   }
 
@@ -625,7 +774,10 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   ///
   /// The prompt is the restart path in spec.md section 7: Restore draft or
   /// Discard, with Restore as the default.
-  void _maybeOfferDraft() {
+  void offerCurrentDraft() {
+    // During a report visit the shell must first close the report and give
+    // focus to the destination. Otherwise a recovery prompt strands the report.
+    if (_applyingReportLocation || _disposed) return;
     final host = editorHost;
     final detail = _detail?.detail;
     final projectId = _detail?.projectId ?? _appliedProjectId;
@@ -650,11 +802,13 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     }
   }
 
-  /// Swaps the per-project controllers and re-reads the new project.
-  void _activateProject(String? projectId) {
-    _saveTaskState();
+  void _replaceTaskControllers(
+    String? projectId,
+    TaskController? tasks,
+    TaskDetailController? detail,
+  ) {
     _appliedProjectId = projectId;
-    _appliedTaskId = null;
+    _appliedTaskId = tasks?.selectedTaskId;
     final previous = _tasks;
     if (previous != null) {
       previous.removeListener(_onTasksChanged);
@@ -662,12 +816,24 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     }
     _detail?.removeListener(_onDetailChanged);
     _detail?.dispose();
-    _tasks = null;
-    _detail = null;
-    // The new project has no confirmed record yet, so no editor can be based
-    // on the previous project's task.
-    editor.observeDetail(null, projectId: projectId);
+    _tasks = tasks;
+    _detail = detail;
+    if (tasks != null) {
+      tasks.isSelectionPinned = (id) =>
+          editor.isEditing && editor.base?.id == id;
+      tasks.addListener(_onTasksChanged);
+      detail!.addListener(_onDetailChanged);
+    }
+    // Never leave the editor based on the previous project's task.
+    editor.observeDetail(detail?.detail, projectId: projectId);
+  }
+
+  /// Swaps the per-project controllers and re-reads the new project.
+  void _activateProject(String? projectId) {
+    _saveTaskState();
+    _temporaryTaskList = false;
     if (projectId == null) {
+      _replaceTaskControllers(null, null, null);
       return;
     }
     final tasks = TaskController(projectId: projectId, reader: readers.tasks);
@@ -675,11 +841,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
       projectId: projectId,
       reader: readers.detail,
     );
-    _tasks = tasks;
-    tasks.isSelectionPinned = (id) => editor.isEditing && editor.base?.id == id;
-    _detail = detail;
-    tasks.addListener(_onTasksChanged);
-    detail.addListener(_onDetailChanged);
+    _replaceTaskControllers(projectId, tasks, detail);
     final saved = _taskStates[projectId];
     if (saved != null) {
       tasks.restoreState(saved);
@@ -693,6 +855,8 @@ class ViewerWorkspaceModel extends ChangeNotifier {
   }
 
   void _saveTaskState() {
+    // An All tasks report visit must not replace this project's own filters.
+    if (_temporaryTaskList) return;
     final id = _appliedProjectId;
     final tasks = _tasks;
     if (id == null || tasks == null) {

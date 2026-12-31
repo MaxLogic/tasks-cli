@@ -30,7 +30,8 @@ clipboard:
      all integration defines to the full suite, preserving the shipped CLI;
   7. builds the Windows release and packages it with `package.ps1`, which
      launch-tests the copy from a path with spaces and non-ASCII characters;
-  8. launches the packaged release and checks its external Windows UIA tree;
+  8. checks the packaged accessibility tree and normal exit with the last
+     MSAA announcement still held by the external probe;
   9. writes `verify-summary.json` and `verify-summary.md` into the evidence
      root, including the V01..V13 rows that stay unavailable without a human.
 
@@ -1002,6 +1003,39 @@ function Assert-BundleHash {
     return [pscustomobject]@{ Checked = $checked; Findings = @($findings) }
 }
 
+function Invoke-ViewerUiaCheck {
+    # Use the same isolated, silent profile for the local and downloaded bundles.
+    param(
+        [Parameter(Mandatory)]$Fixture,
+        [Parameter(Mandatory)][string]$BundleRoot,
+        [Parameter(Mandatory)][string]$FixtureCli,
+        [Parameter(Mandatory)][string]$ProbeToolPath,
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+    $manifest = Get-Content -LiteralPath $Fixture.ManifestPath -Raw | ConvertFrom-Json
+    $alpha = $manifest.projects[0]
+    $settingsFile = Join-Path $Fixture.SettingsRoot 'viewer-settings.json'
+    '{"schema_version":1,"announcement_mode":"nvdaOnly","bella_volume_percent":0}' |
+        Out-File -LiteralPath $settingsFile -Encoding utf8 -NoClobber
+    $arguments = @('-NoProfile', '-File', $ProbeToolPath,
+        '-BundleRoot', $BundleRoot, '-FixtureCli', $FixtureCli, '-DataRoot', $Fixture.Root,
+        '-SettingsRoot', $Fixture.SettingsRoot, '-ExpectedProjectName', "$($alpha.name) ($($alpha.project_key))",
+        '-ExpectedOpenCount', [string]$Fixture.AlphaOpen, '-ExpectedTotalCount', [string]$Fixture.AlphaTotal,
+        '-TimeoutSeconds', [string]$TimeoutSeconds)
+    # At most two startup waits (bare-FLUTTERVIEW retry), Settings readiness,
+    # alert delivery and normal close, plus cleanup.
+    return Invoke-CapturedProcess -FilePath (Get-Command pwsh -ErrorAction Stop).Source `
+        -Arguments $arguments -WorkingDirectory $WorkingDirectory -TimeoutSeconds (5 * $TimeoutSeconds + 30)
+}
+
+function Test-ViewerUiaProof {
+    param([Parameter(Mandatory)]$Proof)
+    return $Proof.Ok -and $Proof.SettingsChecks.Ok -and $Proof.Shutdown.ExitCode -eq 0 -and
+        ($Proof.AccessibilityBackend -eq 'UIA' -or
+            ($Proof.AccessibilityBackend -eq 'MSAA' -and $Proof.Shutdown.HeldAlert))
+}
+
 function Format-GateLog {
     <#
     .SYNOPSIS
@@ -1474,27 +1508,9 @@ function Invoke-VerifyWindows {
                 -CliExecutable $hookCli `
                 -Seed $FixtureSeed -AlphaTaskCount $AlphaTaskCount -BetaTaskCount $BetaTaskCount `
                 -CommandTimeoutSeconds $FixtureCommandTimeoutSeconds
-            $fixtureManifest = Get-Content -LiteralPath $uiaFixture.ManifestPath -Raw | ConvertFrom-Json
-            $uiaAlphaProject = $fixtureManifest.projects[0]
-            # The Projects pane row renders ProjectItem.displayName ("name (KEY)"),
-            # per viewer/spec.md section 11 ("Project rows and the selected-project
-            # summary show the key next to the name"); match the same keyed label
-            # here rather than the bare name.
-            $uiaExpectedProjectName = "$($uiaAlphaProject.name) ($($uiaAlphaProject.project_key))"
-            $uiaCommand = (Get-Command -Name 'pwsh' -ErrorAction Stop).Source
-            $uiaArguments = @('-NoProfile', '-File', $UiaProbeToolPath,
-                '-BundleRoot', $packageResult.OutputRoot,
-                '-FixtureCli', $hookCli,
-                '-DataRoot', $uiaFixtureResolved,
-                '-SettingsRoot', $uiaFixture.SettingsRoot,
-                '-ExpectedProjectName', $uiaExpectedProjectName,
-                '-ExpectedOpenCount', [string]$uiaFixture.AlphaOpen,
-                '-ExpectedTotalCount', [string]$uiaFixture.AlphaTotal,
-                '-TimeoutSeconds', [string]$UiaTimeoutSeconds)
-            # At most two startup waits (bare-FLUTTERVIEW retry) and one Settings
-            # readiness wait, plus process startup and both cleanup waits.
-            $uiaResult = Invoke-CapturedProcess -FilePath $uiaCommand -Arguments $uiaArguments `
-                -WorkingDirectory $viewerFull -TimeoutSeconds (3 * $UiaTimeoutSeconds + 30)
+            $uiaResult = Invoke-ViewerUiaCheck -Fixture $uiaFixture -BundleRoot $packageResult.OutputRoot `
+                -FixtureCli $hookCli -ProbeToolPath $UiaProbeToolPath -WorkingDirectory $viewerFull `
+                -TimeoutSeconds $UiaTimeoutSeconds
             $uiaLog = Write-GateLog -EvidenceRoot $evidence -Name '12-release-uia.txt' `
                 -Text (Format-GateLog -Command 'pwsh -NoProfile -File viewer/tool/verify-release-uia.ps1 (packaged release)' -Result $uiaResult)
             if ($uiaResult.TimedOut -or $uiaResult.ExitCode -ne 0) {
@@ -1507,7 +1523,7 @@ function Invoke-VerifyWindows {
             $builtAppImage = if ([string]::IsNullOrWhiteSpace($selectedPackageSource)) {
                 Join-Path $viewerFull 'build/windows/x64/runner/Release/data/app.so'
             } else { Join-Path $selectedPackageSource 'data/app.so' }
-            if (-not $uiaProof.Ok -or -not $uiaProof.SettingsChecks.Ok -or
+            if (-not (Test-ViewerUiaProof $uiaProof) -or
                 $uiaProof.ViewerSha256 -ne $packageResult.ViewerExeSha256 -or
                 $uiaProof.CliSha256 -ne $packageResult.CliExeSha256 -or
                 $uiaProof.FixtureCliSha256 -ne (Get-FileSha256 -Path $hookCli) -or
@@ -1520,7 +1536,7 @@ function Invoke-VerifyWindows {
             $uiaStatus = 'passed'
             Add-VerifyGate -Gates $gates -Id 'G11' -Name 'packaged release UI Automation' -Status 'passed' `
                 -Command 'viewer/tool/verify-release-uia.ps1' -Log $uiaLog `
-                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes; project region and Settings exposed; app.so sha256 $($uiaProof.AppSha256)"
+                -Detail "$($uiaProof.NodeCount) native $($uiaProof.AccessibilityBackend) nodes, project region and Settings exposed, held alert $($uiaProof.Shutdown.HeldAlert), exit $($uiaProof.Shutdown.ExitCode), app.so sha256 $($uiaProof.AppSha256)"
         }
 
     }
@@ -1561,18 +1577,14 @@ function Invoke-VerifyWindows {
     $commit = $null
     $dirty = $null
     try {
-        $commitResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'rev-parse', 'HEAD') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        if ($commitResult.ExitCode -eq 0) {
-            $commit = $commitResult.StdOut.Trim()
-        }
-        $statusResult = Invoke-CapturedProcess -FilePath 'git' -Arguments @('-C', $repositoryFull, 'status', '--porcelain') `
-            -WorkingDirectory $repositoryFull -TimeoutSeconds 120
-        $dirty = -not [string]::IsNullOrWhiteSpace($statusResult.StdOut)
-        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $statusResult.StdOut
+        $identity = Get-SourceIdentity -RepositoryRoot $repositoryFull
+        $commit = $identity.Commit
+        $dirty = $identity.Dirty
+        $null = Write-GateLog -EvidenceRoot $evidence -Name '13-source-status.txt' -Text $identity.Status
     }
     catch {
         $dirty = $null
+        $findings.Add("Source status unavailable. $($_.Exception.Message)")
     }
 
     $viewerExePath = Join-Path -Path $viewerFull -ChildPath 'build/windows/x64/runner/Release/tasks_viewer.exe'

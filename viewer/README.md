@@ -167,6 +167,23 @@ the current task, even when the row records an older change. Escape returns
 to the report. Escape again returns to the workspace with any unsaved edit
 intact. This view requires a CLI and server that support `tasks report`.
 
+To work on a task, select its report row and press **Alt+O**. The viewer
+checks the project and task IDs, opens the current task in **All tasks**
+and focuses its row. This also works for a completed task or an archived
+project. If the task changed while opening, refresh the report and try again.
+Older servers without selection lookup still support the Enter preview.
+
+Press **Ctrl+R**, then **Alt+B** to return. The viewer remembers one previous
+location, including the project and task filters, sorting, selection and
+focus. Opening another report task replaces that location. Both directions
+ask about unsaved edits. Cancel keeps the draft open. A failed lookup leaves
+the current workspace intact and lets you retry from the report.
+If the original task no longer matches your filters, Return keeps its
+current details visible and explains why the row is missing. A temporary
+visit leaves the other project's remembered filters intact. Changes to
+task filters, sort order and selection during a visit last only for that
+visit. Edits you save to a task persist as usual.
+
 ## Compare and restore task history
 
 In Task details, press Alt+V to focus History. Rows include the fields that
@@ -198,6 +215,26 @@ viewer never retries a conflicting write by itself. After a lost response,
 directory and signing key available. Drafts survive service failures and
 restarts. If no client directory is configured, choose one in Settings.
 
+## Keeping your place
+
+When you sort, filter or refresh either list, the viewer asks for the page
+containing the selected ID. If the ID still matches, the highlight follows it.
+Keyboard focus follows the row only when you were already in that list.
+If a filter hides a task you are editing, your draft stays open.
+
+Upgrade the server first, then the viewer and its bundled CLI. No schema
+change is required. With an older server the viewer searches a limited
+number of pages and can leave a distant selection outside the loaded rows.
+
+For protocol clients, `viewer info` advertises `selection_lookup: true`.
+Send `locate_id` with `viewer tasks` (positive project-local number) or
+`viewer projects` (UUID). For example, a response with
+`"location":{"id":399,"index":1299}` starts at offset 1200 with a limit of 100.
+The zero-based index applies to that snapshot and sort order. A null index
+means the ID is absent from the filtered result. The server then returns
+the requested fallback page, clamped to the last available page. Omit
+`locate_id` for ordinary offset paging under the same token.
+
 ## Statistics shown for a project
 
 PostgreSQL computes statistics for the requested projects. The CLI combines
@@ -216,9 +253,9 @@ a refresh.
 
 ## Building and verifying from source
 
-Pinned toolchain: Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64
-(`viewer/pubspec.lock` is committed). The Windows host that produced the
-current evidence also runs Rust 1.100.1.
+CI uses Flutter 3.50.2 stable with Dart 3.14.2 on Windows x64.
+Use the committed `viewer/pubspec.lock` and the Rust version in
+[`rust-toolchain.toml`](../rust-toolchain.toml).
 
 The committed screenshot fixtures use Windows Segoe UI fonts and the Warsaw
 timezone (`Central European Standard Time`, including its daylight-saving
