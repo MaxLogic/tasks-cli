@@ -5,8 +5,9 @@ Checks native accessibility of the packaged Windows release through UIA or MSAA.
 
 .DESCRIPTION
 Launches one packaged viewer against an isolated synthetic store and settings
-root. Reads UIA with an MSAA fallback through Windows client APIs; sends no keyboard or pointer
-input and never inspects another process's window. The caller owns the store.
+root. Reads UIA with an MSAA fallback through Windows client APIs. In screen-reader
+mode, the MSAA probe holds the Test voice alert through normal shutdown. The probe
+sends no keyboard or pointer input and only inspects the launched viewer.
 #>
 [CmdletBinding()]
 param(
@@ -72,7 +73,90 @@ public static class ReleaseMsaa {
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hwnd, uint command);
 }
+
+// Hold the same out-of-process alert reference a screen reader can retain
+// after speaking. The hook is limited to the launched viewer.
+public sealed class ReleaseAlert : IDisposable {
+    private delegate void Handler(IntPtr hook, uint type, IntPtr hwnd,
+        int objectId, int childId, uint thread, uint time);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
+        Handler handler, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromEvent(IntPtr hwnd, int objectId,
+        int childId, [MarshalAs(UnmanagedType.Interface)] out object element, out object child);
+
+    private const uint SystemAlert = 2;
+    private const int Client = -4;
+    private readonly Handler handler;
+    private readonly IntPtr hook;
+    private readonly IntPtr view;
+    private int alertId;
+
+    public ReleaseAlert(uint process, IntPtr window) {
+        view = ReleaseMsaa.GetWindow(window, 5); // GW_CHILD
+        if (view == IntPtr.Zero || process == 0) throw new ArgumentException("Expected a viewer window.");
+        handler = (h, type, hwnd, obj, id, thread, time) => {
+            if (hwnd == view && obj == Client && id < 0) alertId = id;
+        };
+        hook = SetWinEventHook(SystemAlert, SystemAlert, IntPtr.Zero, handler, process, 0, 0);
+        if (hook == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    }
+
+    public object Read() {
+        if (alertId == 0) return null;
+        int hr = AccessibleObjectFromEvent(view, Client, alertId, out object element, out object child);
+        Marshal.ThrowExceptionForHR(hr);
+        if (!(child is int id && id == 0) || element == null)
+            throw new InvalidOperationException("The viewer did not expose a distinct alert.");
+        return element;
+    }
+
+    public void Dispose() {
+        UnhookWinEvent(hook);
+        GC.KeepAlive(handler);
+    }
+}
 "@
+}
+
+function Close-ReleaseViewer {
+    param(
+        [Parameter(Mandatory)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory)][intptr]$WindowHandle,
+        [Parameter(Mandatory)][bool]$CheckAlert,
+        [Parameter(Mandatory)][int]$TimeoutSeconds
+    )
+    $alert = $null
+    if ($CheckAlert) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $voice = @(Get-ReleaseMsaaNode -WindowHandle $WindowHandle -IncludeElement |
+            Where-Object { $_.Type -eq 'ControlType.Button' -and $_.Name -eq 'Test voice (Alt+Y)' })
+        if ($voice.Count -ne 1) { throw 'Expected one Test voice button.' }
+        $watch = [ReleaseAlert]::new($Process.Id, $WindowHandle)
+        try {
+            $voice[0].Element.accDoDefaultAction($voice[0].Child)
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                [System.Windows.Forms.Application]::DoEvents()
+                $alert = $watch.Read()
+                if ($null -ne $alert) { break }
+                Start-Sleep -Milliseconds 50
+            } while (-not $Process.HasExited -and $clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+            if ($null -eq $alert -or $alert.accName(0) -ne 'This is Bella. Spoken announcements are enabled.') {
+                throw 'Expected the screen-reader test announcement before closing.'
+            }
+        }
+        finally { $watch.Dispose() }
+    }
+    if (-not $Process.CloseMainWindow() -or -not $Process.WaitForExit($TimeoutSeconds * 1000)) {
+        throw 'The packaged viewer did not close normally.'
+    }
+    [GC]::KeepAlive($alert)
+    if ($Process.ExitCode -ne 0) { throw "The packaged viewer crashed on close (exit $($Process.ExitCode))." }
+    return [pscustomobject]@{ ExitCode = $Process.ExitCode; HeldAlert = $null -ne $alert }
 }
 
 function Get-ReleaseMsaaNode {
@@ -286,10 +370,10 @@ function Invoke-ReleaseUiaAttempt {
     <#
     .SYNOPSIS
     Launches one packaged viewer and runs the timed UIA/MSAA wait loop once.
-    Never throws: returns a result object whose Ok flag and Findings/Nodes
+    Startup and Settings return a result object whose Ok flag and Findings/Nodes
     describe either the successful snapshot or why the attempt failed, so
     the caller can decide whether a bare-FLUTTERVIEW timeout deserves one
-    retry.
+    retry. A failed shutdown is fatal and never retried.
 
     The first UIA query waits AttachDelaySeconds after launch, like a screen
     reader started after the viewer. Flutter's Windows embedder drops
@@ -448,8 +532,13 @@ function Invoke-ReleaseUiaAttempt {
                             ProcessId = $process.Id
                         }
                     }
+                    $checkAlert = $backend -eq 'MSAA' -and
+                        ($settingsNodes.Name -contains "Announcements (Alt+A)`nScreen reader only")
+                    $shutdown = Close-ReleaseViewer -Process $process -WindowHandle $window.Current.NativeWindowHandle `
+                        -CheckAlert $checkAlert -TimeoutSeconds $TimeoutSeconds
                     return [pscustomobject]@{
                         Ok = $true
+                        Shutdown = $shutdown
                         TimedOut = $false
                         Reason = $null
                         Nodes = $lastNodes
@@ -589,6 +678,7 @@ function Invoke-ReleaseUiaProbe {
             Nodes = $attempt.Nodes
             SettingsChecks = $attempt.SettingsChecks
             SettingsNodes = $attempt.SettingsNodes
+            Shutdown = $attempt.Shutdown
             Retried = $retried
             FirstAttempt = if ($retried) {
                 [pscustomobject]@{

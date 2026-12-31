@@ -62,6 +62,9 @@ final class ListFocus<K> {
 
 final class SelectionPage<T> {
   const SelectionPage({
+    this.offset = 0,
+    this.limit,
+    this.location,
     required this.items,
     required this.total,
     required this.snapshot,
@@ -69,6 +72,9 @@ final class SelectionPage<T> {
     this.projectKey,
   });
   final List<T> items;
+  final int offset;
+  final int? limit;
+  final SelectionLocation<Object?>? location;
   final int total;
   final String? snapshot;
   final int sampledAtMs;
@@ -84,11 +90,13 @@ final class PagedSelectionSpec<T, K> {
     required this.emptySearch,
     required this.read,
     required this.membership,
+    this.locate,
   });
   final Object filterKey, sortKey, direction;
   final bool emptySearch;
   final Future<SelectionPage<T>> Function(int offset, String? token) read;
   final Future<SelectionPage<T>> Function(K id) membership;
+  final Future<SelectionPage<T>> Function(K id, int fallbackOffset)? locate;
 }
 
 final class PagedResult<T, K> {
@@ -110,10 +118,16 @@ final class PagedResult<T, K> {
 }
 
 final class _Job<T, K> {
-  _Job(this.spec, this.generation, this.userInitiated, this.hint);
+  _Job(
+    this.spec,
+    this.generation,
+    this.userInitiated,
+    this.hint,
+    this.afterPatch,
+  );
   final PagedSelectionSpec<T, K> spec;
   final int generation;
-  final bool userInitiated;
+  final bool userInitiated, afterPatch;
   final int? hint;
   final done = Completer<void>();
 }
@@ -180,11 +194,13 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   String? announcement, notice;
   ViewerFailure? firstLoadError, refreshFailure, pageFailure;
   int _generation = 0;
-  bool _disposed = false, _running = false, _owedRefresh = false;
+  bool _disposed = false, _running = false;
+  ({K? id, int? hint, PagedSelectionSpec<T, K>? spec})? _owedRefresh;
   _Job<T, K>? _nextJob, _activeJob;
   _PageRequest? _activePage;
   final List<_PageRequest> _queue = [];
   bool get isLoading => _nextJob != null || _activeJob != null;
+  bool get isReading => isLoading || _activePage != null || _queue.isNotEmpty;
   List<int> get cachedPageIndexes =>
       List.unmodifiable(_published?._use ?? <int>[]);
   int get cachedPageCount => _published?._pages.length ?? 0;
@@ -313,6 +329,7 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     bool userInitiated = true,
     K? savedId,
     int? restoreHint,
+    bool afterPatch = false,
   }) {
     if (_disposed) return Future.value();
     _requestedSpec = spec;
@@ -327,7 +344,13 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
           focus.ownsFocus && focus.key == selectedId && focus.index != null,
     );
     _nextJob?.done.complete();
-    final job = _Job<T, K>(spec, ++_generation, userInitiated, restoreHint);
+    final job = _Job<T, K>(
+      spec,
+      ++_generation,
+      userInitiated,
+      restoreHint,
+      afterPatch,
+    );
     _nextJob = job;
     cancelRead();
     _notify();
@@ -366,9 +389,19 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   /// A newer job inherits the debt; otherwise exactly one follow-up runs, even
   /// when the job that owed it failed.
   void _consumeOwedRefresh(_Job<T, K> job) {
-    if (!_owedRefresh || _nextJob != null || _disposed) return;
-    _owedRefresh = false;
-    unawaited(reload(_requestedSpec ?? job.spec, userInitiated: false));
+    final owed = _owedRefresh;
+    if (owed == null || _nextJob != null || _disposed) return;
+    _owedRefresh = null;
+    unawaited(
+      reload(
+        _requestedSpec ?? job.spec,
+        userInitiated: false,
+        afterPatch: true,
+        restoreHint: owed.id == selectedId && identical(owed.spec, job.spec)
+            ? owed.hint
+            : null,
+      ),
+    );
   }
 
   ReloadKind kindFor(PagedSelectionSpec<T, K> spec) {
@@ -384,7 +417,11 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
   Future<void> _runJob(_Job<T, K> job) async {
     for (var attempt = 0; attempt < 2 && _current(job.generation); attempt++) {
       try {
-        await _stage(job);
+        if (job.spec.locate == null) {
+          await _stageLegacy(job);
+        } else {
+          await _stageLookup(job, prefetch: attempt == 0);
+        }
         return;
       } on ViewerCancelledFailure {
         return;
@@ -410,13 +447,142 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
   }
 
-  Future<void> _stage(_Job<T, K> job) async {
+  /// One request returns both membership and the exact page. Only a new
+  /// user selection can supersede the target without changing the generation.
+  Future<void> _stageLookup(_Job<T, K> job, {required bool prefetch}) async {
+    final kind = kindFor(job.spec);
+    while (_current(job.generation)) {
+      final id = selectedId;
+      final focus = listFocus?.call();
+      final fallback = kind == ReloadKind.refilter || id == null
+          ? 0
+          : (focus?.key == id ? focus?.index : null) ?? selectedIndex ?? 0;
+      final SelectionPage<T> page;
+      try {
+        page = id == null
+            ? await job.spec.read(0, null)
+            : await job.spec.locate!(id, fallback ~/ pageSize * pageSize);
+      } on ViewerFailure {
+        if (id == selectedId) rethrow;
+        prefetch = false;
+        continue;
+      }
+      if (!_current(job.generation)) return;
+      if (id != selectedId) {
+        prefetch = false;
+        continue;
+      }
+      final nearest = _validateLookup(page, id, fallback);
+      final anchor = page.offset ~/ pageSize;
+      final current = listFocus?.call();
+      final focused =
+          id != null &&
+          current?.ownsFocus == true &&
+          current?.key == id &&
+          current?.index != null;
+      _publish(
+        job,
+        kind,
+        page,
+        anchor,
+        {anchor: page.items},
+        page.location?.index == null ? _Location.absent : _Location.located,
+        focused,
+        nearest,
+        prefetch: prefetch,
+      );
+      return;
+    }
+  }
+
+  int _validateLookup(SelectionPage<T> page, K? id, int fallback) {
+    final index = page.location?.index;
+    final nearest = page.total > 0 ? fallback.clamp(0, page.total - 1) : 0;
+    final offset = (index ?? nearest) ~/ pageSize * pageSize;
+    final inPage = page.items.indexWhere((row) => keyOf(row) == id);
+    if (page.location?.id != id ||
+        page.total < 0 ||
+        page.offset != offset ||
+        page.limit != pageSize ||
+        page.items.length != (page.total - offset).clamp(0, pageSize) ||
+        (page.snapshot?.isEmpty ?? true) ||
+        (index != null && (index < 0 || index >= page.total)) ||
+        (inPage < 0 ? null : offset + inPage) != index) {
+      throw const ViewerMalformedResponseFailure('Inconsistent selection page');
+    }
+    return nearest;
+  }
+
+  /// Read without changing this list. The workspace commits both lists only
+  /// after it has verified the task detail and the navigation is still current.
+  Future<VoidCallback?> prepareNavigation(
+    PagedSelectionSpec<T, K> spec,
+    K? id, {
+    bool Function(T)? available,
+    Iterable<PagedSelectionSpec<T, K>> Function()? outsideFilters,
+    bool savedOrigin = false,
+  }) async {
+    final locate = spec.locate;
+    if (locate == null) {
+      throw const ViewerCliErrorFailure(
+        code: 'server_upgrade_required',
+        message: 'Open task requires a newer server. Press Enter to preview.',
+        exitCode: 5,
+      );
+    }
+    final page = id == null ? await spec.read(0, null) : await locate(id, 0);
+    _validateLookup(page, id, 0);
+    T? selected;
+    final absent = id != null && page.location?.index == null;
+    if (id != null) {
+      final index = page.location?.index;
+      if (index != null) {
+        selected = page.items[index - page.offset];
+      } else if (outsideFilters != null) {
+        // Only Return may keep an out-of-filter identity. Confirm it still
+        // exists and keep its current summary, never a stale cached row.
+        for (final wider in outsideFilters()) {
+          final lookup = wider.locate;
+          if (lookup == null) return null;
+          final result = await lookup(id, 0);
+          _validateLookup(result, id, 0);
+          if (result.location?.index case final position?) {
+            selected = result.items[position - result.offset];
+            break;
+          }
+        }
+      }
+      if (selected == null || !(available?.call(selected) ?? true)) return null;
+    }
+    final anchor = page.offset ~/ pageSize;
+    return () {
+      _requestedSpec = spec;
+      _transition(_SelectionEvent.projectSwitch, id: id);
+      if (savedOrigin) _transition(_SelectionEvent.saved, id: id);
+      _selectedItem = selected;
+      final job = _Job(spec, ++_generation, false, null, false);
+      _publish(
+        job,
+        absent ? ReloadKind.refresh : ReloadKind.restore,
+        page,
+        anchor,
+        {anchor: page.items},
+        absent ? _Location.absent : _Location.located,
+        false,
+        null,
+        prefetch: false,
+      );
+    };
+  }
+
+  // Authorities predating selection_lookup reject unknown request keys.
+  Future<void> _stageLegacy(_Job<T, K> job) async {
     final kind = kindFor(job.spec);
     final old = _published;
     final oldIndex = selectedIndex;
     int? anchor = switch (kind) {
       ReloadKind.restore => job.hint,
-      ReloadKind.refresh => oldIndex,
+      ReloadKind.refresh => job.afterPatch ? job.hint ?? oldIndex : oldIndex,
       ReloadKind.reorder
           when old?.spec.sortKey == job.spec.sortKey && oldIndex != null =>
         old!.total - 1 - oldIndex,
@@ -550,8 +716,23 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
             : (focus.index ?? oldIndex ?? 0).clamp(0, total - 1);
       }
     }
-    final pinned = id != null && (isSelectionPinned?.call(id) ?? false);
     if (located != null) outcome = _Location.located;
+    _publish(job, kind, first, anchorPage, pages, outcome, focused, fallback);
+  }
+
+  void _publish(
+    _Job<T, K> job,
+    ReloadKind kind,
+    SelectionPage<T> first,
+    int anchorPage,
+    Map<int, List<T>> pages,
+    _Location outcome,
+    bool focused,
+    int? fallback, {
+    bool prefetch = true,
+  }) {
+    final id = selectedId;
+    final pinned = id != null && (isSelectionPinned?.call(id) ?? false);
     final before = retainedText;
     final fallbackRow = fallback == null
         ? null
@@ -566,8 +747,8 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     );
     final result = PagedResult<T, K>(
       job.spec,
-      total,
-      token,
+      first.total,
+      first.snapshot,
       first.sampledAtMs,
       {},
       projectKey: first.projectKey,
@@ -607,7 +788,9 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
       _announce(retainedText!);
     }
     _notify();
-    _prefetchNear(selectedIndex);
+    if (prefetch && !job.afterPatch && _owedRefresh == null) {
+      _prefetchNear(selectedIndex);
+    }
   }
 
   void _reindex() {
@@ -741,34 +924,56 @@ class PagedSelectionCore<T, K> extends ChangeNotifier {
     }
   }
 
-  /// Attachment-only writes never change membership, epoch or token.
-  void patch(T Function(T) transform, {bool needsRefresh = false}) {
+  /// Preserve the confirmed row even if refreshing its snapshot fails.
+  Future<void> patch(
+    T Function(T) transform, {
+    bool needsRefresh = false,
+    int? refreshHint,
+  }) async {
     if (_disposed) return;
     if (isLoading) {
-      _owedRefresh = true;
-      return;
+      _owedRefresh = (id: selectedId, hint: refreshHint, spec: _requestedSpec);
+      return _waitForReloads();
     }
     final p = _published;
     if (p == null) return;
-    if (needsRefresh) {
-      unawaited(reload(_requestedSpec ?? p.spec, userInitiated: false));
-      return;
-    }
-    _generation++;
-    cancelRead();
     for (final n in p._pages.keys.toList()) {
       p._pages[n] = p._pages[n]!.map(transform).toList();
     }
     if (_selectedItem != null) _selectedItem = transform(_selectedItem as T);
     _reindex();
+    if (needsRefresh) {
+      unawaited(
+        reload(
+          _requestedSpec ?? p.spec,
+          userInitiated: false,
+          afterPatch: true,
+          restoreHint: refreshHint,
+        ),
+      );
+      return _waitForReloads();
+    }
+    _generation++;
+    cancelRead();
     _notify();
+  }
+
+  // A queued reload may replace an earlier one, or owe a post-write read.
+  // Announce completion only once a new jump can use the published snapshot.
+  Future<void> _waitForReloads() async {
+    while (!_disposed && isLoading) {
+      await (_nextJob ?? _activeJob)!.done.future;
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
     _generation++;
-    cancelRead();
+    // A prepared controller can share the active workspace's reader.
+    // Only cancel a read started by this controller.
+    if (_activeJob != null || _activePage != null) cancelRead();
+    _activeJob?.done.complete();
     _nextJob?.done.complete();
     _nextJob = null;
     for (final r in [..._queue, ?_activePage]) {

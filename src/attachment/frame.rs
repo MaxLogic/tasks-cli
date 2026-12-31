@@ -59,6 +59,16 @@ fn invalid() -> AppError {
         message: "invalid attachment transfer frame".into(),
     }
 }
+pub(crate) fn upload_size_error() -> AppError {
+    AppError::Coded {
+        code: "attachment_batch_too_large",
+        exit: 2,
+        message: format!(
+            "encoded upload exceeds the {} MiB transport limit; split the batch",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        ),
+    }
+}
 fn batch() -> AppError {
     AppError::Coded {
         code: "attachment_batch_too_large",
@@ -85,7 +95,7 @@ fn metadata<'a>(
 }
 pub fn preflight_upload(bytes: &[u8], limits: &Limits) -> Result<UploadFrame, AppError> {
     if bytes.len() > MAX_UPLOAD_BYTES {
-        return Err(batch());
+        return Err(upload_size_error());
     }
     let (json, mut offset) = metadata(bytes, b"TASKUP01", MAX_UPLOAD_METADATA)?;
     let metadata: UploadMetadata = serde_json::from_slice(json).map_err(|_| invalid())?;
@@ -147,10 +157,13 @@ pub fn preflight_upload(bytes: &[u8], limits: &Limits) -> Result<UploadFrame, Ap
 }
 pub fn upload(metadata: &UploadMetadata, envelopes: &[&[u8]]) -> Result<Vec<u8>, AppError> {
     let mut bytes = prefix(b"TASKUP01", metadata, MAX_UPLOAD_METADATA)?;
+    let size = envelopes.iter().try_fold(bytes.len(), |size, item| {
+        size.checked_add(item.len())
+            .filter(|&n| n <= MAX_UPLOAD_BYTES)
+            .ok_or_else(upload_size_error)
+    })?;
+    bytes.reserve_exact(size - bytes.len());
     for envelope in envelopes {
-        if envelope.len() > MAX_UPLOAD_BYTES.saturating_sub(bytes.len()) {
-            return Err(batch());
-        }
         bytes.extend_from_slice(envelope);
     }
     preflight_upload(&bytes, &Limits::PRODUCTION)?;
@@ -214,4 +227,9 @@ pub fn parse_download(
 }
 
 /// Signed remote add, get and detach use the verified attachment implementation.
-pub const REMOTE_IMPLEMENTED: bool = true;
+pub const VIEWER_OPERATIONS: &[&str] = &[
+    "attachment-add",
+    "attachment-get",
+    "attachment-detach",
+    "attachment-clipboard",
+];

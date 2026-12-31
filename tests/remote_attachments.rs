@@ -121,16 +121,19 @@ fn attachment_recovery_after_lost_response(detach: bool) {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn attachment_recovery_add_reports_task_identity_and_reconciles_legacy_record() {
     attachment_recovery_after_lost_response(false);
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn attachment_recovery_detach_reports_task_identity_and_reconciles_legacy_record() {
     attachment_recovery_after_lost_response(true);
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn binary_upload_lost_response_reconciles_exact_sidecar_and_detaches() {
     let f = Fixture::new();
     // Advertisement must be backed by accepted add/get/detach requests below.
@@ -294,6 +297,7 @@ fn remote(f: &Fixture, index: usize) -> tasks_cli::remote::client::RemoteClient 
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn single_get_returns_task_context_and_refuses_a_foreign_key_without_publication() {
     let f = Fixture::new();
     let project = f.project();
@@ -385,6 +389,7 @@ fn single_get_returns_task_context_and_refuses_a_foreign_key_without_publication
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn twenty_mib_upload_downloads_verified_bytes_on_second_client() {
     let f = Fixture::new();
     let project = f.project();
@@ -431,20 +436,13 @@ fn twenty_mib_upload_downloads_verified_bytes_on_second_client() {
     assert_eq!(published["data"]["command"], "attachment_get");
     assert_eq!(fs::read(&output).unwrap(), original);
     // Corruption remains a download integrity failure at exit 6.
-    let db = tasks_cli::store::data_root_project_path(
-        &f.root.path().join("server"),
-        &project.to_string(),
-    );
-    let conn = rusqlite::Connection::open(db).unwrap();
-    let trigger: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='attachment_blobs_no_update'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    conn.execute_batch("DROP TRIGGER attachment_blobs_no_update; UPDATE attachment_blobs SET envelope=zeroblob(stored_size);").unwrap();
-    conn.execute_batch(&trigger).unwrap();
+    let mut conn = f.schema.connect();
+    conn.batch_execute(
+        "BEGIN; ALTER TABLE attachment_blobs DISABLE TRIGGER immutable;
+        UPDATE attachment_blobs SET envelope = set_byte(envelope,0,get_byte(envelope,0) # 255);
+        ALTER TABLE attachment_blobs ENABLE TRIGGER immutable; COMMIT",
+    )
+    .unwrap();
     let error = tasks_cli::remote::attachment::get(&remote(&f, 1), project, 1, 1)
         .err()
         .unwrap();
@@ -475,6 +473,7 @@ fn twenty_mib_upload_downloads_verified_bytes_on_second_client() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn remote_get_uses_shared_publication_collision_reuse_overwrite_and_detached_rules() {
     let f = Fixture::new();
     let project = f.project();
@@ -576,17 +575,15 @@ struct Server {
     signer: tasks_cli::remote::signing::SigningIdentity,
     address: std::net::SocketAddr,
     project: Uuid,
+    schema: support::pg::Schema,
     root: support::temp::TempDir,
 }
 impl Server {
     fn new(no_capability: bool) -> Self {
-        use tasks_cli::{
-            model::TaskStatus,
-            server::{OwnedServer, Registration},
-            store::{create_project_db_with_key, Store},
-        };
+        use tasks_cli::server::Registration;
         let root = support::temp::TempDir::new();
-        let server = OwnedServer::initialize(root.path()).unwrap();
+        let mut schema = support::pg::Schema::new(root.path());
+        let server = schema.open();
         let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
         let credential = server
             .register(&Registration {
@@ -603,34 +600,37 @@ impl Server {
             key,
         };
         let project = Uuid::new_v4();
-        create_project_db_with_key(root.path(), &project, Some("BIN")).unwrap();
-        let mut store = Store::open_rw(root.path(), &project.to_string()).unwrap();
-        store
-            .create_task("target", "", TaskStatus::Ready, vec![])
+        let id = project.to_string();
+        schema
+            .0
+            .execute("INSERT INTO project VALUES ($1,'',1,2,'BIN')", &[&id])
             .unwrap();
-        drop(store);
-        let conn = rusqlite::Connection::open(root.path().join("server.sqlite")).unwrap();
-        conn.execute(
-            "INSERT INTO projects(project_id,name) VALUES(?1,'binary fixture')",
-            [project.to_string()],
-        )
-        .unwrap();
-        drop(conn);
+        schema
+            .0
+            .execute("INSERT INTO projects VALUES ($1,'binary fixture')", &[&id])
+            .unwrap();
+        schema
+            .0
+            .execute(
+                "INSERT INTO tasks VALUES ($1,1,'target','','todo',1,1,1,'P2')",
+                &[&id],
+            )
+            .unwrap();
+        schema
+            .0
+            .execute(
+                "INSERT INTO events VALUES ($1,1,1,'task','create',1,1,'{}',NULL)",
+                &[&id],
+            )
+            .unwrap();
         drop(server);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
-        let binary = std::env::var_os("TASKS_TEST_SERVER_EXE")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_tasks-server").into());
-        let mut command = support::process::command(binary);
+        let mut command = support::process::command(env!("CARGO_BIN_EXE_tasks-server"));
         command
-            .args([
-                "--data-root",
-                root.path().to_str().unwrap(),
-                "serve",
-                "--listen",
-                &address.to_string(),
-            ])
+            .env("TASKS_PG_CONFIG", &schema.2)
+            .args(["serve", "--listen", &address.to_string()])
             .env("TASKS_TEST_DECODE_LOG", root.path().join("decode.log"))
             .env("TASKS_TEST_TRANSFER_LOG", root.path().join("transfer.log"))
             .env_remove("TASKS_TEST_NO_ATTACHMENTS_CAPABILITY")
@@ -641,6 +641,7 @@ impl Server {
         }
         let child = command.spawn().unwrap();
         let fixture = Self {
+            schema,
             root,
             child,
             signer,
@@ -686,10 +687,13 @@ impl Server {
             request.body(body.to_vec())
         };
         let response = request.send().unwrap();
-        (
-            response.status().as_u16(),
-            response.bytes().unwrap().to_vec(),
-        )
+        let status = response.status().as_u16();
+        let length = response.content_length();
+        let bytes = response.bytes().unwrap().to_vec();
+        if empty_download && status == 200 {
+            assert_eq!(length, Some(bytes.len() as u64), "full download frame");
+        }
+        (status, bytes)
     }
     fn decodes(&self) -> usize {
         fs::read_to_string(self.root.path().join("decode.log"))
@@ -698,44 +702,26 @@ impl Server {
             .count()
     }
     fn receipts(&self) -> usize {
-        let conn = rusqlite::Connection::open(tasks_cli::store::data_root_project_path(
-            self.root.path(),
-            &self.project.to_string(),
-        ))
-        .unwrap();
-        conn.query_row("SELECT count(*) FROM mutation_receipts", [], |r| r.get(0))
+        self.schema
+            .connect()
+            .query_one("SELECT count(*) FROM mutation_receipts", &[])
             .unwrap()
+            .get::<_, i64>(0) as usize
     }
     fn unchanged(&self) {
-        let conn = rusqlite::Connection::open(tasks_cli::store::data_root_project_path(
-            self.root.path(),
-            &self.project.to_string(),
-        ))
-        .unwrap();
-        assert_eq!(
-            conn.query_row("SELECT version FROM tasks WHERE id=1", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM task_attachments", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_blobs", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM events WHERE task_id=1", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            1
-        );
+        let mut conn = self.schema.connect();
+        for (sql, expected) in [
+            ("SELECT version FROM tasks WHERE id=1", 1),
+            ("SELECT count(*) FROM task_attachments", 0),
+            ("SELECT count(*) FROM attachment_blobs", 0),
+            ("SELECT count(*) FROM events WHERE task_id=1", 1),
+        ] {
+            assert_eq!(
+                conn.query_one(sql, &[]).unwrap().get::<_, i64>(0),
+                expected,
+                "{sql}"
+            );
+        }
     }
 }
 impl Drop for Server {
@@ -766,6 +752,7 @@ fn raw_frame(items: Value, envelopes: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn signed_detach_reference_mismatches_are_replayable_without_mutation() {
     let s = Server::new(false);
     let hash = tasks_cli::markdown::sha256(b"x");
@@ -783,12 +770,21 @@ fn signed_detach_reference_mismatches_are_replayable_without_mutation() {
         200
     );
     let state = || {
-        let conn = rusqlite::Connection::open(tasks_cli::store::data_root_project_path(
-            s.root.path(),
-            &s.project.to_string(),
-        ))
-        .unwrap();
-        conn.query_row("SELECT version,(SELECT count(*) FROM events WHERE task_id=1),(SELECT detached_ms FROM task_attachments WHERE task_id=1 AND attachment_id=1) FROM tasks WHERE id=1", [], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,Option<i64>>(2)?))).unwrap()
+        let row = s
+            .schema
+            .connect()
+            .query_one(
+                "SELECT version,(SELECT count(*) FROM events WHERE task_id=1),
+            (SELECT detached_ms FROM task_attachments WHERE task_id=1 AND attachment_id=1)
+            FROM tasks WHERE id=1",
+                &[],
+            )
+            .unwrap();
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, Option<i64>>(2),
+        )
     };
     let before = state();
     for (reference, status, exit) in [("OTHER-001", 404, 3), ("BIN-002", 400, 2)] {
@@ -863,6 +859,7 @@ fn signed_detach_reference_mismatches_are_replayable_without_mutation() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn protocol_header_stripped_by_gateway_is_authentication_failure() {
     use tasks_cli::remote::config::{self, Profile};
     let f = Fixture::new();
@@ -876,10 +873,7 @@ fn protocol_header_stripped_by_gateway_is_authentication_failure() {
         server_url,
         private_ca,
         ..
-    } = &mut profile
-    else {
-        unreachable!()
-    };
+    } = &mut profile;
     *server_url = gateway.url();
     *private_ca = gateway.options().private_ca;
     config::save(&f.clients[0], &profile).unwrap();
@@ -896,14 +890,17 @@ fn protocol_header_stripped_by_gateway_is_authentication_failure() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn protocol_rejects_versionless_client_before_mutation() {
     protocol_upgrade_refusal(None, "client_upgrade_required");
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn protocol_rejects_old_client_before_mutation() {
     protocol_upgrade_refusal(Some(1), "client_upgrade_required");
 }
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn protocol_rejects_newer_client_before_mutation() {
     protocol_upgrade_refusal(Some(3), "server_upgrade_required");
 }
@@ -1002,11 +999,12 @@ fn protocol_upgrade_refusal(version: Option<u32>, code: &str) {
             s.unchanged();
             assert_eq!(s.receipts(), 0);
             assert_eq!(s.decodes(), 0);
-            let db = rusqlite::Connection::open(s.root.path().join("server.sqlite")).unwrap();
             assert_eq!(
-                db.query_row("SELECT count(*) FROM replay_nonces", [], |r| r
-                    .get::<_, u64>(0))
-                    .unwrap(),
+                s.schema
+                    .connect()
+                    .query_one("SELECT count(*) FROM replay_nonces", &[])
+                    .unwrap()
+                    .get::<_, i64>(0),
                 0
             );
         }
@@ -1014,6 +1012,7 @@ fn protocol_upgrade_refusal(version: Option<u32>, code: &str) {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn wrong_server_uuid_refuses_real_cli_reads_and_writes_before_project_access() {
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use std::io::Write;
@@ -1077,6 +1076,7 @@ fn wrong_server_uuid_refuses_real_cli_reads_and_writes_before_project_access() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn incompatible_reconcile_preserves_evidence_of_a_previously_committed_write() {
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use std::io::Write;
@@ -1175,17 +1175,13 @@ fn incompatible_reconcile_preserves_evidence_of_a_previously_committed_write() {
 /// Run explicitly against retained protocol-1 binaries, never an installed CLI
 /// or a deployed service. Normal gates exercise signed versions 1 and 3 above.
 #[test]
-#[ignore = "requires TASKS_TEST_CLIENT_EXE or TASKS_TEST_SERVER_EXE from protocol 1"]
+#[ignore = "requires TASKS_TEST_CLIENT_EXE from protocol 1 and a dedicated test database"]
 fn historical_protocol_1_binary_refuses_without_mutation() {
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use std::io::Write;
     use tasks_cli::remote::config::{self, Profile};
-    let old_client = std::env::var_os("TASKS_TEST_CLIENT_EXE");
+    let old_client = std::env::var_os("TASKS_TEST_CLIENT_EXE").expect("supply a protocol 1 client");
     let warm_legacy = std::env::var_os("TASKS_TEST_LEGACY_WARM_CACHE").is_some();
-    assert!(
-        old_client.is_some() || std::env::var_os("TASKS_TEST_SERVER_EXE").is_some(),
-        "supply a historical binary"
-    );
     let s = Server::new(false);
     let tls = support::https::TlsFixture::new(
         "localhost",
@@ -1229,7 +1225,7 @@ fn historical_protocol_1_binary_refuses_without_mutation() {
             "must not apply",
         ],
     ] {
-        let cached_write = old_client.is_some() && warm_legacy && args[0] == "update";
+        let cached_write = warm_legacy && args[0] == "update";
         if cached_write {
             // Historical TSK-061 record, built independently from the saved
             // profile and exact fixture CA bytes. Production has no cache API.
@@ -1248,25 +1244,21 @@ fn historical_protocol_1_binary_refuses_without_mutation() {
             })).unwrap()).unwrap();
         }
         let before = tls.requests();
-        let result = support::process::command(
-            old_client
-                .clone()
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_tasks").into()),
-        )
-        .args([
-            "--data-root",
-            root.to_str().unwrap(),
-            "--format",
-            "json",
-            "--project",
-            &s.project.to_string(),
-        ])
-        .args(args)
-        .env_remove("TASKS_WINDOWS_EXE")
-        .env_remove("TASKS_PROJECT")
-        .env("TASKS_CLIENT_DIR", root.join("client"))
-        .output()
-        .unwrap();
+        let result = support::process::command(&old_client)
+            .args([
+                "--data-root",
+                root.to_str().unwrap(),
+                "--format",
+                "json",
+                "--project",
+                &s.project.to_string(),
+            ])
+            .args(args)
+            .env_remove("TASKS_WINDOWS_EXE")
+            .env_remove("TASKS_PROJECT")
+            .env("TASKS_CLIENT_DIR", root.join("client"))
+            .output()
+            .unwrap();
         assert_eq!(
             result.status.code(),
             Some(5),
@@ -1278,10 +1270,8 @@ fn historical_protocol_1_binary_refuses_without_mutation() {
             error["error"]["code"],
             if cached_write {
                 "unknown_write_outcome"
-            } else if old_client.is_some() {
-                "client_upgrade_required"
             } else {
-                "server_upgrade_required"
+                "client_upgrade_required"
             },
             "{error}"
         );
@@ -1304,6 +1294,7 @@ fn item(name: &str, original: u64, hash: &str, stored: usize) -> Value {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn signed_content_types_digest_and_early_length_guards() {
     use std::io::{Read, Write};
     let s = Server::new(false);
@@ -1373,6 +1364,7 @@ fn signed_content_types_digest_and_early_length_guards() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn header_preflight_refusals_and_replays_decode_nothing() {
     use std::io::Write;
     let s = Server::new(false);
@@ -1494,6 +1486,7 @@ fn header_preflight_refusals_and_replays_decode_nothing() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn decoder_failures_have_terminal_400_receipts_and_success_replay_skips_decode() {
     use std::io::Write;
     let s = Server::new(false);
@@ -1646,6 +1639,7 @@ fn decoder_failures_have_terminal_400_receipts_and_success_replay_skips_decode()
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn third_transfer_gets_capacity_without_mutation() {
     use std::io::Write;
     let s = Server::new(false);
@@ -1761,6 +1755,7 @@ fn read_head(socket: &mut std::net::TcpStream) -> std::io::Result<String> {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn binary_signed_length_tamper_is_401_before_body_or_transfer_admission() {
     let s = Server::new(false);
     for (method, target, declared) in [
@@ -1782,6 +1777,7 @@ fn binary_signed_length_tamper_is_401_before_body_or_transfer_admission() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn stalled_download_deadlines_release_capacity_without_clients_closing() {
     let s = Server::new(false);
     let original = vec![0x96; 20 * 1024 * 1024];
@@ -1836,6 +1832,7 @@ fn stalled_download_deadlines_release_capacity_without_clients_closing() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn stalled_upload_and_slowloris_expire_without_clients_closing() {
     use std::io::Write;
     let s = Server::new(false);
@@ -1899,6 +1896,7 @@ fn stalled_upload_and_slowloris_expire_without_clients_closing() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn binary_viewer_acknowledge_cleans_sidecars() {
     let f = Fixture::new();
     let project = f.project();

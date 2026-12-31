@@ -6,10 +6,14 @@ use std::{io::Read, path::PathBuf, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
-const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error(
+        "encoded request is {size} bytes, above the {limit} byte limit. Send a smaller request"
+    )]
+    RequestLimit { size: usize, limit: usize },
     #[error("invalid remote configuration: {0}")]
     Configuration(&'static str),
     #[error("HTTPS connection failed; check server availability, hostname, certificate trust and UTC clock")]
@@ -61,6 +65,21 @@ pub(crate) fn validate_origin(endpoint: &str) -> Result<Url, ClientError> {
     }
     Ok(origin)
 }
+pub(super) fn private_ca_pem(path: &std::path::Path) -> Result<Vec<u8>, ClientError> {
+    let file = std::fs::File::open(path)
+        .map_err(|_| ClientError::Configuration("cannot open private CA file"))?;
+    let mut pem = Vec::new();
+    file.take(262145)
+        .read_to_end(&mut pem)
+        .map_err(|_| ClientError::Configuration("cannot read private CA file"))?;
+    if pem.len() > 262144 {
+        return Err(ClientError::Configuration(
+            "private CA file exceeds 256 KiB",
+        ));
+    }
+    Ok(pem)
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -100,17 +119,7 @@ impl HttpsClient {
             );
         }
         if let Some(path) = options.private_ca {
-            let file = std::fs::File::open(path)
-                .map_err(|_| ClientError::Configuration("cannot open private CA file"))?;
-            let mut pem = Vec::new();
-            file.take(262145)
-                .read_to_end(&mut pem)
-                .map_err(|_| ClientError::Configuration("cannot read private CA file"))?;
-            if pem.len() > 262144 {
-                return Err(ClientError::Configuration(
-                    "private CA file exceeds 256 KiB",
-                ));
-            }
+            let pem = private_ca_pem(&path)?;
             let certificates = reqwest::Certificate::from_pem_bundle(&pem)
                 .map_err(|_| ClientError::Configuration("invalid private CA PEM"))?;
             if certificates.is_empty() {
@@ -172,7 +181,13 @@ impl HttpsClient {
         max_request: usize,
         timeout: Duration,
     ) -> Result<reqwest::blocking::Response, ClientError> {
-        if !target.starts_with("/v1/") || target.contains('#') || body.len() > max_request {
+        if body.len() > max_request {
+            return Err(ClientError::RequestLimit {
+                size: body.len(),
+                limit: max_request,
+            });
+        }
+        if !target.starts_with("/v1/") || target.contains('#') {
             return Err(ClientError::Configuration(
                 "expected a bounded /v1/ request target",
             ));
@@ -233,16 +248,20 @@ impl HttpsClient {
         mut response: reqwest::blocking::Response,
         max: usize,
     ) -> Result<HttpResponse, ClientError> {
-        if response
-            .content_length()
-            .is_some_and(|length| length > max as u64)
-        {
-            return Err(ClientError::ResponseLimit);
-        }
         let status = response.status().as_u16();
         let mut bytes = Vec::new();
+        if let Some(length) = response.content_length() {
+            if length > max as u64 {
+                return Err(ClientError::ResponseLimit);
+            }
+            // Avoid repeated growth for large frames. A proxy may omit the
+            // length, so always enforce the byte limit on the read as well.
+            bytes
+                .try_reserve_exact(length as usize)
+                .map_err(|_| ClientError::ResponseLimit)?;
+        }
         Read::by_ref(&mut response)
-            .take((max + 1) as u64)
+            .take((max as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| ClientError::Transport)?;
         if bytes.len() > max {

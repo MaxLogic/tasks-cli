@@ -40,10 +40,10 @@ tasks list --limit 30
   `tasks bind --root PATH --project UUID` or initialize a genuinely new one
   with `tasks init --root PATH --key APP`. Use the supplied key. Read it with
   `tasks project-key` and change it only on request with `tasks project-key --set NEW`.
-- Use the configured remote profile. Keep test data isolated with an explicit
-  unique `--data-root` and a test authority. For older Windows-owned stores
-  accessed from WSL, delegate with `--windows-exe PATH` or `TASKS_WINDOWS_EXE`.
-  Never open a live Windows database from native Linux.
+- Use the enrolled HTTPS profile. Enroll Windows and WSL separately. A
+  `--data-root` directory holds client state and pending requests. For tests,
+  use a unique directory, a synthetic signing key and a dedicated test server.
+  A new directory alone does not isolate a project on a shared server.
 
 Write references as `APP-012`. Within that project `app-12`, `T-12` and `12`
 also work. Unkeyed projects display `T-012`. Keep historical text intact.

@@ -27,8 +27,9 @@ class _Pending {
   Timer? timer;
 }
 
-class ModelStore extends FakeWorkspaceReads {
+class ModelStore extends FakeWorkspaceReads implements SelectionLookupReader {
   ModelStore({
+    this.supportsSelectionLookup = false,
     int count = 205,
     int projectCount = 2,
     int seed = 49,
@@ -61,6 +62,8 @@ class ModelStore extends FakeWorkspaceReads {
     writer = ModelWriter(this);
   }
   final Random random;
+  @override
+  final bool supportsSelectionLookup;
   final Duration? fixedDelay;
   late final ModelWriter writer;
   final Map<String, Map<int, TaskDetail>> records = {};
@@ -122,6 +125,7 @@ class ModelStore extends FakeWorkspaceReads {
 
   String _token(String scope, Map<String, Object?> spec, int count) {
     final key = Map<String, Object?>.of(spec)
+      ..remove('locate_id')
       ..remove('offset')
       ..remove('limit')
       ..remove('snapshot');
@@ -275,11 +279,33 @@ class ModelStore extends FakeWorkspaceReads {
     );
   }
 
+  ({int offset, SelectionLocation<K>? location}) _locate<K extends Object>(
+    K? id,
+    List<K> ids,
+    int offset,
+    int limit,
+  ) {
+    if (id == null) return (offset: offset, location: null);
+    if (!supportsSelectionLookup) throw StateError('Unsupported lookup');
+    final index = ids.indexOf(id);
+    final target = index < 0 ? min(offset, max(0, ids.length - 1)) : index;
+    return (
+      offset: target ~/ limit * limit,
+      location: (id: id, index: index < 0 ? null : index),
+    );
+  }
+
   @override
   Future<TaskPage> fetchTasks(String projectId, TaskQuery q) async {
     taskRequests.add(q);
     taskProjectIds.add(projectId);
     final items = orderedTasks(projectId, q);
+    final target = _locate(
+      q.locateId,
+      items.map((item) => item.id).toList(),
+      q.offset,
+      q.limit,
+    );
     final token = _token(projectId, q.toJson(), items.length);
     taskSnapshots[token] = items
         .map((t) => row(t, projectId: projectId))
@@ -294,19 +320,20 @@ class ModelStore extends FakeWorkspaceReads {
     await _read(read);
     _validate(q.snapshot, token, read);
     final page = items
-        .skip(q.offset)
+        .skip(target.offset)
         .take(q.limit)
         .map((t) => row(t, projectId: projectId))
         .toList();
     return TaskPage(
+      location: target.location,
       protocolVersion: 1,
       items: page,
       totalCount: items.length,
-      offset: q.offset,
+      offset: target.offset,
       limit: q.limit,
-      hasMore: q.offset + page.length < items.length,
-      nextOffset: q.offset + page.length < items.length
-          ? q.offset + page.length
+      hasMore: target.offset + page.length < items.length,
+      nextOffset: target.offset + page.length < items.length
+          ? target.offset + page.length
           : null,
       snapshot: token,
       projectKey: projectKey,
@@ -317,6 +344,12 @@ class ModelStore extends FakeWorkspaceReads {
   Future<ProjectPage> fetchProjects(ProjectQuery q) async {
     projectRequests.add(q);
     final items = orderedProjects(q);
+    final target = _locate(
+      q.locateId,
+      items.map((item) => item.projectId).toList(),
+      q.offset,
+      q.limit,
+    );
     final token = _token('projects', q.toJson(), items.length);
     projectSnapshots[token] = List.of(items);
     final read = StoreRead(
@@ -328,16 +361,17 @@ class ModelStore extends FakeWorkspaceReads {
     );
     await _read(read);
     _validate(q.snapshot, token, read);
-    final page = items.skip(q.offset).take(q.limit).toList();
+    final page = items.skip(target.offset).take(q.limit).toList();
     return ProjectPage(
+      location: target.location,
       protocolVersion: 1,
       items: page,
       totalCount: items.length,
-      offset: q.offset,
+      offset: target.offset,
       limit: q.limit,
-      hasMore: q.offset + page.length < items.length,
-      nextOffset: q.offset + page.length < items.length
-          ? q.offset + page.length
+      hasMore: target.offset + page.length < items.length,
+      nextOffset: target.offset + page.length < items.length
+          ? target.offset + page.length
           : null,
       snapshot: token,
     );

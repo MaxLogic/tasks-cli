@@ -1,9 +1,8 @@
-pub mod command;
-pub mod db;
 pub mod envelope;
 pub mod frame;
 pub mod materialize;
 pub mod name;
+pub mod prepare;
 pub mod sniff;
 
 /// Attachment quotas. Byte quotas count exactly the quantities in design section 5.

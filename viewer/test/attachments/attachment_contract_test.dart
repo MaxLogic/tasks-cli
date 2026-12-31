@@ -16,8 +16,8 @@ import '../support/viewer_test_support.dart' as support;
 
 import 'dart:io';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/data/models.dart';
@@ -60,7 +60,7 @@ TaskDetail task() => TaskDetail(
   updatedMs: 0,
   attachments: [AttachmentSummary.fromJson(metadata)],
 );
-Map<String, Object?> info({bool remote = false, bool attachments = true}) {
+Map<String, Object?> info({bool attachments = true}) {
   final doc = jsonDecode(transport.infoDocument()) as Map<String, dynamic>;
   final data = doc['data'] as Map<String, dynamic>;
   data['operations'] = [
@@ -75,8 +75,6 @@ Map<String, Object?> info({bool remote = false, bool attachments = true}) {
       'attachment-clipboard',
     ],
   ];
-  data['backend'] = remote ? 'remote' : 'local';
-  data['receipt_recovery'] = remote;
   return doc;
 }
 
@@ -121,12 +119,14 @@ class Rig {
         refreshes++;
       },
       announce: announcements.add,
+      announceProgress: progress.add,
     );
   }
   final Directory root;
   final launcher = transport.ScriptedLauncher();
   final dialogs = Dialogs();
   final announcements = <String>[];
+  final progress = <String>[];
   late ViewerCliClient client;
   late AttachmentController controller;
   int refreshes = 0;
@@ -147,6 +147,22 @@ class Rig {
     }),
   );
   List<String> get args => launcher.launches.last.arguments;
+
+  List<String> get acknowledgedCommand {
+    final requestId = args.last;
+    expect(
+      requestId,
+      matches(
+        RegExp(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ),
+      ),
+    );
+    expect(args[args.length - 2], '--request-id');
+    expect(launcher.receipts.last, contains('acknowledge'));
+    expect(launcher.receipts.last.last, requestId);
+    return args.sublist(args.indexOf('attachment'), args.length - 2);
+  }
 }
 
 void main() {
@@ -173,6 +189,7 @@ void main() {
             'id': 42,
             'status': 'todo',
             'version': 8,
+            'event_id': 9,
             'attachment_state': {
               'items': [metadata],
               'has_more': !malformed,
@@ -471,8 +488,15 @@ void main() {
     final pasting = rig.controller.paste((_) async => false);
     await Future<void>.delayed(Duration.zero);
     expect(rig.controller.disabledReason, 'Reading clipboard...');
+    await rig.controller.materialize(task().attachments.single);
+    final notices = rig.progress.toList();
+    final outcomes = rig.announcements.toList();
     rig.launcher.launches.last.handle.finishWithoutResponse();
     await pasting;
+    expect(notices, [
+      'An attachment operation is in progress. Reading clipboard...',
+    ]);
+    expect(outcomes, isEmpty);
   });
   test(
     'display splitting prefers nearby spaces commas and preserves Unicode',
@@ -571,7 +595,7 @@ void main() {
       rig.dialogs.files = [r'C:\a.txt', r'C:\b.txt'];
       rig.mutation('attachment_add');
       await rig.controller.addFiles();
-      expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+      expect(rig.acknowledgedCommand, [
         'attachment',
         'add',
         '42',
@@ -621,7 +645,7 @@ void main() {
       rig.mutation('attachment_add');
       return true;
     });
-    expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+    expect(rig.acknowledgedCommand, [
       'attachment',
       'add',
       '42',
@@ -736,9 +760,11 @@ void main() {
       await rig.probe();
       await rig.controller.detach(task().attachments.single, () async => false);
       expect(rig.launcher.launches.length, 1);
+      expect(rig.progress, isEmpty);
+      expect(rig.announcements, isEmpty);
       rig.mutation('attachment_detach');
       await rig.controller.detach(task().attachments.single, () async => true);
-      expect(rig.args.sublist(rig.args.indexOf('attachment')), [
+      expect(rig.acknowledgedCommand, [
         'attachment',
         'detach',
         '42',
@@ -746,7 +772,8 @@ void main() {
         '--expect-version',
         '7',
       ]);
-      expect(rig.announcements.last, 'Detached run.log');
+      expect(rig.progress, isEmpty);
+      expect(rig.announcements, ['Detached run.log']);
     },
   );
   testWidgets('detach default focus is Cancel and Enter cancels', (
@@ -802,7 +829,8 @@ void main() {
       rig.dialogs.out!,
       '--overwrite',
     ]);
-    expect(rig.announcements.last, 'Saved run.log');
+    expect(rig.progress, ['Saving run.log...']);
+    expect(rig.announcements, ['Saved run.log']);
   });
   test('editing disables dialog clipboard detach preview and save', () async {
     await rig.probe();
@@ -819,15 +847,15 @@ void main() {
     expect(rig.controller.disabledReason, 'Save or cancel your edits first');
   });
   test(
-    'local unknown outcome refreshes and never resends malformed write',
+    'a malformed response leaves one pending receipt and never resends',
     () async {
       await rig.probe();
       rig.launcher.replyWith('{');
       await rig.controller.addFiles();
-      expect(rig.refreshes, 1);
+      expect(rig.refreshes, 0);
       expect(
         rig.controller.notice,
-        'Attachment outcome unknown; check the list before retrying',
+        contains(rig.client.pendingReceipts.single.requestId),
       );
       expect(rig.launcher.launches.length, 2);
     },
@@ -1146,98 +1174,430 @@ void main() {
     expect(rig.refreshes, 0);
     expect(rig.launcher.launches.length, 3);
   });
-  for (final remote in [false, true]) {
-    testWidgets(
-      'attachment success patches the real pane and task row without reads remote=$remote',
-      (tester) async {
-        tester.view.physicalSize = const Size(1600, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        final launcher = DetailLauncher(true, remote: remote);
-        final client = ViewerCliClient(
-          environment: rig.client.environment,
-          launcher: launcher,
-          executableExists: (_) => true,
-        );
-        final backend = support.fakeWorkspaceReads(
-          tasks: {
-            '00000000-0000-4000-8000-000000000001': [
-              support.testTaskItem(42).withAttachmentWrite(task(), 1),
-            ],
-          },
-        );
-        final announcements = AnnouncementController(
-          clipPlayer: support.RecordingClipPlayer(),
-        );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: ViewerWorkspaceHost(
-              environment: rig.client.environment,
-              readers: ViewerDataReader(
-                projects: backend,
-                tasks: backend,
-                detail: client,
-                update: client,
-                probe: client.probe,
-              ),
-              announcements: announcements,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        final model = tester
-            .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
-            .model;
-        model.selectProjectIndex(0);
-        await tester.pumpAndSettle();
-        await model.openTaskIndex(0);
-        await tester.pumpAndSettle();
-        await support.pressKey(tester, LogicalKeyboardKey.f3);
-        await support.pressAlt(tester, LogicalKeyboardKey.digit3);
-        await support.pressAlt(tester, LogicalKeyboardKey.digit5);
-        final controller = tester
-            .widget<AttachmentPanel>(find.byType(AttachmentPanel))
-            .controller;
-        final reads = backend.taskRequests.length;
-        var calls = launcher.calls.length;
-        expect(
-          await controller.detachMany(
-            controller.task.attachments,
-            () async => true,
-          ),
-          isTrue,
-        );
-        await tester.pumpAndSettle();
-        expect(launcher.calls.length, calls + (remote ? 2 : 1));
-        expect(backend.taskRequests.length, reads);
-        expect(find.text('Attachments (0)'), findsOneWidget);
-        expect(model.detail!.detail!.attachments, isEmpty);
-        expect(model.tasks!.itemAt(0)!.attachmentCount, 0);
-        expect(model.tasks!.itemAt(0)!.version, 8);
-        expect(model.tasks!.itemAt(0)!.updatedMs, 1234);
-        expect(model.editor.base!.version, 8);
-        calls = launcher.calls.length;
-        await controller.paste((_) async => true);
-        await tester.pumpAndSettle();
-        // Clipboard inspect is local; the write itself is the only server request.
-        expect(launcher.calls.length, calls + (remote ? 3 : 2));
-        expect(launcher.calls[calls].last, 'clipboard');
-        expect(backend.taskRequests.length, reads);
-        expect(find.text('Attachments (1)'), findsOneWidget);
-        expect(find.textContaining('run.log, text'), findsOneWidget);
-        expect(model.detail!.detail!.version, 9);
-        expect(model.tasks!.itemAt(0)!.attachmentCount, 1);
-        expect(model.tasks!.itemAt(0)!.version, 9);
-        expect(model.tasks!.selectedTaskId, 42);
-        calls = launcher.calls.length;
-        await support.pressAlt(tester, LogicalKeyboardKey.digit3);
-        expect(launcher.calls.length, calls + 1);
-        expect(launcher.calls.last, contains('history'));
-        await tester.pumpWidget(const SizedBox());
-        announcements.dispose();
+  Future<
+    ({
+      DetailLauncher launcher,
+      GatedWorkspaceReads backend,
+      ViewerWorkspaceModel model,
+      AttachmentController controller,
+    })
+  >
+  openAttachments(WidgetTester tester, {int fileCount = 1}) async {
+    tester.view.physicalSize = const Size(1600, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final launcher = DetailLauncher(true);
+    if (fileCount >= 2) {
+      launcher.attachments.add({
+        ...metadata,
+        'id': 13,
+        'display_id': 'A13',
+        'name': 'second.log',
+      });
+    }
+    if (fileCount == 3) {
+      launcher.attachments.add({
+        ...metadata,
+        'id': 14,
+        'display_id': 'A14',
+        'name': 'third.log',
+      });
+    }
+    final client = ViewerCliClient(
+      environment: rig.client.environment,
+      launcher: launcher,
+      executableExists: (_) => true,
+    );
+    final backend = GatedWorkspaceReads(
+      tasks: {
+        '00000000-0000-4000-8000-000000000001': [
+          support
+              .testTaskItem(42)
+              .withAttachmentWrite(task(), launcher.attachments.length),
+          for (var id = 43; id <= 246; id++) support.testTaskItem(id),
+        ],
       },
     );
+    final announcements = AnnouncementController(
+      clipPlayer: support.RecordingClipPlayer(),
+    );
+    addTearDown(announcements.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ViewerWorkspaceHost(
+          environment: rig.client.environment,
+          readers: ViewerDataReader(
+            projects: backend,
+            tasks: backend,
+            detail: client,
+            update: client,
+            probe: client.probe,
+          ),
+          announcements: announcements,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final model = tester
+        .widget<ViewerWorkspaceScope>(find.byType(ViewerWorkspaceScope))
+        .model;
+    model.selectProjectIndex(0);
+    await tester.pumpAndSettle();
+    await model.openTaskIndex(0);
+    await tester.pumpAndSettle();
+    await support.pressKey(tester, LogicalKeyboardKey.f3);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit3);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+    final controller = tester
+        .widget<AttachmentPanel>(find.byType(AttachmentPanel))
+        .controller;
+    return (
+      launcher: launcher,
+      backend: backend,
+      model: model,
+      controller: controller,
+    );
   }
+
+  for (final stage in ['write', 'fallback', 'refresh']) {
+    testWidgets('keyboard detach respects F2 during $stage', (tester) async {
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(supportsAnnounce: true);
+      addTearDown(
+        tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+      );
+      const channel = MethodChannel('tasks_viewer/announcements');
+      final progress = <(String, Object?)>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        progress.add((call.method, call.arguments));
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
+        fileCount: 2,
+      );
+      final panel = tester.state<AttachmentPanelState>(
+        find.byType(AttachmentPanel),
+      );
+      panel.list.goToIndex(1);
+      panel.focusList();
+      await tester.pumpAndSettle();
+      expect(panel.list.focusedRowIndex, 1);
+      backend.tasks[model.selectedProjectId!]![0] = support
+          .testTaskItem(42)
+          .withAttachmentWrite(
+            task().withAttachmentWrite(
+              version: 8,
+              updatedMs: 1234,
+              attachments: task().attachments,
+            ),
+            1,
+          );
+      final started = Completer<void>();
+      final release = Completer<void>();
+      switch (stage) {
+        case 'write':
+          launcher.mutationStarted = started;
+          launcher.releaseMutation = release;
+        case 'fallback':
+          launcher.fallbackStarted = started;
+          launcher.releaseFallback = release;
+        case 'refresh':
+          backend.taskReadStarted = started;
+          backend.releaseTaskRead = release;
+      }
+      final calls = launcher.calls.length;
+      tester.takeAnnouncements();
+      await support.pressKey(tester, LogicalKeyboardKey.delete);
+      await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+      expect(started.isCompleted, isTrue);
+      expect(controller.busy, isTrue);
+      expect(controller.notice, isNot(startsWith('Detached')));
+      final published = stage == 'refresh';
+      expect(panel.item?.name, published ? 'run.log' : 'second.log');
+      expect(panel.list.focusedRowIndex, published ? 0 : 1);
+      expect(panel.list.hasListFocus, isTrue);
+      await support.pressKey(tester, LogicalKeyboardKey.f2);
+      final tasks = panel.widget.api!.handlesFor(ViewerRegion.tasks).list;
+      expect(tasks.hasListFocus, isTrue);
+      await tester.pump(const Duration(milliseconds: 510));
+      expect(controller.notice, 'Detaching...');
+      final beforeRelease = tester.takeAnnouncements();
+      release.complete();
+      await tester.pumpAndSettle();
+      expect(controller.busy, isFalse);
+      expect(controller.notice, 'Detached second.log');
+      expect(progress, [('progress', 'Detaching...')]);
+      expect(
+        beforeRelease,
+        isEmpty,
+        reason: 'progress must not reuse the result alert',
+      );
+      expect(tester.takeAnnouncements().map((a) => a.message), [
+        'Detached second.log',
+      ]);
+      expect(tasks.hasListFocus, isTrue);
+      expect(panel.item?.name, 'run.log');
+      expect(panel.list.selectedIndices, {0});
+      expect(
+        launcher.calls.skip(calls).where((args) => args.contains('show')),
+        hasLength(stage == 'fallback' ? 1 : 0),
+      );
+      expect(
+        launcher.calls.where((args) => args.contains('detach')),
+        hasLength(1),
+      );
+      await support.pressKey(tester, LogicalKeyboardKey.end);
+      expect(model.tasks!.selectedTaskId, 246);
+      expect(model.tasks!.pageFailure, isNull);
+      await tester.pumpWidget(const SizedBox());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+  }
+
+  testWidgets('button detach returns to the survivor from Tasks focus', (
+    tester,
+  ) async {
+    final (:controller, launcher: _, backend: _, model: _) =
+        await openAttachments(tester, fileCount: 2);
+    final panel = tester.state<AttachmentPanelState>(
+      find.byType(AttachmentPanel),
+    );
+    panel.list.goToIndex(1);
+    panel.focusList();
+    await tester.pumpAndSettle();
+    await support.pressKey(tester, LogicalKeyboardKey.f2);
+    expect(
+      panel.widget.api!.handlesFor(ViewerRegion.tasks).list.hasListFocus,
+      isTrue,
+    );
+    await tester.tap(
+      find.text('Detach (Alt+X)'),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+    expect(controller.notice, 'Detached second.log');
+    expect(panel.item?.name, 'run.log');
+    expect(panel.list.focusedRowIndex, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final move in ['stay', 'tab', 'up', 'end']) {
+    testWidgets('inactive detach resumes on the chosen control, move=$move', (
+      tester,
+    ) async {
+      final (
+        :launcher,
+        :controller,
+        backend: _,
+        model: _,
+      ) = await openAttachments(
+        tester,
+        fileCount: move == 'up' || move == 'end' ? 3 : 2,
+      );
+      final panel = tester.state<AttachmentPanelState>(
+        find.byType(AttachmentPanel),
+      );
+      FocusManager.instance.listenToApplicationLifecycleChangesIfSupported();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      panel.focusList();
+      await tester.pumpAndSettle();
+      if (move == 'up') {
+        await support.pressKey(tester, LogicalKeyboardKey.arrowDown);
+      }
+      launcher.mutationStarted = Completer<void>();
+      launcher.releaseMutation = Completer<void>();
+      await support.pressKey(tester, LogicalKeyboardKey.delete);
+      await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+      expect(launcher.mutationStarted!.isCompleted, isTrue);
+      final moveToTab = move == 'tab';
+      if (moveToTab) await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+      if (move == 'up') {
+        await support.pressKey(tester, LogicalKeyboardKey.arrowUp);
+      }
+      if (move == 'end') await support.pressKey(tester, LogicalKeyboardKey.end);
+      expect(panel.list.hasListFocus, !moveToTab);
+      if (!moveToTab) expect(panel.list.focusedRowIndex, move == 'end' ? 2 : 0);
+      final beforePause = FocusManager.instance.primaryFocus!;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(
+        FocusManager.instance.primaryFocus,
+        same(FocusManager.instance.rootScope),
+      );
+      launcher.releaseMutation!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        controller.notice,
+        move == 'up' ? 'Detached second.log' : 'Detached run.log',
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      if (moveToTab) {
+        expect(FocusManager.instance.primaryFocus, same(beforePause));
+      } else {
+        final survivor = move == 'up' ? 1 : 0;
+        final name = move == 'up' ? 'third.log' : 'second.log';
+        expect(panel.list.focusedRowIndex, survivor);
+        expect(panel.item?.name, name);
+        expect(panel.list.selectedIndices, {survivor});
+        await support.pressKey(tester, LogicalKeyboardKey.delete);
+        expect(
+          find.text('Detach $name from ${controller.task.canonicalId}?'),
+          findsOneWidget,
+        );
+        await support.pressKey(tester, LogicalKeyboardKey.escape);
+      }
+      await tester.pumpWidget(const SizedBox());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+  }
+
+  testWidgets('a failed detach leaves a newly focused control alone', (
+    tester,
+  ) async {
+    final (:launcher, :controller, backend: _, model: _) =
+        await openAttachments(tester);
+    final panel = tester.state<AttachmentPanelState>(
+      find.byType(AttachmentPanel),
+    );
+    panel.focusList();
+    await tester.pumpAndSettle();
+    launcher.mutationStarted = Completer<void>();
+    launcher.releaseMutation = Completer<void>();
+    await support.pressKey(tester, LogicalKeyboardKey.delete);
+    await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+    expect(launcher.mutationStarted!.isCompleted, isTrue);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+    expect(panel.list.hasListFocus, isFalse);
+    final tab = FocusManager.instance.primaryFocus!;
+    launcher.releaseMutation!.completeError(
+      const ProcessException('tasks', [], 'synthetic launch failure'),
+    );
+    await tester.pumpAndSettle();
+    expect(controller.busy, isFalse);
+    expect(controller.notice, contains('synthetic launch failure'));
+    expect(panel.item?.name, 'run.log');
+    expect(FocusManager.instance.primaryFocus, same(tab));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'locked refresh preserves confirmed detach and reports success once',
+    (tester) async {
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
+      );
+      backend.taskFailure = const ViewerCliErrorFailure(
+        code: 'locked',
+        message: 'locked',
+        exitCode: 4,
+      );
+      final reads = backend.taskRequests.length;
+      expect(
+        await controller.detachMany(
+          controller.task.attachments,
+          () async => true,
+        ),
+        isTrue,
+      );
+      await tester.pumpAndSettle();
+      expect(controller.busy, isFalse);
+      expect(controller.notice, 'Detached run.log');
+      expect(controller.noticeAnnounced, isTrue);
+      expect(backend.taskRequests.length, reads + 1);
+      expect(model.tasks!.refreshFailure, isNotNull);
+      expect(model.tasks!.selectedItem!.version, 8);
+      expect(model.detail!.detail!.version, 8);
+      expect(model.detail!.detail!.attachments, isEmpty);
+      expect(
+        launcher.calls.where((args) => args.contains('detach')),
+        hasLength(1),
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'attachment writes refresh the list once and reuse the detail reply',
+    (tester) async {
+      final (:launcher, :backend, :model, :controller) = await openAttachments(
+        tester,
+      );
+      final reads = backend.taskRequests.length;
+      var calls = launcher.calls.length;
+      void publishRow(int version, int count) {
+        final updated = task().withAttachmentWrite(
+          version: version,
+          updatedMs: 1234,
+          attachments: count == 0 ? [] : task().attachments,
+        );
+        backend.tasks[model.selectedProjectId!]![0] = support
+            .testTaskItem(42)
+            .withAttachmentWrite(updated, count);
+      }
+
+      publishRow(8, 0);
+      expect(
+        await controller.detachMany(
+          controller.task.attachments,
+          () async => true,
+        ),
+        isTrue,
+      );
+      await tester.pumpAndSettle();
+      expect(launcher.calls.length, calls + 2);
+      expect(backend.taskRequests.length, reads + 1);
+      expect(find.text('Attachments (0)'), findsOneWidget);
+      expect(model.detail!.detail!.attachments, isEmpty);
+      expect(model.tasks!.itemAt(0)!.attachmentCount, 0);
+      expect(model.tasks!.itemAt(0)!.version, 8);
+      expect(model.tasks!.itemAt(0)!.updatedMs, 1234);
+      expect(model.editor.base!.version, 8);
+      calls = launcher.calls.length;
+      publishRow(9, 1);
+      backend.taskReadStarted = Completer<void>();
+      backend.releaseTaskRead = Completer<void>();
+      final paste = controller.paste((_) async => true);
+      await tester.pumpAndSettle();
+      expect(backend.taskReadStarted!.isCompleted, isTrue);
+      expect(model.detail!.detail!.version, 9);
+      expect(controller.busy, isTrue);
+      expect(controller.notice, isNot(startsWith('Attached')));
+      backend.releaseTaskRead!.complete();
+      await tester.pumpAndSettle();
+      expect(await paste, isTrue);
+      expect(controller.busy, isFalse);
+      expect(controller.notice, startsWith('Attached'));
+      await tester.pumpAndSettle();
+      // The launcher sees inspect, write and acknowledgement, never show.
+      expect(launcher.calls.length, calls + 3);
+      expect(launcher.calls[calls].last, 'clipboard');
+      expect(backend.taskRequests.length, reads + 2);
+      expect(find.text('Attachments (1)'), findsOneWidget);
+      expect(find.textContaining('run.log, text'), findsOneWidget);
+      expect(model.detail!.detail!.version, 9);
+      expect(model.tasks!.itemAt(0)!.attachmentCount, 1);
+      expect(model.tasks!.itemAt(0)!.version, 9);
+      expect(model.tasks!.selectedTaskId, 42);
+      calls = launcher.calls.length;
+      await support.pressAlt(tester, LogicalKeyboardKey.digit3);
+      expect(launcher.calls.length, calls + 1);
+      expect(launcher.calls.last, contains('history'));
+      await support.pressKey(tester, LogicalKeyboardKey.f2);
+      await support.pressKey(tester, LogicalKeyboardKey.end);
+      await tester.pumpAndSettle();
+      expect(model.tasks!.selectedTaskId, 246);
+      expect(model.tasks!.pageFailure, isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
   for (final navigation in ['history', 'task', 'project']) {
     testWidgets('paste reply updates after navigation=$navigation', (
       tester,
@@ -1326,27 +1686,24 @@ void main() {
       final histories = launcher.calls
           .where((args) => args.contains('history'))
           .length;
+      // A held page captured v7. Only a post-commit read sees v8.
+      backend.tasks[model.selectedProjectId!]![0] = support
+          .testTaskItem(42)
+          .withAttachmentWrite(
+            task().withAttachmentWrite(
+              version: 8,
+              updatedMs: 1234,
+              attachments: [AttachmentSummary.fromJson(metadata)],
+            ),
+            1,
+          );
       launcher.releaseMutation!.complete();
       await tester.pumpAndSettle();
       if (switchProject) {
-        // The held page captured v7 before commit. Only the follow-up read can
-        // observe the real v8 row, including all non-attachment fields.
-        backend.tasks[model.selectedProjectId!] = [
-          support
-              .testTaskItem(42)
-              .withAttachmentWrite(
-                task().withAttachmentWrite(
-                  version: 8,
-                  updatedMs: 1234,
-                  attachments: [AttachmentSummary.fromJson(metadata)],
-                ),
-                1,
-              ),
-        ];
         backend.releaseTaskRead!.complete();
         await tester.pumpAndSettle();
       }
-      expect(backend.taskRequests.length, reads + (switchProject ? 1 : 0));
+      expect(backend.taskRequests.length, reads + 1);
       // Local detail reads wait for the writer, including the selected task's
       // legitimate navigation read. The attachment reply must add no reload.
       expect(
@@ -1626,7 +1983,7 @@ void main() {
     expect(rig.announcements.last, 'Attached 1 file to TSK-042');
   });
   test(
-    'local timeout does not kill or resend the writer and re-reads outcome',
+    'timeout preserves the receipt without killing, resending or guessing',
     () async {
       final launcher = transport.ScriptedLauncher()
         ..replyWith(jsonEncode(info()));
@@ -1653,11 +2010,8 @@ void main() {
       await c.addFiles();
       expect(launcher.launches.length, 2);
       expect(launcher.launches.last.handle.killCount, 0);
-      expect(reads, 1);
-      expect(
-        notices.last,
-        'Attachment outcome unknown; check the list before retrying',
-      );
+      expect(reads, 0);
+      expect(notices.last, contains(client.pendingReceipts.single.requestId));
       launcher.launches.last.handle.finishWithoutResponse();
       c.dispose();
     },
@@ -1675,7 +2029,7 @@ class RemoteLauncher implements ProcessLauncher {
     calls.add(args);
     String answer;
     if (args.contains('info')) {
-      answer = jsonEncode(info(remote: true));
+      answer = jsonEncode(info());
     } else if (args.contains('recovery')) {
       answer = envelope('viewer_recovery', {'items': []}, project: false);
     } else if (args.contains('add')) {
@@ -1731,13 +2085,14 @@ class GatedWorkspaceReads extends support.FakeWorkspaceReads {
 }
 
 class DetailLauncher implements ProcessLauncher {
-  DetailLauncher(this.capable, {this.remote = false});
-  final bool remote;
+  DetailLauncher(this.capable);
   bool failDetails = false;
   bool rejectUpdate = false;
   int version = 7;
   Completer<void>? mutationStarted;
   Completer<void>? releaseMutation;
+  Completer<void>? fallbackStarted;
+  Completer<void>? releaseFallback;
   List<Map<String, Object?>> attachments = [metadata];
   final calls = <List<String>>[];
   final bool capable;
@@ -1763,7 +2118,7 @@ class DetailLauncher implements ProcessLauncher {
     }
     String response;
     if (args.contains('info')) {
-      response = jsonEncode(info(attachments: capable, remote: remote));
+      response = jsonEncode(info(attachments: capable));
     } else if (args.contains('recovery')) {
       response = envelope('viewer_recovery', {'items': []}, project: false);
     } else if (args.contains('acknowledge')) {
@@ -1777,22 +2132,29 @@ class DetailLauncher implements ProcessLauncher {
       await releaseMutation?.future;
       final detach = args.contains('detach');
       version++;
-      attachments = detach ? [] : [metadata];
+      attachments = detach
+          ? attachments
+                .where((item) => !args.contains(item['display_id']))
+                .toList()
+          : [metadata];
       response = envelope(detach ? 'attachment_detach' : 'attachment_add', {
         'id': 42,
         'display_id': 'TSK-042',
         'status': 'todo',
         'version': version,
         'event_id': 10,
-        'attachment_state': {
-          'items': attachments,
-          'has_more': false,
-          'next_after': null,
-          'attachment_count': attachments.length,
-          'updated_ms': 1234,
-        },
+        if (releaseFallback == null)
+          'attachment_state': {
+            'items': attachments,
+            'has_more': false,
+            'next_after': null,
+            'attachment_count': attachments.length,
+            'updated_ms': 1234,
+          },
       });
     } else if (args.contains('show')) {
+      fallbackStarted?.complete();
+      await releaseFallback?.future;
       final doc = jsonDecode(
         transport.showDocument(projectId: args[args.indexOf('--project') + 1]),
       ) as Map<String, dynamic>;

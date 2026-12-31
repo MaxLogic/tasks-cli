@@ -1,316 +1,255 @@
 # tasks-cli
 
-A shared task backlog for coding agents and the architect who coordinates them.
+A shared task backlog for people and coding agents. The Rust CLI and the
+[Windows viewer](viewer/README.md) use the same HTTPS server. PostgreSQL 19
+stores every project, including its task history, attachments and write receipts.
 
-The HTTPS server stores all projects in one PostgreSQL database. Each project
-keeps its UUID, key and local task numbers across branches, worktrees and
-machines. Every write
-states the task version it read, and a stale write fails instead of
-overwriting someone else's change.
+Each project has its own task numbers. A small `.tasks.json` file selects the
+same backlog across branches, worktrees and machines. If two people edit the
+same task, the second writer sees a version conflict and can inspect the first
+change before deciding what to keep.
 
-The CLI stores and queries work. It does not call an LLM or run task bodies.
-The agent workflow around it lives in the bundled [skills](integration/README.md).
+The CLI records work. It never runs task bodies or assigns workers. See the
+[agent workflow](integration/README.md) for using it with coding agents.
 
-## Why use it
+## Connect to a server
 
-- **One backlog across sessions, branches and worktrees.** A small `.tasks.json`
-  in the project root selects the backlog from any nested directory.
-- **No silent overwrites.** Updates carry `--expect-version`; a conflict exits
-  with code 4 and the caller decides what to do. There is no automatic retry.
-- **Cheap reads for agents.** `list` and `search` return bounded summary rows.
-  `show` returns complete text only for the tasks you ask for.
-- **A full audit trail.** History is append-only. Each event keeps the task
-  snapshot, the changed fields and the available context about who made the change.
-- **Implementation separate from acceptance.** `to-verify` marks work waiting for
-  a verification gate; the `needs-human` label marks decisions for the user.
-- **One authority.** Each installation signs requests to the same server.
-  Local profiles hold credentials and pending request receipts.
-- **A Windows viewer** for reading and editing tasks, with keyboard navigation,
-  conflict handling, saved drafts and screen-reader support.
+1. [Install the CLI](installation.md) on Windows or Linux x64. The Windows 11
+   viewer comes with a matching CLI. Keep its package together.
+2. [Enroll this installation](docs/postgresql.md#first-installation). Generate a
+   signing key with `tasks remote keygen`, give the administrator only the public
+   registration JSON, then use `tasks remote configure` with the HTTPS URL,
+   server UUID, credential UUID and the path to your private key. Enroll Windows
+   and WSL separately.
+3. Run `tasks projects` to check the connection. It lists the server's projects,
+   including archived ones. An empty list is normal on a new server.
 
-Coordination is the architect's job: it assigns bounded tasks to workers. The
-tool has no built-in assignee or task lease.
+If you run the service, follow the [PostgreSQL 19 setup guide](docs/postgresql.md).
+For an existing database, follow the [upgrade procedure](docs/postgresql.md#upgrade-an-existing-postgresql-authority).
+Use `tasks-server admin init` only for an empty database.
 
-## Install
+## Open an existing project
 
-The CLI runs on Windows x64 and Linux x64; the viewer runs on Windows 11 x64.
-macOS has not been built or tested. Enroll each client with a running
-[PostgreSQL-backed server](docs/postgresql.md) before the quick tour.
-
-[Download portable packages](https://github.com/MaxLogic/tasks-cli/releases/latest)
-for the Windows CLI, Linux CLI or Windows viewer. See [installation](installation.md)
-for checksum verification, PATH setup, building from source and a first-run
-example. The source is at [MaxLogic/tasks-cli](https://github.com/MaxLogic/tasks-cli).
-
-## Quick tour
+In a checkout with a [project identity file](docs/project-identities.md), run
+`tasks list`. Otherwise, look up the project key, verify the name and UUID,
+then bind the current directory. Replace `UUID` with the value you verified.
 
 ```text
-tasks init --root "D:\Work\Project" --key APP
-cd "D:\Work\Project"
-tasks create --title "Write release notes" --body-file notes.md --status todo
+tasks projects APP
+tasks bind --root . --project UUID
 tasks list
 ```
+
+The CLI checks `--project` first, then `TASKS_PROJECT`, the nearest
+`.tasks.json` in the current directory or its parents, and finally the longest
+matching directory binding. An unknown directory never creates a project.
+
+## Try a new backlog
+
+Start in an empty directory on an enrolled client. Choose an unused key such as
+`APP` (2 to 6 letters or digits, starting with a letter). Make two UTF-8 files.
+In `notes.md`, write "List the changes since the last tag." In `tag.md`, write
+"Tag the commit after the notes are ready."
+
+```text
+tasks init --root . --key APP
+tasks create --title "Write release notes" --body-file notes.md --status todo
+tasks create --title "Tag the release" --body-file tag.md --status todo --deps APP-1
+tasks list
+```
+
+Only the first task is ready.
 
 ```text
 APP-001	P2	todo	v1	Write release notes
 has_more: false
 ```
 
-`show` prints the full text and whatever the task is waiting on:
+Use `tasks show APP-2 --rules` to see the second task's full text, its
+prerequisite and the shared project rules. Finish the first task and list
+the work again.
 
 ```text
-$ tasks show APP-2
-id: APP-002
-status: draft
-priority: P2
-version: 1
-depends_on: APP-001	todo	v2	Write release notes
-title:
-Tag the release
-body:
-Ship it.
+tasks update APP-1 --expect-version 1 --status done
+tasks list
 ```
 
-The project key (2-6 letters or digits, starting with a letter) is chosen at
-`init` and can be changed later with `tasks project-key --set NEW`. Input accepts
-`APP-1`, `app-001`, a bare `1` and the legacy `T-1` form for the same task.
+The update returns version 2 for `APP-001`. The list now shows `APP-002`.
+The CLI accepts `APP-1`, `app-001`, `1` and `T-1` for the first task in this
+project. Use the actual IDs and versions your commands return.
 
-## Everyday commands
+## Find work
+
+`tasks create` defaults to `draft`. Use `--status todo` to put work in the
+queue. Priority runs from P0 (highest) to P3 and defaults to P2.
+
+- `tasks list` shows `todo` and `in-progress` tasks in priority and ID order.
+  Every prerequisite must be `done` or `to-verify`. The `needs-human` label
+  keeps a task out of this list. Marking work `in-progress` takes no lock.
+- `tasks list --open` also shows drafts, blocked work and tasks awaiting
+  verification. Use `--needs-human` to find decisions or `--status blocked`
+  to select a single state regardless of readiness.
+- `tasks unlocks` ranks prerequisites by how many tasks would become runnable.
+  A task in `to-verify` lets dependent work start. To mark a task `done`, each
+  prerequisite must be `done` or `cancelled`.
+
+### Search titles and bodies
 
 ```text
-tasks list [--open] [--needs-human] [--label perf] [--limit 20] [--after CURSOR]
-tasks search "release notes" [--ranked] [--prefix]
-tasks show APP-12 APP-13 --rules
-tasks create --title "Fix login" --body-file task.md --status todo --priority P1 --labels security
-tasks update APP-12 --expect-version 3 --status in-progress --add-label needs-human
-tasks history APP-12 [--event 42]
-tasks unlocks --limit 20
-tasks rules show
-tasks rules set --body-file RULES.md --expect-version 1
-tasks attachment add APP-12 --expect-version 4 --file run.log
-tasks attachment get APP-12 A1 --out saved.log
-tasks enrich --file response.txt
+tasks search "release notes"
+tasks search "notes release" --ranked
+tasks search "rel not" --ranked --prefix
 ```
 
-Global options (`--data-root`, `--project`, `--format`, `--windows-exe`) work
-before or after the subcommand. Bodies are read from a file, or from standard
-input with `-`. Pages hold 1 to 100 rows; pass the `next_after` cursor from one
-page unchanged to `--after` for the next.
+The first query matches a literal substring, ignoring ASCII case. Spaces and
+punctuation count. The other two use PostgreSQL full-text search. Every term
+must match, in any order, and title matches carry more weight. Punctuation
+separates words. With `--prefix`, each term can match the beginning of a word.
+The ranked query accepts up to 64 whitespace-separated terms and 4,096 bytes.
+For a long identifier of 2,047 bytes or more, use literal search.
 
-### Projects, reports and links
+Use `--label` to filter a list or either kind of search. Pages default to 20
+rows and accept `--limit` from 1 to 100. When `has_more` is true, pass
+`next_after` unchanged to `--after` for lists, literal search and history.
+Use `next_offset` with `--offset` for ranked search and `unlocks`.
 
-These commands use the configured server and work outside a project directory.
-Use `tasks projects` for the whole directory, including archived projects.
-`tasks projects APP` resolves a code to the project's full name and UUID.
+### Across projects
 
 ```text
 tasks report --hours 24 --limit 50 --format json
-tasks report --hours 24 --limit 50 --changes-offset 50 --decisions-offset 0
-tasks link APP-12 LIB-7
-tasks link APP-12 https://tracker.example.org/browse/BUG-19 --kind issue
-tasks link APP-12 https://ci.example.org/runs/891 --kind evidence
-tasks links APP-12
-tasks open-link APP-12 8 --browser edge --profile "Profile 2"
-tasks unlink APP-12 8
+tasks link APP-2 https://tracker.example.org/browse/BUG-19 --kind issue
+tasks links APP-2
 ```
 
-The report covers recent changes and all outstanding human decisions. Only
-changes use the time window (1–8760 hours). Each section has its own offset
-and returns up to `--limit` rows (1–200). Check `changes_more` and
-`decisions_more` and advance the offset for the section you want to continue.
+The report includes recent changes and all outstanding human decisions. Only
+changes use the time window. Page the sections independently with
+`--changes-offset` and `--decisions-offset`.
 
-Use project-qualified task IDs on both ends of a relationship. A task target
-defaults to `relates` and leaves readiness unchanged. Keep blocking dependencies
-within one project using `--deps`. A URL defaults to `issue` for an external
-report. Use `evidence` for a test result, review or other supporting material.
-Save stable HTTP(S) URLs up to 2048 bytes without credentials or temporary
-access tokens.
+Use `tasks link APP-2 LIB-7` to relate tasks across projects. Links leave
+readiness unchanged. Blocking dependencies stay within one project. For a test
+result or review URL, use `--kind evidence`. Keep credentials and temporary
+tokens out of URLs. Use the link ID from `tasks links` with `tasks open-link`
+or `tasks unlink`. Opening a link requires a browser and profile.
 
-Use the numeric link ID from `tasks links` when opening or removing a link.
-Opening requires both a browser and a profile. For `edge` or `chrome`, pass
-the profile directory name, such as `Default` or `Profile 2`. For `firefox`,
-pass the profile name. For `firefox-container`, pass a container name and
-install an extension that handles `ext+container` first. The CLI passes this
-selection to the browser on this machine and never retries in another profile.
-The browser handles sign-in. A successful launch only confirms process startup.
+To annotate references in a text file, run `tasks enrich --file response.txt`.
+For example, `APP-001` becomes `APP-001 (Write release notes)` in the output.
+The source file and tasks stay unchanged.
 
-### Statuses and picking work
-
-Statuses are `draft`, `todo`, `in-progress`, `to-verify`, `blocked`, `done` and
-`cancelled`. Priority runs from P0 (most urgent) to P3; the default is P2.
-
-Plain `list` shows runnable work: `todo` and `in-progress` tasks whose
-prerequisites are `done` or `to-verify`, excluding `needs-human`, ordered by
-priority and then ID. `--open` shows every unfinished task. `--status` bypasses
-readiness. `unlocks` ranks open prerequisites by how much work finishing them
-would release.
-
-Marking a task `done` requires every prerequisite to be `done` or `cancelled`,
-so a group that is waiting in `to-verify` gets completed in dependency order.
-
-### Search
-
-Plain `search` matches literal substrings in titles and bodies. `--ranked` uses
-SQLite FTS5 word search, weights title matches above body matches and treats the
-query as literal terms rather than FTS operators. `--prefix` matches word
-beginnings. Matching is lexical: no typo correction, synonyms or embeddings.
-
-### History
-
-`history --format json` lists events with their `resulting_version` and
-`changed_fields`. `--event ID` returns that event's complete task snapshot.
-Reading an old snapshot leaves the task unchanged. Use event IDs from the
-history list to compare two versions. The current task version for a write
-comes from `show` or `list`.
+## Inspect and restore changes
 
 ```text
-tasks compare APP-12 --from-event 42 --to-event 57 --format json
-tasks restore APP-12 --event 42 --expect-version 9 --fields title,body
+tasks show APP-1 --format json
+tasks history APP-1 --format json
 ```
 
-`compare` reports differing fields with complete before and after values,
-including attachment references. A missing historical value appears as null.
-`restore` copies the selected fields from the source event. Omit `--fields`
-to copy all six editable fields (title, body, status, priority, labels and
-deps). This can reopen or complete a task. Attachments, identity, project
-rules and previous events stay intact. Legacy text is read-only. For older
-snapshots missing a field, explicitly select only recorded fields.
-
-The CLI reads the immutable source and submits one ordinary `update`, locally
-or through the configured server. The receipt and history use the existing
-`update` operation. A change appends a version attributed to the current
-writer. Identical values create no event. Current validation rules apply,
-including dependency checks. On exit 4, inspect the concurrent edit before
-deciding whether to restore anything.
-
-### Attachments
-
-Tasks can carry files of any type. Adding or detaching an attachment checks the
-task version and records an audit event; detached bytes remain in history.
-`attachment get` verifies size and SHA-256 and writes a local file, then prints
-its path. It never prints file contents to the terminal. Files can also come
-from the clipboard (`attachment clipboard`, then `add --clipboard`).
-
-Limits: 20 MiB per compressed file, 32 attachments or 50 MiB per task, and
-1 GiB of unique stored bytes per project.
-
-### Enrich references
-
-`tasks enrich` turns `APP-001` into `APP-001 (Task title)` in plain text, which
-helps when reading agent output. Bare numbers in a list such as
-`APP-001, 2 and 3` use the first reference's key and are written as full
-references, `APP-001 (A), APP-2 (B) and APP-3 (C)`. Ranges of up to 50 IDs
-expand into annotated lists; longer ranges annotate their ends. A list stops at
-a parenthetical, a line break or any number glued to other text, so
-`APP-1 (done), 2` and `2-3.json/x` keep their numbers bare.
-References to other projects under the same data root resolve read-only by
-their key. Unknown IDs stay unchanged and are reported on stderr.
-`enrich-clipboard` does the same to clipboard text.
-
-## Version checks and exit codes
+Use `data.version` from `show` for the next update. Each history entry has an
+event ID, a resulting version and the fields that changed. Use the event IDs
+for comparison and restore. For example, if creation produced event 1 and
+completion produced event 3, inspect the difference before restoring the title
+and body.
 
 ```text
-$ tasks update APP-1 --expect-version 1 --status done
-version conflict: expected 1, current 2
-$ echo $?
-4
+tasks compare APP-1 --from-event 1 --to-event 3
+tasks restore APP-1 --event 1 --expect-version 2 --fields title,body
 ```
 
-Read the task again, decide what the other change means for yours, then retry
-with the current version.
+In this example only the status changed, so restoring the title and body leaves
+version 2 intact. Omitting `--fields` also restores status, priority, labels and
+dependencies, which can reopen a task. A change appends a new version.
+Attachments, project rules and previous events stay intact. Current validation
+rules apply. Legacy text events are read-only.
+
+Titles can contain up to 500 characters. The body limit is 1 MiB and the
+project rules limit is 256 KiB. Use `--body-file -` to read UTF-8 from stdin.
+
+### Attach files
+
+```text
+tasks attachment add APP-2 --expect-version 1 --file notes.md
+tasks attachment list APP-2
+tasks attachment get APP-2 A1 --out saved.md
+```
+
+Adding or detaching files checks the task version and records an event.
+A download verifies the size and SHA-256 digest and prints the saved path.
+Each file can be up to 256 MiB before compression and 20 MiB after compression.
+A task can have up to 32 active attachments totaling 50 MiB of stored data.
+The project limit is 1 GiB of unique stored bytes, including files retained
+only in history.
+
+## Check a connection
+
+Run `tasks remote doctor` with the same profile as the failing command.
+Use `tasks --format json remote doctor` in a script. It checks enrollment,
+certificate trust, server identity, readiness and protocol compatibility.
+It counts pending request files without opening their contents or resending
+a write. The count can change while another command is running.
+
+DNS, TCP and TLS timings come from a connection that sends no HTTP request.
+The signed check measures one `GET /v1/info` over a new connection, including
+connection setup and the reply. The server records its normal replay nonce.
+No task data is requested. The timing connection gets up to 250 ms to
+close within its connection deadline. This counts toward total time,
+which excludes process startup.
+
+A failed check exits with code 5. JSON errors on stderr include
+`error.stage`, recovery guidance and the available `data.timings_ms`.
+Keep the original profile and pending files while resolving a failure.
+
+## Recover a write
+
+**Version conflict (exit 4).** The stale update made no change. Read the task
+again, compare it with your intended edit and use the new version if the edit
+still applies.
+
+**Lost reply.** The server may already have committed the change. Keep the
+original client profile, signing key and pending files. Run the first command,
+then use the pending request's UUID in the second.
+
+```text
+tasks remote pending
+tasks remote reconcile REQUEST_UUID
+```
+
+Reconciliation resends the exact stored request so the server can return its
+original receipt. A fresh request ID can duplicate the change. In the viewer,
+use **Check pending change**.
+
+The client needs the server online. `--data-root` selects a profile directory
+for credentials, bindings and pending requests. It defaults to
+`%LOCALAPPDATA%\MaxLogic\tasks-cli` on Windows and
+`$XDG_DATA_HOME/MaxLogic/tasks-cli` (usually `~/.local/share/MaxLogic/tasks-cli`)
+on Linux.
+
+## Scripts and exit codes
+
+Use `--format json` for machine-readable task results. The CLI writes a
+one-line JSON object with `schema_version`, `project_id` and `data` for a task
+query. Check the exit code before reading the result.
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Success, including an empty list |
-| 2 | Usage or validation error |
+| 2 | Usage, validation or response limit error |
 | 3 | Project or task not found |
-| 4 | Version conflict or another conflict |
-| 5 | Lock timeout, busy database or remote service failure |
-| 6 | I/O, database or schema failure |
+| 4 | Version conflict, stale snapshot or another conflict |
+| 5 | Busy service, timeout, protocol mismatch or remote service failure |
+| 6 | I/O, configuration or storage error |
 
-Errors go to stderr and name a recovery action. A mutation is printed only
-after it commits, so if stdout breaks after `create`, the task exists; check
-before repeating the command. Limits are 1 MiB per body, 500 characters per
-title and 256 KiB of shared rules, with no partial writes.
+Run `tasks --help` or `tasks COMMAND --help` for the full option list.
 
-## JSON output
+## Export and backup
 
-`--format json` wraps every result in a versioned envelope on one line. The
-payload sits under `data`; errors and exit codes behave as in text mode.
+`tasks export --out backlog.md` writes a Markdown snapshot to a new file.
+It includes attachment metadata and omits the file contents. For disaster
+recovery, take a PostgreSQL dump and [test the restore](docs/postgresql.md#backup-and-recovery)
+in an isolated database. Keep restored servers away from live clients because
+they retain the original server identity.
 
-```json
-{
-  "schema_version": 1,
-  "project_id": "3a785d75-2e1c-4351-80e3-8ba9e7fab992",
-  "data": {
-    "command": "show",
-    "id": 2,
-    "display_id": "APP-002",
-    "status": "draft",
-    "priority": "P2",
-    "version": 1,
-    "title": "Tag the release",
-    "body": "Ship it.\n",
-    "labels": [],
-    "dependency_summaries": [
-      { "id": 1, "status": "todo", "version": 2, "title": "Write release notes" }
-    ]
-  }
-}
-```
+## Build and test
 
-## Project selection and storage
-
-You rarely pass `--project`. The CLI resolves the project in this order:
-explicit `--project`, `TASKS_PROJECT`, the nearest `.tasks.json` found by walking
-up from the current directory, then the longest registered ancestor path. An
-unknown directory fails rather than creating a second backlog.
-
-A `.tasks.json` holds only the project UUID, so it travels with Git worktrees.
-Monorepos can give each subproject its own file with
-`tasks init --root <subdirectory> --key KEY`. The file may be a symlink, for
-example into a private overlay. See [project identity files](docs/project-identities.md)
-for the validation rules.
-
-```text
-tasks bind --root "D:\Work\Project\subdir" --project UUID
-tasks projects APP
-```
-
-Client configuration and recovery files live under `%LOCALAPPDATA%\MaxLogic\tasks-cli`
-on Windows and `$XDG_DATA_HOME/MaxLogic/tasks-cli` (default `~/.local/share/MaxLogic/tasks-cli`)
-on Linux. `--data-root` selects a different client profile.
-
-## Windows and WSL
-
-Enroll each installation separately. A configured Linux profile takes precedence
-over Windows delegation. WSL can also delegate to an enrolled Windows executable
-with `--windows-exe`. Missing enrollment never starts a standalone backlog in
-the production build.
-
-## Remote server
-
-Remote profiles send signed HTTPS requests to `tasks-server`, which owns the
-PostgreSQL database. Remote writes keep request receipts, so a lost reply can be
-reconciled instead of repeated. Remote access needs the server online, and local
-maintenance commands (`import`, `bulk-import`, `backup`, `migrate`, `doctor`) are
-refused against a remote profile. The server is built from this source; see
-[building from source](#building-from-source).
-
-Each request signs the client protocol version and configured server UUID.
-Incompatible versions fail with an actionable update-required error (exit 5),
-without retrying. Deploy the server before updating clients. Link mutations check the server capability before recording a pending request.
-
-## Backup, restore and migration
-
-See [server setup and cutover](docs/postgresql.md). Keep a PostgreSQL dump for
-disaster recovery. Markdown exports support reading and review. Restore a task
-from its own history with `tasks restore`.
-
-## Building from source
-
-`rust-toolchain.toml` pins the Rust toolchain, so rustup installs the right
-version. You also need a C compiler for the bundled SQLite.
+Install rustup and the [native build tools](installation.md#build-the-cli).
+The repository pins Rust in `rust-toolchain.toml`.
 
 ```text
 cargo fmt --check
@@ -318,30 +257,15 @@ cargo clippy --locked --all-targets --features server
 cargo test --locked
 cargo test --locked --features server
 cargo build --release --locked --bin tasks --target-dir target/public-build
+cargo build --release --locked --features server --bin tasks-server --target-dir target/public-build
 ```
 
-Add `--features server --bin tasks-server` for a server build. `tasks --version`
-prints the package version and the Git commit it was built from. Windows and
-Linux each need a native build and test run; a cross-compile is not proof that
-the Linux binary works. [Installation](installation.md) covers Linux target
-directories, and [release maintenance](release/README.md) covers packaging.
-
-## Verification
-
-Tests use real temporary SQLite databases and real subprocesses for contention,
-exit codes, standard input, backup recovery and crash rollback. They never touch
-the default task store or live Markdown ledgers. CI runs the CLI tests natively
-on Windows and Ubuntu and verifies the Windows viewer bundle.
-
-## Deliberately out of scope
-
-- Hard delete. History is append-only.
-- Automatic migration of a live project.
-- Retention of pre-migration backups. They accumulate until you remove them.
-- Full-fidelity Markdown export. Use a PostgreSQL dump for recovery.
-- Offline synchronization and cross-project blocking dependencies.
+Run the [hosted tests](docs/postgresql.md#testing) separately on an isolated
+PostgreSQL 19 database. They exercise signed requests, upgrades, concurrent
+edits and recovery. See [release maintenance](release/README.md) for native
+Windows and Linux builds, viewer checks and packaging.
 
 ## License
 
-The source is licensed under [MIT](LICENSE). Dependencies and bundled audio keep
-their own terms; audio provenance is recorded with the viewer assets.
+The source is licensed under [MIT](LICENSE). Dependencies and bundled audio
+keep their own terms. The viewer assets include audio provenance.

@@ -3,8 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/app_environment.dart';
 import 'package:tasks_viewer/controllers/announcement_controller.dart';
@@ -17,6 +16,7 @@ import 'package:tasks_viewer/ui/workspace_model.dart';
 
 import '../support/viewer_test_support.dart' as support;
 import 'real_cli_attachments_test.dart' as local;
+import 'hosted_fixture.dart';
 
 const server = String.fromEnvironment('TASKS_VIEWER_TEST_SERVER');
 const hookServer = String.fromEnvironment('TASKS_VIEWER_TEST_HOOK_SERVER');
@@ -324,6 +324,7 @@ class RemoteFixture {
   RemoteFixture(
     this.root,
     this.process,
+    this.database,
     this.proxy,
     this.environment,
     this.client,
@@ -334,6 +335,7 @@ class RemoteFixture {
   );
   final Directory root;
   final Process process;
+  final HostedFixture database;
   final HttpServer proxy;
   final ViewerEnvironment environment;
   final ViewerCliClient client;
@@ -349,18 +351,18 @@ class RemoteFixture {
       'viewer-remote-attachments-',
     );
     Process? process;
+    HostedFixture? database;
     HttpServer? proxy;
     try {
       final executable = capable ? server : hookServer;
-      final serverRoot = '${root.path}/server';
+      database = await HostedFixture.start();
+      final pg = {'TASKS_PG_CONFIG': database.config!};
       final clientRoot = '${root.path}/client';
       Directory(clientRoot).createSync();
       final initialized = await exec(executable, [
-        '--data-root',
-        serverRoot,
         'admin',
         'init',
-      ]);
+      ], environment: pg);
       final registration = await exec(local.cli, [
         '--data-root',
         clientRoot,
@@ -372,13 +374,11 @@ class RemoteFixture {
       final registrationFile = File('${root.path}/registration.json')
         ..writeAsStringSync(jsonEncode(registration));
       final enrolled = await exec(executable, [
-        '--data-root',
-        serverRoot,
         'admin',
         'register',
         '--registration-file',
         registrationFile.path,
-      ]);
+      ], environment: pg);
       final cert = '${root.path}/ca.pem';
       final key = '${root.path}/tls-key.pem';
       final config = File('${root.path}/openssl.cnf')
@@ -457,11 +457,12 @@ class RemoteFixture {
       await reservation.close();
       process = await Process.start(
         executable,
-        ['--data-root', serverRoot, 'serve', '--listen', '127.0.0.1:$port'],
+        ['serve', '--listen', '127.0.0.1:$port'],
         runInShell: false,
-        environment: capable
-            ? {}
-            : {'TASKS_TEST_NO_ATTACHMENTS_CAPABILITY': '1'},
+        environment: {
+          ...pg,
+          if (!capable) 'TASKS_TEST_NO_ATTACHMENTS_CAPABILITY': '1',
+        },
       );
       process.stdout.drain<void>();
       process.stderr
@@ -617,6 +618,7 @@ class RemoteFixture {
       fixture = RemoteFixture(
         root,
         process,
+        database,
         proxy,
         env,
         client,
@@ -632,6 +634,7 @@ class RemoteFixture {
         process.kill();
         await process.exitCode;
       }
+      await database?.close();
       if (root.existsSync()) root.deleteSync(recursive: true);
       rethrow;
     }
@@ -641,6 +644,7 @@ class RemoteFixture {
     await proxy.close(force: true);
     process.kill();
     await process.exitCode;
+    await database.close();
     if (root.existsSync()) root.deleteSync(recursive: true);
   }
 
@@ -670,8 +674,17 @@ class RemoteFixture {
   }
 }
 
-Future<Map<String, dynamic>> exec(String executable, List<String> args) async {
-  final result = await Process.run(executable, args, runInShell: false);
+Future<Map<String, dynamic>> exec(
+  String executable,
+  List<String> args, {
+  Map<String, String>? environment,
+}) async {
+  final result = await Process.run(
+    executable,
+    args,
+    runInShell: false,
+    environment: environment,
+  );
   expect(result.exitCode, 0, reason: '$args\n${result.stderr}');
   return jsonDecode(result.stdout as String) as Map<String, dynamic>;
 }

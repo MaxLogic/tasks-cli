@@ -8,8 +8,7 @@ library;
 
 import 'dart:async';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../controllers/project_controller.dart';
@@ -914,8 +913,8 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
                   'Counts',
                   stats == null
                       ? 'Unavailable: '
-                            '${item.error?.message ?? 'the project database '
-                                    'could not be read'}'
+                            '${item.error?.message ?? 'project statistics '
+                                    'could not be loaded'}'
                       : '${stats.open} open / ${stats.total} total / '
                             '${stats.blocked} blocked',
                 ),

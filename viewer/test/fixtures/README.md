@@ -2,18 +2,17 @@
 
 ## `viewer-projects-real.json`
 
-Captured from the real CLI, not hand-written. Provenance:
+This historical CLI response exercises the viewer's protocol parser,
+including unavailable-project rows. Current hosted integration tests use
+a live PostgreSQL test schema.
 
 - `tasks.exe` built from commit `363d0c1` (debug profile), the slice-2 CLI that
   implements `viewer projects`.
 - Command:
   `tasks.exe --data-root <fixture>\data --format json viewer projects --request-file <request>`
   with `{"query":"","state":"all","sort":"name","direction":"asc","offset":0,"limit":100,"snapshot":null}`.
-- Synthetic fixture store, built by `tasks.exe init`/`bind`/`create` in a
-  temporary directory outside this repository. It contains one project with two
-  bound roots, one project with a single task, one project whose database file
-  is not a SQLite database, one project whose database file is absent, and one
-  project with no tasks.
+- The synthetic catalog includes a project with two bound roots, a project
+  with one task, two unavailable projects and an empty project.
 - The only edit after capture is a textual substitution of the absolute
   temporary fixture root for `C:\viewer-fixture`, so the committed fixture
   carries no machine-specific path. Field names, values, counts, ordering and

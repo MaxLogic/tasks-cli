@@ -24,6 +24,7 @@ use tasks_cli::remote::{
 };
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn leftover_capability_cache_is_ignored_and_never_replaced() {
     let f = Fixture::new_binary();
     let cache = f.clients[0].join("client/capabilities.json");
@@ -55,6 +56,7 @@ fn leftover_capability_cache_is_ignored_and_never_replaced() {
 }
 
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn keyed_detach_validates_the_key_in_its_only_request() {
     let f = Fixture::new_binary();
     let project = f.project().to_string();
@@ -133,6 +135,7 @@ fn keyed_detach_validates_the_key_in_its_only_request() {
 
 // Run with --release -- --nocapture for subprocess wall times, including startup.
 #[test]
+#[ignore = "requires TASKS_TEST_PG_CONFIG for a dedicated PostgreSQL 19 test database"]
 fn remote_commands_send_only_operation_requests() {
     let f = Fixture::new_binary();
     let project = f.project().to_string();
@@ -158,10 +161,7 @@ fn remote_commands_send_only_operation_requests() {
             credential_file,
             private_ca,
             ..
-        } = config::load(&f.clients[0]).unwrap()
-        else {
-            unreachable!()
-        };
+        } = config::load(&f.clients[0]).unwrap();
         let before_configure = f.gateway.requests();
         ok(run(
             &f.clients[0],

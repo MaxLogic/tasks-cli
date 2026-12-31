@@ -61,7 +61,7 @@ impl FromStr for ListCursor {
         })?;
         let id = parse_task_id(id)?;
         if id > i64::MAX as u64 {
-            return Err("list cursor task ID exceeds SQLite's integer range".into());
+            return Err("list cursor task ID exceeds the signed 64-bit integer range".into());
         }
         Ok(Self {
             priority: priority.parse()?,
@@ -153,124 +153,6 @@ impl TaskStatus {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Done | Self::Cancelled)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum SourceSchema {
-    /// Canonical export metadata (`Status:`/`Version:`/`Depends on:`/`Body:`).
-    #[default]
-    #[value(name = "canonical")]
-    Canonical,
-    /// create-task ledger blocks with a top-level `Deps:` line.
-    #[value(name = "create-task")]
-    CreateTask,
-}
-
-/// How a ledger file declares its schema. The marker is never required: a
-/// ledger whose task headings all sit under sections the map or the canonical
-/// names resolve is recognized as compatible without it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SchemaClass {
-    Schema1,
-    LegacyCompatible,
-    Unsupported,
-}
-
-impl SchemaClass {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Schema1 => "schema-1",
-            Self::LegacyCompatible => "legacy-compatible",
-            Self::Unsupported => "unsupported",
-        }
-    }
-}
-
-impl Display for SchemaClass {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-pub const PROBLEM_NONCONFORMING_DEPS: &str = "nonconforming-deps";
-pub const PROBLEM_UNKNOWN_DEPENDENCY: &str = "unknown-dependency";
-pub const PROBLEM_SELF_DEPENDENCY: &str = "self-dependency";
-pub const PROBLEM_CYCLE: &str = "cycle";
-pub const PROBLEM_OTHER: &str = "other";
-
-/// One blocking problem found while previewing an import. Every problem is
-/// reported; a run never stops at the first one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportProblem {
-    pub kind: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    /// Always serialized: `[]` says a clean line would keep nothing, which is
-    /// different from a problem that has no keepable-ID field at all.
-    #[serde(default)]
-    pub keepable_ids: Vec<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub group: Vec<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
-}
-
-impl ImportProblem {
-    pub fn other(message: impl Into<String>) -> Self {
-        Self {
-            kind: PROBLEM_OTHER.to_string(),
-            message: message.into(),
-            file: None,
-            line: None,
-            task_id: None,
-            value: None,
-            keepable_ids: Vec::new(),
-            group: Vec::new(),
-            fix: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProblemCounts {
-    pub total: usize,
-    pub nonconforming_deps: usize,
-    pub unknown_ids: usize,
-    pub cycle_groups: usize,
-    pub other: usize,
-}
-
-impl ProblemCounts {
-    pub fn of(problems: &[ImportProblem]) -> Self {
-        let mut counts = Self {
-            total: problems.len(),
-            ..Self::default()
-        };
-        for problem in problems {
-            match problem.kind.as_str() {
-                PROBLEM_NONCONFORMING_DEPS => counts.nonconforming_deps += 1,
-                PROBLEM_UNKNOWN_DEPENDENCY => counts.unknown_ids += 1,
-                PROBLEM_CYCLE => counts.cycle_groups += 1,
-                _ => counts.other += 1,
-            }
-        }
-        counts
-    }
-
-    pub fn line(&self) -> String {
-        format!(
-            "{} problem(s): {} nonconforming Deps, {} unknown IDs, {} cycle groups, {} other",
-            self.total, self.nonconforming_deps, self.unknown_ids, self.cycle_groups, self.other
-        )
     }
 }
 
@@ -518,59 +400,6 @@ pub struct Pagination<T> {
     pub next_after: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InitResult {
-    pub project_id: String,
-    pub db_path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportReport {
-    pub source_sha256: String,
-    pub has_bom: bool,
-    pub task_count: usize,
-    pub tasks: Vec<ImportTaskPreview>,
-    pub sections: Vec<ImportSectionPreview>,
-    pub rules: String,
-    pub duplicate_ids: Vec<u64>,
-    pub unmapped_sections: Vec<String>,
-    pub ambiguous_sections: Vec<String>,
-    pub unassigned_ranges: Vec<SourceRange>,
-    pub has_unknown_content: bool,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ImportTaskPreview {
-    #[serde(default)]
-    pub priority: Priority,
-    pub id: u64,
-    pub title: String,
-    pub section: String,
-    pub status: TaskStatus,
-    #[serde(default)]
-    pub deps: Vec<u64>,
-    #[serde(default)]
-    pub labels: Vec<String>,
-    #[serde(default)]
-    pub consumed_metadata: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ImportSectionPreview {
-    pub heading: String,
-    pub status: Option<TaskStatus>,
-    pub contains_tasks: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SourceRange {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub preview: String,
-}
-
 pub fn parse_task_id(input: &str) -> Result<u64, String> {
     let v = input.trim();
     if !v.to_ascii_uppercase().starts_with(ID_PREFIX) {
@@ -764,33 +593,6 @@ pub struct AttachmentWriteState {
     pub next_after: Option<String>,
     pub attachment_count: u64,
     pub updated_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttachResult {
-    pub id: u64,
-    pub status: TaskStatus,
-    pub version: u64,
-    pub event_id: Option<u64>,
-    pub attachments: Vec<AddedAttachment>,
-    pub attachment_state: AttachmentWriteState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DetachResult {
-    pub id: u64,
-    pub status: TaskStatus,
-    pub version: u64,
-    pub event_id: Option<u64>,
-    pub detached: Vec<u64>,
-    pub attachment_state: AttachmentWriteState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AttachmentUsage {
-    pub attachment_blobs: u64,
-    pub attachment_stored_bytes: u64,
-    pub attachment_quota_bytes: u64,
 }
 
 #[cfg(test)]

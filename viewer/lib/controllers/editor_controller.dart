@@ -65,7 +65,7 @@ String editorLeaveQuestion(EditorLeaveReason reason) => switch (reason) {
     'Switch to another project and lose the changes to this task?',
   EditorLeaveReason.leaveEditMode => 'Leave the editor and lose your changes?',
   EditorLeaveReason.storeChange =>
-    'Change the task store and lose the changes to this task?',
+    'Switch client profiles and lose the changes to this task?',
   EditorLeaveReason.windowClose =>
     'Close the viewer and lose the changes to this task?',
 };

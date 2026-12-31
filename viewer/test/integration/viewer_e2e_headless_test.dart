@@ -6,7 +6,10 @@
 /// `viewer/tool/verify-windows.ps1` supplies the fixture through
 /// `--dart-define=TASKS_VIEWER_E2E_FIXTURE`; without it every case skips with
 /// the prerequisite named.
+@Tags(['seededViewer'])
 library;
+
+import 'package:flutter_test/flutter_test.dart';
 
 import 'viewer_e2e_scenarios.dart';
 

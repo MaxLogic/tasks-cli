@@ -3,8 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/controllers/paged_selection.dart';
@@ -652,6 +651,11 @@ Future<void> retainedSequence(Run r, {required bool saved}) async {
   expect(excluded.selection.state, SelectionState.none);
 }
 
+/// Give the attachment a timestamp newer than every existing task.
+int nextAttachmentTime(ModelStore store, String projectId) =>
+    store.records[projectId]!.values.map((row) => row.updatedMs).reduce(max) +
+    1;
+
 /// Attachment replies owed across every way a reload can end.
 Future<void> attachmentReload(Run r) async {
   final d = r.d, store = d.store;
@@ -672,7 +676,7 @@ Future<void> attachmentReload(Run r) async {
     final tasks = d.h.model.tasks!;
     final updated = base.withAttachmentWrite(
       version: base.version + 1,
-      updatedMs: base.updatedMs + 1,
+      updatedMs: nextAttachmentTime(store, tasks.projectId),
       attachments: base.attachments,
     );
     store.records[tasks.projectId]![base.id] = updated;
@@ -773,10 +777,10 @@ Future<void> attachmentReload(Run r) async {
         final updated = reply(base, patched: true);
         expect(tasks.resultEpoch, epoch, reason: 'A patch is not a commit');
         await d.settle();
-        // The real token changes with the write, so the re-queued page is
-        // stale and recovers through one refresh.
-        expect(outcomes().take(2), ['cancelled', 'stale_snapshot']);
-        expect(outcomes().where((o) => o == 'ok'), isNotEmpty);
+        // The post-write refresh supersedes the old page, without ever
+        // requesting it against the pre-write token again.
+        expect(outcomes(), ['cancelled', 'ok']);
+        expect(tasks.resultEpoch, epoch + 1);
         expect(d.h.list(ViewerRegion.tasks).hasPendingTarget, isFalse);
         expectConfirmed(updated);
     }
@@ -1580,7 +1584,7 @@ void main() {
                   final base = d.store.records[tasks.projectId]![id]!;
                   final updated = base.withAttachmentWrite(
                     version: base.version + 1,
-                    updatedMs: base.updatedMs + 1,
+                    updatedMs: nextAttachmentTime(d.store, tasks.projectId),
                     attachments: base.attachments,
                   );
                   d.store.records[tasks.projectId]![id] = updated;
@@ -1605,8 +1609,9 @@ void main() {
                     tasks.itemAt(tasks.selectedIndex!)!.version,
                     base.version + 1,
                   );
-                  expect(tasks.resultEpoch, epoch);
-                  expect(d.store.reads.length, reads);
+                  expect(tasks.resultEpoch, epoch + 1);
+                  expect(d.store.reads.length, reads + 1);
+                  expect(d.store.reads.last.token, isNull);
                   expect(tasks.selectedTaskId, id);
                 case Op.externalMutation:
                   final id = tasks.selectedTaskId!;

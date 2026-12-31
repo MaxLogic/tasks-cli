@@ -53,11 +53,15 @@ class TaskDetailController extends ChangeNotifier {
   TaskDetailController({
     required this.projectId,
     required TaskDetailReader reader,
+    TaskDetail? initialDetail,
     this.debounce = taskDetailDebounce,
     this.historyPageSize = taskHistoryPageSize,
   }) : // Private field, so an initializing formal cannot name the parameter.
        // ignore: prefer_initializing_formals
-       _reader = reader;
+       _reader = reader,
+       _taskId = initialDetail?.id,
+       _detail = initialDetail,
+       projectKey = initialDetail?.projectKey;
 
   /// Project UUID every read is routed by; never the working directory.
   final String projectId;

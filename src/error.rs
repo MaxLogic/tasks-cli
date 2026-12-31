@@ -1,4 +1,3 @@
-use rusqlite::Error as SqliteError;
 use std::path::Path;
 use thiserror::Error;
 
@@ -76,39 +75,12 @@ pub enum AppError {
     Registry(String),
     #[error("interop: {0}")]
     Interop(String),
-    #[error(
-        "{file}: sha256 mismatch: expected {expected}, got {actual}; the file changed after the preview, re-run the preview"
-    )]
-    ShaMismatch {
-        file: String,
-        expected: String,
-        actual: String,
-    },
     #[error("serde: {0}")]
     Serde(String),
     /// The process reading stdout closed it (`tasks show 1 | head`). Only
     /// `output::write_stdout` creates it; `main` exits 0 without a message.
     #[error("stdout was closed by the reading process")]
     OutputClosed,
-}
-
-impl From<SqliteError> for AppError {
-    fn from(value: SqliteError) -> Self {
-        if let rusqlite::Error::SqliteFailure(err, _) = &value {
-            if err.code == rusqlite::ErrorCode::DatabaseBusy {
-                return AppError::LockTimeout(
-                    "the database is locked by another process; retry when the other command finishes"
-                        .to_string(),
-                );
-            }
-            if err.code == rusqlite::ErrorCode::DatabaseLocked {
-                return AppError::Busy(
-                    "the database is locked by another writer; retry the command".to_string(),
-                );
-            }
-        }
-        AppError::Database(value.to_string())
-    }
 }
 
 impl From<serde_json::Error> for AppError {
@@ -151,7 +123,6 @@ impl AppError {
             Self::Validation(_) | Self::OpenPrerequisites { .. } => "validation",
             Self::Registry(_) => "registry",
             Self::Interop(_) => "interop",
-            Self::ShaMismatch { .. } => "source_hash_mismatch",
             Self::Serde(_) => "serialization",
             Self::OutputClosed => "output_closed",
         }
@@ -172,10 +143,7 @@ impl AppError {
             Self::RemoteReply { exit_code, .. } => *exit_code,
             Self::StaleSnapshot(_) => 4,
             Self::LockTimeout(_) | Self::Busy(_) => 5,
-            Self::InvalidPath(_)
-            | Self::Validation(_)
-            | Self::OpenPrerequisites { .. }
-            | Self::ShaMismatch { .. } => 2,
+            Self::InvalidPath(_) | Self::Validation(_) | Self::OpenPrerequisites { .. } => 2,
             Self::Database(_)
             | Self::Io(_)
             | Self::Registry(_)
@@ -222,11 +190,6 @@ impl AppError {
             Self::LockTimeout(message) => Self::LockTimeout(format!("{operation}: {message}")),
             other => other,
         }
-    }
-
-    /// A SQLite failure with the operation that was running.
-    pub fn db_context(operation: &str, error: SqliteError) -> Self {
-        Self::from(error).context(operation)
     }
 
     pub fn usage(message: impl Into<String>) -> Self {
@@ -400,12 +363,12 @@ mod tests {
     #[test]
     fn io_op_names_the_operation_without_a_path() {
         let error = AppError::io_op(
-            "read the import source from stdin",
+            "read the task body from stdin",
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"),
         );
         let message = error.to_string();
         assert!(
-            message.contains("read the import source from stdin"),
+            message.contains("read the task body from stdin"),
             "{message}"
         );
         assert!(message.contains("broken pipe"), "{message}");
@@ -413,29 +376,12 @@ mod tests {
 
     #[test]
     fn context_prefixes_operation_onto_carrying_variants() {
-        let database = AppError::Database("table is missing".to_string())
-            .context("migrate C:/data/TASKS.sqlite");
-        assert!(database
-            .to_string()
-            .contains("migrate C:/data/TASKS.sqlite"));
+        let database =
+            AppError::Database("table is missing".to_string()).context("migrate PostgreSQL schema");
+        assert!(database.to_string().contains("migrate PostgreSQL schema"));
         assert!(database.to_string().contains("table is missing"));
-        let usage = AppError::Usage("bad flag".to_string()).context("migrate C:/data/TASKS.sqlite");
+        let usage = AppError::Usage("bad flag".to_string()).context("migrate PostgreSQL schema");
         assert_eq!(usage.to_string(), "usage: bad flag");
-    }
-
-    #[test]
-    fn sha_mismatch_names_the_file_and_both_hashes() {
-        let error = AppError::ShaMismatch {
-            file: "C:/work/TASKS.md".to_string(),
-            expected: "aa".to_string(),
-            actual: "bb".to_string(),
-        };
-        let message = error.to_string();
-        assert!(message.contains("C:/work/TASKS.md"), "{message}");
-        assert!(message.contains("expected aa"), "{message}");
-        assert!(message.contains("got bb"), "{message}");
-        assert_eq!(error.code(), "source_hash_mismatch");
-        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

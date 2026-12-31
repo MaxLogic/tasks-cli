@@ -5,8 +5,7 @@
 /// Contract: viewer/design.md sections 2, 4, 5 and 6.
 library;
 
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tasks_viewer/app.dart';
@@ -144,7 +143,7 @@ void main() {
     tester,
   ) async {
     await pumpRealViewer(tester);
-    final button = find.byTooltip('Actions for Project 1');
+    final button = visualTooltip('Actions for Project 1');
     final rect = tester.getRect(button);
     expect(rect.width, greaterThanOrEqualTo(32));
     expect(rect.height, greaterThanOrEqualTo(32));

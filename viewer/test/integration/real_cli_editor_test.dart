@@ -14,39 +14,10 @@
 ///    version N while a second real CLI process updates the same task, so the
 ///    viewer save is rejected with the CLI's `version_conflict` envelope
 ///    (expected/current included) and the store keeps the second writer value.
-/// 3. `a lost save acknowledgement` makes the real CLI hold before its commit
-///    (`TASKS_PRECOMMIT_READY_FILE` and `TASKS_HOLD_PRECOMMIT_MS`, see
-///    `src/store.rs`) while the update runs with a 500 ms response timeout, so the
-///    viewer gives up on the answer while the write still lands; the editor then
-///    reconciles the unknown outcome against the committed record.
-///
-/// Each case closes with the persisted history read through the real CLI
-/// (`history --limit 100`, `history --event <id>` for the stored snapshot and
-/// `viewer show`): the task must carry exactly one `update` event with the final
-/// field values, because no path may send a second write on its own.
-///
-/// Two documented client seams make this possible without touching
-/// `viewer/lib`:
-///
-/// * [ProcessLauncher] is the injection point of `ViewerCliClient`. Neither the
-///   client nor `SystemProcessLauncher` can pass environment variables to the
-///   CLI, so this file supplies a launcher that starts the identical executable
-///   with the two test-hook variables added to the child environment; the
-///   production launcher stays untouched.
-/// * Writes remain alive after their response deadline; the launcher records
-///   any kill request and actually forwards it, so the test detects accidental
-///   write cancellation. The test client records the response deadline. The
-///   store runs in WAL mode, where a concurrent read sees the pre-commit
-///   snapshot. The launcher does not delay reads: the production client must
-///   wait for its own writer before attempting reconciliation.
-/// * A test-only client scopes the short deadline to `updateTask`. Setup and
-///   reconciliation keep the production read budget, with deliberately slower
-///   read responses proving that separation. Closing the update's stdin waits
-///   for the pre-commit marker before the client starts its response timer.
-///
-/// When the release binary (or, for case 3, its `test-hooks` build) is missing,
-/// each test skips with a reason that names the missing artefact, so the file
-/// can never pass by accident.
+/// 3. Drop the CLI response after a real acknowledged write. The draft stays
+///    pending until the editor checks that exact receipt, with no second edit.
+/// Each scenario verifies committed history through an independent CLI process.
+// Capture the real process transcript in the verification log.
 // ignore_for_file: avoid_print
 
 library;
@@ -63,17 +34,12 @@ import 'package:tasks_viewer/data/editor_models.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/launch_args.dart';
 
+import 'hosted_fixture.dart';
+
 const String _logTag = '[slice5-real-cli]';
 
 /// Body seeded through `tasks create --body-file`.
 const String _seededBody = 'Synthetic slice-5 body.\nSecond line.';
-
-/// Read timeout for the acknowledgement-loss case.
-const Duration _lostAckReadTimeout = Duration(milliseconds: 500);
-
-/// Pre-commit hold for the acknowledgement-loss case: six times the read
-/// timeout, so the viewer is guaranteed to give up while the write is pending.
-const Duration _lostAckHold = Duration(milliseconds: 3000);
 
 void main() {
   test('the viewer editor saves one field through the real CLI', () async {
@@ -123,7 +89,18 @@ void main() {
     final updateCall = harness.launcher.singleViewerUpdate;
     _printCall(updateCall);
     expect(updateCall.exitCode, 0, reason: updateCall.stderr);
-    expect(jsonDecode(utf8.decode(updateCall.stdinBytes)), <String, Object?>{
+    final sent =
+        jsonDecode(utf8.decode(updateCall.stdinBytes)) as Map<String, dynamic>;
+    final receipt = sent.remove('request_id') as String;
+    expect(
+      harness.launcher.invocations.any(
+        (call) =>
+            call.arguments.contains('acknowledge') &&
+            call.arguments.last == receipt,
+      ),
+      isTrue,
+    );
+    expect(sent, <String, Object?>{
       'id': taskId,
       'expect_version': 1,
       'changes': <String, Object?>{'title': editedTitle},
@@ -179,7 +156,7 @@ void main() {
       );
       expect(second.exitCode, 0, reason: second.stderr);
       final secondResponse = _envelopeData(second);
-      expect(secondResponse['command'], 'viewer_update');
+      expect(secondResponse['command'], 'update');
       expect(secondResponse['version'], 2);
       print(
         '$_logTag second real CLI process committed version '
@@ -249,101 +226,66 @@ void main() {
     },
   );
 
-  test('a lost save acknowledgement is reconciled against the commit', () async {
-    final missing = _missingPrecommitHooks();
-    if (missing != null) {
-      markTestSkipped(missing);
-      return;
-    }
+  test(
+    'a lost save acknowledgement is reconciled against the commit',
+    () async {
+      final harness = await _Slice5Harness.start(dropUpdateResponse: true);
+      await harness.client.probe();
 
-    final harness = await _Slice5Harness.start(
-      precommitHold: _lostAckHold,
-      readResponseDelay: const Duration(milliseconds: 800),
-    );
-    await harness.client.probe();
+      final taskId = await harness.seedTask(title: 'Slice 5 lost ack seed');
+      final detail = await harness.client.fetchTaskDetail(
+        harness.projectId,
+        taskId,
+      );
+      expect(detail.version, 1);
 
-    final taskId = await harness.seedTask(title: 'Slice 5 lost ack seed');
-    final detail = await harness.client.fetchTaskDetail(
-      harness.projectId,
-      taskId,
-    );
-    expect(detail.version, 1);
+      const committedTitle = 'Slice 5 committed title';
+      harness.controller.observeDetail(detail, projectId: harness.projectId);
+      harness.controller.beginEdit();
+      harness.controller.setField(EditorField.title, committedTitle);
 
-    const committedTitle = 'Slice 5 title committed after the timeout';
-    harness.controller.observeDetail(detail, projectId: harness.projectId);
-    harness.controller.beginEdit();
-    harness.controller.setField(EditorField.title, committedTitle);
+      final unknown = await harness.controller.save();
+      expect(unknown.outcome, EditorSaveOutcome.failed);
+      expect(unknown.message, contains('Check pending change'));
+      expect(harness.controller.isEditing, isTrue);
+      expect(harness.controller.saveEnabled, isFalse);
+      final updateCall = harness.launcher.singleViewerUpdate;
+      expect(updateCall.killRequested, isFalse);
+      expect(updateCall.exitCode, 0, reason: updateCall.stderr);
+      expect(_envelopeData(updateCall)['version'], 2);
+      final sent = jsonDecode(
+        utf8.decode(updateCall.stdinBytes),
+      ) as Map<String, dynamic>;
+      final requestId = sent['request_id'] as String;
+      expect(harness.client.pendingReceipts.single.requestId, requestId);
+      final result = await harness.controller.retryReconciliation();
+      expect(
+        result.outcome,
+        EditorSaveOutcome.reconciled,
+        reason: result.message,
+      );
+      expect(result.version, 2);
+      expect(harness.controller.isEditing, isFalse);
+      expect(harness.client.hasPendingReceipt, isFalse);
+      for (final command in ['reconcile', 'acknowledge']) {
+        final call = harness.launcher.invocations.singleWhere(
+          (c) => c.arguments.contains(command),
+        );
+        expect(call.arguments.last, requestId);
+      }
+      expect(harness.launcher.singleViewerUpdate, same(updateCall));
 
-    final saveStartedAt = DateTime.now();
-    final result = await harness.controller.save();
-    final saveFinishedAt = DateTime.now();
-
-    final updateCall = harness.launcher.singleViewerUpdate;
-    _printCall(updateCall);
-    expect(
-      updateCall.killRequested,
-      isFalse,
-      reason: 'a response timeout must not cancel the atomic write',
-    );
-    expect(updateCall.responseDeadlineAt, isNotNull);
-    expect(updateCall.completedAt, isNotNull);
-    expect(
-      updateCall.readyMarkerAtGiveUp,
-      isTrue,
-      reason: 'the CLI had already reached the pre-commit hold',
-    );
-    expect(
-      updateCall.completedAt!.isAfter(updateCall.responseDeadlineAt!),
-      isTrue,
-      reason: 'the write still had to commit after the viewer gave up',
-    );
-    expect(
-      updateCall.completedAt!.isBefore(saveFinishedAt),
-      isTrue,
-      reason: 'the viewer reconciled after the commit had landed',
-    );
-    expect(updateCall.stderr.trim(), isEmpty);
-    final writerResponse = _envelopeData(updateCall);
-    expect(writerResponse['command'], 'viewer_update');
-    expect(writerResponse['version'], 2);
-    print(
-      '$_logTag the timed-out writer still committed '
-      '${jsonEncode(writerResponse)}; that answer never reached the client',
-    );
-    print(
-      '$_logTag timeline give_up='
-      '${updateCall.responseDeadlineAt!.difference(saveStartedAt).inMilliseconds}ms '
-      'writer_exit='
-      '${updateCall.completedAt!.difference(saveStartedAt).inMilliseconds}ms '
-      'save_return='
-      '${saveFinishedAt.difference(saveStartedAt).inMilliseconds}ms '
-      '(read timeout ${_lostAckReadTimeout.inMilliseconds}ms, '
-      'pre-commit hold ${_lostAckHold.inMilliseconds}ms)',
-    );
-
-    expect(
-      result.outcome,
-      EditorSaveOutcome.reconciled,
-      reason: result.message,
-    );
-    expect(result.version, 2);
-    expect(result.message, contains('acknowledgement was lost'));
-    expect(harness.controller.isEditing, isFalse);
-    print(
-      '$_logTag viewer save outcome=${result.outcome.name} '
-      'version=${result.version} message=${jsonEncode(result.message)}',
-    );
-
-    await harness.assertSingleUpdate(
-      taskId: taskId,
-      title: committedTitle,
-      version: 2,
-      body: _seededBody,
-      status: 'todo',
-      priority: 'P2',
-    );
-    harness.launcher.printSummary();
-  });
+      await harness.assertSingleUpdate(
+        taskId: taskId,
+        title: committedTitle,
+        version: 2,
+        body: _seededBody,
+        status: 'todo',
+        priority: 'P2',
+      );
+      harness.launcher.printSummary();
+    },
+  );
 }
 
 // --------------------------------------------------------------- prerequisites
@@ -358,38 +300,6 @@ String? _missingReleaseBinary() {
   return null;
 }
 
-/// Reason the release binary cannot hold a write before its commit, or null.
-///
-/// The hold is a `test-hooks` build feature (`src/store.rs`); a default build
-/// ignores both variables, so the acknowledgement-loss case cannot run at all.
-String? _missingPrecommitHooks() {
-  final path = _hookExecutablePath();
-  if (!File(path).existsSync()) {
-    return 'The test-hooks CLI is missing: $path';
-  }
-  final text = String.fromCharCodes(File(path).readAsBytesSync());
-  const hooks = <String>[
-    'TASKS_PRECOMMIT_READY_FILE',
-    'TASKS_HOLD_PRECOMMIT_MS',
-  ];
-  for (final hook in hooks) {
-    if (!text.contains(hook)) {
-      return 'the release CLI $path has no $hook test hook, so it was built '
-          'without the test-hooks feature: rebuild it with cargo build '
-          '--release --locked --features test-hooks';
-    }
-  }
-  return null;
-}
-
-/// Separate hook CLI for the acknowledgement-loss case; other cases use release.
-String _hookExecutablePath() {
-  const override = String.fromEnvironment('TASKS_VIEWER_TEST_HOOK_CLI');
-  return override.isEmpty ? _releaseExecutablePath() : override;
-}
-
-/// Absolute path of the release CLI this run must exercise.
-///
 /// `--dart-define=TASKS_VIEWER_TEST_CLI=<path>` wins; `verify-windows.ps1`
 /// passes its own build so it never rebuilds the installed `target/release`
 /// binary. Otherwise `flutter test` runs with the viewer package as the working
@@ -419,11 +329,10 @@ String _releaseExecutablePath() {
 
 /// One real CLI process, with the bytes it saw and produced.
 final class _CliCall {
-  _CliCall(this.executable, this.arguments, {this.environment});
+  _CliCall(this.executable, this.arguments);
 
   final String executable;
   final List<String> arguments;
-  final Map<String, String>? environment;
 
   final List<int> stdinBytes = <int>[];
   final List<int> stdoutBytes = <int>[];
@@ -436,12 +345,6 @@ final class _CliCall {
   /// True once the viewer's client killed this process after a read timeout.
   bool killRequested = false;
   DateTime? killRequestedAt;
-  DateTime? responseDeadlineAt;
-
-  /// Whether the CLI had already written its pre-commit marker when the client
-  /// gave up on the answer.
-  bool readyMarkerAtGiveUp = false;
-
   String get commandLine => '$executable ${arguments.join(' ')}';
   String get stdout => utf8.decode(stdoutBytes, allowMalformed: true);
   String get stderr => utf8.decode(stderrBytes, allowMalformed: true);
@@ -449,23 +352,10 @@ final class _CliCall {
       arguments.contains('viewer') && arguments.contains('update');
 }
 
-/// The launcher the viewer's client uses: a real process, plus the two seams
-/// described at the top of this file.
+/// Intercepts only the response from a real CLI process.
 final class _RecordingLauncher implements ProcessLauncher {
-  _RecordingLauncher({
-    this.precommitHold,
-    this.readyMarkerPath,
-    this.readResponseDelay = Duration.zero,
-  });
-
-  /// When set, every CLI process the client starts carries the documented
-  /// pre-commit hold. Only writes are affected: reads never call the hook.
-  final Duration? precommitHold;
-  final String? readyMarkerPath;
-
-  /// Injected slow reads must not inherit the lost-write response deadline.
-  final Duration readResponseDelay;
-
+  _RecordingLauncher({required this.dropUpdateResponse});
+  final bool dropUpdateResponse;
   final List<_CliCall> invocations = <_CliCall>[];
   final List<Future<int>> _ownedWriterExits = <Future<int>>[];
 
@@ -491,15 +381,7 @@ final class _RecordingLauncher implements ProcessLauncher {
     String executable,
     List<String> arguments,
   ) async {
-    final hold = precommitHold;
-    final marker = readyMarkerPath;
-    final environment = hold == null
-        ? null
-        : <String, String>{
-            'TASKS_HOLD_PRECOMMIT_MS': '${hold.inMilliseconds}',
-            'TASKS_PRECOMMIT_READY_FILE': ?marker,
-          };
-    final call = _CliCall(executable, arguments, environment: environment);
+    final call = _CliCall(executable, arguments);
     invocations.add(call);
 
     call.startedAt = DateTime.now();
@@ -507,9 +389,8 @@ final class _RecordingLauncher implements ProcessLauncher {
       executable,
       arguments,
       runInShell: false,
-      environment: environment,
     );
-    if (hold != null && call.isViewerUpdate) {
+    if (call.isViewerUpdate) {
       _ownedWriterExits.add(process.exitCode);
       unawaited(
         process.exitCode.then((code) {
@@ -519,13 +400,6 @@ final class _RecordingLauncher implements ProcessLauncher {
       );
     }
     return _RealCliHandle(process, call, this);
-  }
-
-  void recordResponseDeadline() {
-    final call = singleViewerUpdate;
-    call.responseDeadlineAt = DateTime.now();
-    final marker = readyMarkerPath;
-    call.readyMarkerAtGiveUp = marker != null && File(marker).existsSync();
   }
 
   void printSummary() {
@@ -558,28 +432,14 @@ final class _RealCliHandle implements ViewerProcessHandle {
   @override
   Future<void> closeStdin() async {
     await _process.stdin.close();
-    final markerPath = _launcher.readyMarkerPath;
-    if (!_call.isViewerUpdate || markerPath == null) {
-      return;
-    }
-    final marker = File(markerPath);
-    final elapsed = Stopwatch()..start();
-    while (!marker.existsSync() &&
-        _call.exitCode == null &&
-        elapsed.elapsed < viewerReadTimeout) {
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-    }
-    if (!marker.existsSync()) {
-      _process.kill();
-      throw StateError('The test writer did not reach its pre-commit hold.');
-    }
-    print('$_logTag pre-commit marker ready; starting the response deadline');
   }
 
   @override
   Stream<List<int>> get stdout => _process.stdout.map((chunk) {
     _call.stdoutBytes.addAll(chunk);
-    return chunk;
+    return _call.isViewerUpdate && _launcher.dropUpdateResponse
+        ? <int>[]
+        : chunk;
   });
 
   @override
@@ -593,9 +453,6 @@ final class _RealCliHandle implements ViewerProcessHandle {
     final code = await _process.exitCode;
     _call.exitCode ??= code;
     _call.completedAt ??= DateTime.now();
-    if (!_call.isViewerUpdate && _launcher.readResponseDelay > Duration.zero) {
-      await Future<void>.delayed(_launcher.readResponseDelay);
-    }
     return code;
   }
 
@@ -604,40 +461,6 @@ final class _RealCliHandle implements ViewerProcessHandle {
     _call.killRequested = true;
     _call.killRequestedAt = DateTime.now();
     _process.kill();
-  }
-}
-
-/// Runs the same client path with a short deadline only for the lost response.
-/// Other commands retain the production budget; no production API is changed.
-final class _AcknowledgementLossClient extends ViewerCliClient {
-  _AcknowledgementLossClient({
-    required super.environment,
-    required _RecordingLauncher launcher,
-  }) : _recordingLauncher = launcher,
-       super(launcher: launcher);
-
-  final _RecordingLauncher _recordingLauncher;
-
-  bool _updating = false;
-
-  @override
-  Duration get readTimeout =>
-      _updating ? _lostAckReadTimeout : super.readTimeout;
-
-  @override
-  Future<ViewerUpdateResult> updateTask(
-    String projectId,
-    ViewerUpdateRequest request,
-  ) async {
-    _updating = true;
-    try {
-      return await super.updateTask(projectId, request);
-    } on ViewerTimeoutFailure {
-      _recordingLauncher.recordResponseDeadline();
-      rethrow;
-    } finally {
-      _updating = false;
-    }
   }
 }
 
@@ -663,18 +486,18 @@ final class _Slice5Harness {
 
   /// Creates a synthetic project in a fresh temp data root and hands back the
   /// client and editor the viewer application would use.
-  static Future<_Slice5Harness> start({
-    Duration? precommitHold,
-    Duration readResponseDelay = Duration.zero,
-  }) async {
-    final executable = precommitHold == null
-        ? _releaseExecutablePath()
-        : _hookExecutablePath();
+  static Future<_Slice5Harness> start({bool dropUpdateResponse = false}) async {
+    final executable = _releaseExecutablePath();
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final root = Directory.systemTemp.createTempSync(
       'tasks-viewer-slice5-int-$stamp-',
     );
     final store = _join(root.path, 'store');
+    addTearDown(() {
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
+    final hosted = await HostedFixture.start(client: store);
+    addTearDown(hosted.close);
     final project = _join(root.path, 'project');
     final settings = _join(root.path, 'settings');
     Directory(project).createSync(recursive: true);
@@ -691,13 +514,7 @@ final class _Slice5Harness {
     expect(version.exitCode, 0, reason: version.stderr);
     expect(version.stdout.trim(), startsWith('tasks '));
 
-    final launcher = _RecordingLauncher(
-      precommitHold: precommitHold,
-      readResponseDelay: readResponseDelay,
-      readyMarkerPath: precommitHold == null
-          ? null
-          : _join(root.path, 'precommit-ready.txt'),
-    );
+    final launcher = _RecordingLauncher(dropUpdateResponse: dropUpdateResponse);
     final environment = ViewerEnvironment(
       launchArgs: ViewerLaunchArgs(
         dataRoot: store,
@@ -709,12 +526,10 @@ final class _Slice5Harness {
       dataRoot: store,
       tasksExe: executable,
     );
-    final client = precommitHold == null
-        ? ViewerCliClient(environment: environment, launcher: launcher)
-        : _AcknowledgementLossClient(
-            environment: environment,
-            launcher: launcher,
-          );
+    final client = ViewerCliClient(
+      environment: environment,
+      launcher: launcher,
+    );
     final controller = ViewerEditorController(
       writer: client,
       detailReader: client,
@@ -740,10 +555,6 @@ final class _Slice5Harness {
     addTearDown(() async {
       controller.dispose();
       await launcher.waitForOwnedWriters();
-      if (root.existsSync()) {
-        root.deleteSync(recursive: true);
-        print('$_logTag removed temp data root ${root.path}');
-      }
     });
 
     return _Slice5Harness(
@@ -785,35 +596,26 @@ final class _Slice5Harness {
     return id! as int;
   }
 
-  /// One `viewer update` from a plain second writer (not the viewer client).
+  /// An independent process commits a normal CLI update before the viewer saves.
   Future<_CliCall> updateTask({
     required int taskId,
     required int expectVersion,
     required String title,
-  }) {
-    return _runRealCli(
-      executable,
-      <String>[
-        '--data-root',
-        storeRoot,
-        '--project',
-        projectId,
-        '--format',
-        'json',
-        'viewer',
-        'update',
-        '--request-file',
-        '-',
-      ],
-      stdin: jsonEncode(<String, Object?>{
-        'id': taskId,
-        'expect_version': expectVersion,
-        'changes': <String, Object?>{'title': title},
-      }),
-    );
-  }
+  }) => _runRealCli(executable, [
+    '--data-root',
+    storeRoot,
+    '--project',
+    projectId,
+    '--format',
+    'json',
+    'update',
+    taskId.toString(),
+    '--expect-version',
+    expectVersion.toString(),
+    '--title',
+    title,
+  ]);
 
-  /// Reads the task through `viewer show`.
   Future<Map<String, Object?>> showTask(int taskId) async {
     final call = await _runRealCli(executable, <String>[
       '--data-root',
@@ -935,27 +737,10 @@ final class _Slice5Harness {
 
 // -------------------------------------------------------------------- plumbing
 
-/// Runs the real CLI with an optional request document on stdin.
-Future<_CliCall> _runRealCli(
-  String executable,
-  List<String> arguments, {
-  String? stdin,
-  Map<String, String>? environment,
-}) async {
-  final call = _CliCall(executable, arguments, environment: environment);
-  if (stdin != null) {
-    call.stdinBytes.addAll(utf8.encode(stdin));
-  }
+Future<_CliCall> _runRealCli(String executable, List<String> arguments) async {
+  final call = _CliCall(executable, arguments);
   call.startedAt = DateTime.now();
-  final process = await Process.start(
-    executable,
-    arguments,
-    runInShell: false,
-    environment: environment,
-  );
-  if (stdin != null) {
-    process.stdin.write(stdin);
-  }
+  final process = await Process.start(executable, arguments, runInShell: false);
   await process.stdin.close();
   final chunks = await Future.wait(<Future<String>>[
     process.stdout.transform(utf8.decoder).join(),
@@ -979,13 +764,6 @@ Map<String, Object?> _envelopeData(_CliCall call) {
 /// Prints one invocation so the recorded log quotes the exact CLI traffic.
 void _printCall(_CliCall call) {
   print('$_logTag \$ ${call.commandLine}');
-  final environment = call.environment;
-  if (environment != null && environment.isNotEmpty) {
-    final pairs = <String>[
-      for (final entry in environment.entries) '${entry.key}=${entry.value}',
-    ];
-    print('$_logTag   env ${pairs.join(' ')}');
-  }
   if (call.stdinBytes.isNotEmpty) {
     print('$_logTag   stdin ${utf8.decode(call.stdinBytes)}');
   }
