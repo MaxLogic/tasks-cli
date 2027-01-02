@@ -34,6 +34,10 @@ class SilentClipPlayer implements ClipPlayer {
   Future<void> dispose() async {}
 }
 
+class _Progress {
+  Timer? timer;
+}
+
 /// One announcement controller for the whole application.
 class AnnouncementController extends ChangeNotifier {
   AnnouncementController({
@@ -58,11 +62,11 @@ class AnnouncementController extends ChangeNotifier {
   String _statusText = '';
   String? _liveRegionText;
   int _liveRegionRevision = 0;
-  bool _statusIsProgress = false;
+  _Progress? _visible;
   int _feedbackRevision = 0;
   bool _disposed = false;
-  Timer? _progressTimer;
-  Object? _progressOwner;
+  _Progress? _operation;
+  _Progress? _loading;
   final List<String> _audioWarnings = <String>[];
 
   AnnouncementMode get mode => _mode;
@@ -76,7 +80,7 @@ class AnnouncementController extends ChangeNotifier {
   /// the current event must stay non-live (Bella clip played, or Off).
   String? get liveRegionText => _liveRegionText;
 
-  bool get liveRegionIsProgress => _liveRegionText != null && _statusIsProgress;
+  bool get liveRegionIsProgress => _liveRegionText != null && _visible != null;
 
   /// Bumped whenever the live region content changes, including a repeat of the
   /// same text, so the platform live region fires exactly once per event.
@@ -85,7 +89,8 @@ class AnnouncementController extends ChangeNotifier {
   /// Persistent audio problems the user must be able to read and act on.
   List<String> get audioWarnings => List.unmodifiable(_audioWarnings);
 
-  bool get hasPendingProgress => _progressTimer != null;
+  bool get hasPendingProgress =>
+      _operation?.timer != null || _loading?.timer != null;
 
   void setMode(AnnouncementMode mode) {
     if (_mode == mode) {
@@ -114,7 +119,7 @@ class AnnouncementController extends ChangeNotifier {
   /// the status text stays non-live. Dynamic errors, validation details and
   /// NVDA-only mode use exactly one live announcement instead.
   void announceStatus(String text, {String? clipId, bool dynamic = false}) {
-    _beginFeedback();
+    _cancelProgress();
     _publish(text, clipId: dynamic ? null : clipId);
   }
 
@@ -125,49 +130,68 @@ class AnnouncementController extends ChangeNotifier {
     String? clipId,
     bool immediate = false,
   }) {
-    _beginFeedback();
-    final owner = _progressOwner = Object();
-    void publish() => _publish(text, clipId: clipId, progress: true);
+    // A row, detail or event read can finish silently while a command
+    // is still running. Only a published load replaces that command.
+    final loading = clipId == 'loading';
+    final owner = _Progress();
+    if (loading) {
+      _loading?.timer?.cancel();
+      _loading = owner;
+    } else {
+      _cancelProgress();
+      _operation = owner;
+    }
+    void publish() {
+      owner.timer = null;
+      if (loading) {
+        _operation?.timer?.cancel();
+        _operation = null;
+      }
+      _publish(text, clipId: clipId, progress: owner);
+    }
+
     if (immediate) {
       publish();
     } else {
-      _progressTimer = Timer(_progressDelay, publish);
-      // Row loading can hand off to a detail read that finishes before
-      // its own delay. The previous progress no longer describes either.
-      _clearProgress();
+      owner.timer = Timer(_progressDelay, publish);
+      if (!loading || _visible != _operation) _clearProgress();
     }
     return ({String? error}) {
-      if (_disposed || _progressOwner != owner) return;
+      if (_disposed || owner != (loading ? _loading : _operation)) return;
       if (error != null) {
         announceStatus(error, dynamic: true);
         return;
       }
-      _beginFeedback();
-      _clearProgress();
+      owner.timer?.cancel();
+      if (loading) {
+        _loading = null;
+      } else {
+        _operation = null;
+      }
+      if (_visible == owner) _clearProgress();
     };
   }
 
   void _clearProgress() {
-    if (!_statusIsProgress) return;
-    _statusIsProgress = false;
+    if (_visible == null) return;
+    _visible = null;
+    _feedbackRevision++;
     _statusText = '';
     _liveRegionText = null;
     notifyListeners();
   }
 
-  // A new event supersedes pending progress, including a clip whose
-  // asynchronous failure could otherwise speak after the final result.
-  void _beginFeedback() {
-    _feedbackRevision++;
-    _progressOwner = null;
-    _progressTimer?.cancel();
-    _progressTimer = null;
+  void _cancelProgress() {
+    _operation?.timer?.cancel();
+    _operation = null;
+    _loading?.timer?.cancel();
+    _loading = null;
   }
 
-  void _publish(String text, {String? clipId, bool progress = false}) {
-    _progressTimer = null;
+  void _publish(String text, {String? clipId, _Progress? progress}) {
+    _feedbackRevision++;
     _statusText = text;
-    _statusIsProgress = progress;
+    _visible = progress;
     final clip = clipId == null ? null : _catalog?.clip(clipId);
     if (_mode == AnnouncementMode.off) {
       _liveRegionText = null;
@@ -210,8 +234,7 @@ class AnnouncementController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _progressTimer?.cancel();
-    _progressTimer = null;
+    _cancelProgress();
     unawaited(_clipPlayer.dispose());
     super.dispose();
   }

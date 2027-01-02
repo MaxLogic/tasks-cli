@@ -523,6 +523,24 @@ void main() {
   });
 
   group('loading feedback', () {
+    for (final delay in [0, 500]) {
+      testWidgets('a quick task read keeps clipboard progress at $delay ms', (
+        tester,
+      ) async {
+        final harness = await pumpTaskBrowser(tester);
+        const message = 'Enriching the clipboard...';
+        final finish = harness.announcements.announceProgress(message);
+        await tester.pump(Duration(milliseconds: delay));
+        await harness.model.openTaskIndex(1);
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(harness.model.detail!.detail?.id, 2);
+        expect(harness.statusText, message);
+        expect(harness.liveText, message);
+        finish();
+        expect(harness.statusText, isEmpty);
+      });
+    }
+
     testWidgets('a task read under 500 ms keeps the live channel quiet', (
       WidgetTester tester,
     ) async {

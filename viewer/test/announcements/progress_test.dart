@@ -18,6 +18,31 @@ class _HeldClip extends RecordingClipPlayer {
 }
 
 void main() {
+  testWidgets('a quick task read preserves the current clip fallback', (
+    tester,
+  ) async {
+    final player = _HeldClip();
+    final feedback = AnnouncementController(
+      clipPlayer: player,
+      catalog: const AnnouncementCatalog(
+        voice: 'Test',
+        entries: [AnnouncementClip(id: 'saved', text: 'Saved')],
+      ),
+    );
+    addTearDown(feedback.dispose);
+    feedback.announceStatus('Saved', clipId: 'saved');
+    final finish = feedback.announceProgress(
+      'Loading task T-001',
+      clipId: 'loading',
+    );
+    finish();
+    player.pending.completeError(StateError('No audio device'));
+    await tester.pump();
+    expect(feedback.statusText, 'Saved');
+    expect(feedback.liveRegionText, 'Saved');
+    expect(feedback.liveRegionRevision, 1);
+  });
+
   testWidgets(
     'a quick detail read retires row progress but not a newer result',
     (tester) async {
@@ -26,8 +51,15 @@ void main() {
         mode: AnnouncementMode.nvdaOnly,
       );
       addTearDown(feedback.dispose);
-      final row = feedback.announceProgress('Loading row 42', immediate: true);
-      final detail = feedback.announceProgress('Loading task T-042');
+      final row = feedback.announceProgress(
+        'Loading row 42',
+        clipId: 'loading',
+        immediate: true,
+      );
+      final detail = feedback.announceProgress(
+        'Loading task T-042',
+        clipId: 'loading',
+      );
       row();
       detail();
       await tester.pump(const Duration(milliseconds: 600));
@@ -35,7 +67,10 @@ void main() {
       expect(feedback.liveRegionText, isNull);
       expect(feedback.liveRegionRevision, 1);
 
-      final slower = feedback.announceProgress('Loading task T-043');
+      final slower = feedback.announceProgress(
+        'Loading task T-043',
+        clipId: 'loading',
+      );
       await tester.pump(const Duration(milliseconds: 500));
       expect(feedback.liveRegionText, 'Loading task T-043');
       feedback.announceStatus('Check pending change');
@@ -44,9 +79,16 @@ void main() {
       expect(feedback.liveRegionRevision, 3);
 
       feedback.setMode(AnnouncementMode.off);
-      feedback.announceProgress('Loading row 44', immediate: true);
+      feedback.announceProgress(
+        'Loading row 44',
+        clipId: 'loading',
+        immediate: true,
+      );
       expect(feedback.statusText, 'Loading row 44');
-      final quiet = feedback.announceProgress('Loading task T-044');
+      final quiet = feedback.announceProgress(
+        'Loading task T-044',
+        clipId: 'loading',
+      );
       quiet();
       expect(feedback.statusText, isEmpty);
       expect(feedback.liveRegionRevision, 3);
