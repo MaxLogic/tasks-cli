@@ -58,10 +58,11 @@ class AnnouncementController extends ChangeNotifier {
   String _statusText = '';
   String? _liveRegionText;
   int _liveRegionRevision = 0;
-  bool _liveRegionIsProgress = false;
+  bool _statusIsProgress = false;
   int _feedbackRevision = 0;
   bool _disposed = false;
   Timer? _progressTimer;
+  Object? _progressOwner;
   final List<String> _audioWarnings = <String>[];
 
   AnnouncementMode get mode => _mode;
@@ -75,8 +76,7 @@ class AnnouncementController extends ChangeNotifier {
   /// the current event must stay non-live (Bella clip played, or Off).
   String? get liveRegionText => _liveRegionText;
 
-  bool get liveRegionIsProgress =>
-      _liveRegionText != null && _liveRegionIsProgress;
+  bool get liveRegionIsProgress => _liveRegionText != null && _statusIsProgress;
 
   /// Bumped whenever the live region content changes, including a repeat of the
   /// same text, so the platform live region fires exactly once per event.
@@ -114,54 +114,80 @@ class AnnouncementController extends ChangeNotifier {
   /// the status text stays non-live. Dynamic errors, validation details and
   /// NVDA-only mode use exactly one live announcement instead.
   void announceStatus(String text, {String? clipId, bool dynamic = false}) {
-    _beginFeedback(text);
+    _beginFeedback();
     _publish(text, clipId: dynamic ? null : clipId);
   }
 
-  /// Delay progress unless the caller has already decided it is due.
-  void announceProgress(String text, {String? clipId, bool immediate = false}) {
-    _beginFeedback(text);
+  /// Finish without a success announcement when the operation becomes
+  /// irrelevant or completes silently. A newer event owns its own Status.
+  void Function({String? error}) announceProgress(
+    String text, {
+    String? clipId,
+    bool immediate = false,
+  }) {
+    _beginFeedback();
+    final owner = _progressOwner = Object();
     void publish() => _publish(text, clipId: clipId, progress: true);
     if (immediate) {
       publish();
     } else {
       _progressTimer = Timer(_progressDelay, publish);
+      // Row loading can hand off to a detail read that finishes before
+      // its own delay. The previous progress no longer describes either.
+      _clearProgress();
     }
+    return ({String? error}) {
+      if (_disposed || _progressOwner != owner) return;
+      if (error != null) {
+        announceStatus(error, dynamic: true);
+        return;
+      }
+      _beginFeedback();
+      _clearProgress();
+    };
+  }
+
+  void _clearProgress() {
+    if (!_statusIsProgress) return;
+    _statusIsProgress = false;
+    _statusText = '';
+    _liveRegionText = null;
+    notifyListeners();
   }
 
   // A new event supersedes pending progress, including a clip whose
   // asynchronous failure could otherwise speak after the final result.
-  void _beginFeedback(String text) {
+  void _beginFeedback() {
     _feedbackRevision++;
-    _statusText = text;
+    _progressOwner = null;
     _progressTimer?.cancel();
     _progressTimer = null;
   }
 
   void _publish(String text, {String? clipId, bool progress = false}) {
     _progressTimer = null;
+    _statusText = text;
+    _statusIsProgress = progress;
     final clip = clipId == null ? null : _catalog?.clip(clipId);
     if (_mode == AnnouncementMode.off) {
       _liveRegionText = null;
     } else if (_mode == AnnouncementMode.bella && clip != null) {
       _liveRegionText = null;
-      unawaited(_play(clip, fallbackText: text, progress: progress));
+      unawaited(_play(clip, fallbackText: text));
     } else {
-      _setLive(text, progress: progress);
+      _setLive(text);
     }
     notifyListeners();
   }
 
-  void _setLive(String text, {bool progress = false}) {
+  void _setLive(String text) {
     _liveRegionText = text;
-    _liveRegionIsProgress = progress;
     _liveRegionRevision++;
   }
 
   Future<void> _play(
     AnnouncementClip clip, {
     required String fallbackText,
-    bool progress = false,
   }) async {
     final revision = _feedbackRevision;
     try {
@@ -176,7 +202,7 @@ class AnnouncementController extends ChangeNotifier {
             ? '$warning Spoken feedback fell back to the screen reader.'
             : warning,
       );
-      if (current) _setLive(fallbackText, progress: progress);
+      if (current) _setLive(fallbackText);
       notifyListeners();
     }
   }

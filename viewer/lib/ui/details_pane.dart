@@ -37,9 +37,6 @@ import 'viewer_controls.dart';
 import 'viewer_format.dart';
 import 'workspace_model.dart';
 
-/// How long a read may run before the pane says it is still loading.
-const Duration viewerSlowReadAfter = Duration(milliseconds: 500);
-
 /// Layout changes snap the bar to its new geometry. Only changing tabs may
 /// slide it; ordinary model rebuilds must not interrupt an in-flight slide.
 class _TabUnderline extends StatefulWidget {
@@ -161,7 +158,7 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
     if (_attachments == null ||
         _attachments!.projectId != project ||
         _attachments!.task.id != detail.id) {
-      _attachments?.dispose();
+      _disposeAttachments();
       final boundDetail = widget.model.detail!;
       _attachments = AttachmentController(
         dialogs: widget.attachmentDialogs,
@@ -185,8 +182,12 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
           }
         },
         announce: (text) => widget.api.announce(text, dynamic: true),
-        announceProgress: (text) =>
-            widget.api.announceProgress(text, immediate: true),
+        announceProgress: (text) {
+          _finishAttachment = widget.model.announcements.announceProgress(
+            text,
+            immediate: true,
+          );
+        },
       );
     }
     _attachments!.task = detail;
@@ -205,8 +206,16 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
       _attachments != null &&
       _attachmentContextMatches(_attachments!.projectId, _attachments!.task.id);
 
-  String? _slowReadKey;
-  Timer? _slowReadTimer;
+  VoidCallback? _finishAttachment;
+  ({TaskDetailController state, int? task, int? event})? _slowReadKey;
+  void Function({String? error})? _finishRead;
+
+  void _disposeAttachments() {
+    _finishAttachment?.call();
+    _finishAttachment = null;
+    _attachments?.dispose();
+    _attachments = null;
+  }
 
   ViewerEditorController get _editor => widget.model.editor;
 
@@ -233,13 +242,13 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
     widget.api.registerScopeCommands(CommandScope.details, null);
     widget.api.registerScopeCommands(CommandScope.statusBar, null);
     widget.model.removeListener(_syncExternalContent);
-    _slowReadTimer?.cancel();
+    _finishRead?.call();
     _copyReferenceFlash.dispose();
     _copyDraftFlash.dispose();
     _editorFocus.dispose();
     _editActionFocus.dispose();
     _markDoneActionFocus.dispose();
-    _attachments?.dispose();
+    _disposeAttachments();
     _attachmentTabFocus.dispose();
     _body.dispose();
     _find.dispose();
@@ -476,8 +485,7 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
         state?.taskId != _attachmentSelectionTask) {
       _attachmentSelectionProject = state?.projectId;
       _attachmentSelectionTask = state?.taskId;
-      _attachments?.dispose();
-      _attachments = null;
+      _disposeAttachments();
       _attachmentsActive = false;
     }
     _attachments?.editing = _editor.isEditing;
@@ -549,36 +557,39 @@ class _ViewerDetailsPaneState extends State<ViewerDetailsPane>
         : '$context$snapshot';
   }
 
-  /// Speaks a read that is still running after [viewerSlowReadAfter].
   void _watchSlowRead(TaskDetailController? state) {
-    String? key;
-    String? message;
-    if (state != null) {
-      if (state.isLoading && !state.hasDetail) {
-        key = 'detail/${state.projectId}/${state.taskId}';
-        message = 'Loading task ${state.canonicalTaskId}';
-      } else if (state.isEventLoading) {
-        key = 'event/${state.projectId}/${state.openedEventId}';
-        message = 'Loading event ${state.openedEventId} snapshot';
-      }
-    }
-    if (key == _slowReadKey) {
-      return;
-    }
-    _slowReadTimer?.cancel();
-    _slowReadTimer = null;
+    final key =
+        state != null &&
+            ((state.isLoading && !state.hasDetail) || state.isEventLoading)
+        ? (state: state, task: state.taskId, event: state.openedEventId)
+        : null;
+    final previous = _slowReadKey;
+    if (key == previous) return;
     _slowReadKey = key;
-    if (key == null || message == null) {
-      return;
-    }
-    final announcement = message;
-    _slowReadTimer = Timer(viewerSlowReadAfter, () {
-      _slowReadTimer = null;
-      if (!mounted || _slowReadKey != key) {
-        return;
+    String? error;
+    if (previous != null &&
+        state != null &&
+        state == previous.state &&
+        state.taskId == previous.task) {
+      final event = previous.event;
+      if (event == null && state.loadError != null) {
+        error =
+            'Could not load task ${state.canonicalTaskId}. ${state.loadError!.message}';
+      } else if (event != null &&
+          state.openedEventId == event &&
+          state.eventError != null) {
+        error = 'Could not load event $event. ${state.eventError!.message}';
       }
-      widget.api.announce(announcement, clipId: 'loading');
-    });
+    }
+    _finishRead?.call(error: error);
+    _finishRead = key == null
+        ? null
+        : widget.model.announcements.announceProgress(
+            key.event == null
+                ? 'Loading task ${key.state.canonicalTaskId}'
+                : 'Loading event ${key.event} snapshot',
+            clipId: 'loading',
+          );
   }
 
   // -------------------------------------------------------------- actions

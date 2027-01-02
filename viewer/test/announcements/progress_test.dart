@@ -18,6 +18,41 @@ class _HeldClip extends RecordingClipPlayer {
 }
 
 void main() {
+  testWidgets(
+    'a quick detail read retires row progress but not a newer result',
+    (tester) async {
+      final feedback = AnnouncementController(
+        clipPlayer: RecordingClipPlayer(),
+        mode: AnnouncementMode.nvdaOnly,
+      );
+      addTearDown(feedback.dispose);
+      final row = feedback.announceProgress('Loading row 42', immediate: true);
+      final detail = feedback.announceProgress('Loading task T-042');
+      row();
+      detail();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(feedback.statusText, isEmpty);
+      expect(feedback.liveRegionText, isNull);
+      expect(feedback.liveRegionRevision, 1);
+
+      final slower = feedback.announceProgress('Loading task T-043');
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(feedback.liveRegionText, 'Loading task T-043');
+      feedback.announceStatus('Check pending change');
+      slower(error: 'Earlier read failed');
+      expect(feedback.statusText, 'Check pending change');
+      expect(feedback.liveRegionRevision, 3);
+
+      feedback.setMode(AnnouncementMode.off);
+      feedback.announceProgress('Loading row 44', immediate: true);
+      expect(feedback.statusText, 'Loading row 44');
+      final quiet = feedback.announceProgress('Loading task T-044');
+      quiet();
+      expect(feedback.statusText, isEmpty);
+      expect(feedback.liveRegionRevision, 3);
+    },
+  );
+
   for (final next in ['complete', 'off', 'current']) {
     testWidgets('a late progress clip failure respects $next feedback', (
       tester,

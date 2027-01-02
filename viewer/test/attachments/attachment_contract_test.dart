@@ -1356,6 +1356,139 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
+  for (final holdWrite in [true, false]) {
+    testWidgets(
+      'changing task retires progress during ${holdWrite ? 'detach' : 'refresh'}',
+      (tester) async {
+        final (:launcher, :backend, :model, :controller) =
+            await openAttachments(tester);
+        final panel = tester.state<AttachmentPanelState>(
+          find.byType(AttachmentPanel),
+        );
+        final api = panel.widget.api!;
+        final tasks = api.handlesFor(ViewerRegion.tasks).list;
+        final release = Completer<void>();
+        if (holdWrite) {
+          launcher.releaseMutation = release;
+        } else {
+          backend.taskReadStarted = Completer<void>();
+          backend.releaseTaskRead = release;
+        }
+        backend.tasks[model.selectedProjectId!]![0] = support
+            .testTaskItem(42)
+            .withAttachmentWrite(
+              task().withAttachmentWrite(
+                version: 8,
+                updatedMs: 1234,
+                attachments: [],
+              ),
+              0,
+            );
+        panel.focusList();
+        await tester.pumpAndSettle();
+        await support.pressKey(tester, LogicalKeyboardKey.delete);
+        await support.pressAlt(tester, LogicalKeyboardKey.keyD);
+        await tester.pump(const Duration(milliseconds: 510));
+        expect(model.announcements.statusText, 'Detaching...');
+        await support.pressKey(tester, LogicalKeyboardKey.f2);
+        await support.pressKey(tester, LogicalKeyboardKey.arrowDown);
+        await tester.pump(const Duration(milliseconds: 510));
+        expect(model.tasks!.selectedTaskId, 43);
+        expect(tasks.hasListFocus, isTrue);
+        if (holdWrite) {
+          expect(model.announcements.statusText, 'Loading task T-043');
+        } else {
+          expect(model.detail!.detail?.id, 43);
+          expect(controller.busy, isTrue);
+        }
+        final before = model.announcements.liveRegionRevision;
+        release.complete();
+        await tester.pumpAndSettle();
+        expect(tasks.hasListFocus, isTrue);
+        expect(controller.busy, isFalse);
+        expect(controller.noticeAnnounced, isFalse);
+        expect(
+          launcher.calls.where((args) => args.contains('detach')),
+          hasLength(1),
+        );
+        expect(model.detail!.detail?.id, 43);
+        expect(model.detail!.detail?.body, 'Full body\ntext');
+        expect(model.announcements.liveRegionRevision, before);
+        await support.pressKey(tester, LogicalKeyboardKey.f6);
+        expect(api.activeRegion, ViewerRegion.details);
+        await support.pressKey(tester, LogicalKeyboardKey.f6);
+        final status = tester.getSemantics(
+          find.byKey(const ValueKey('status-bar-text')),
+        );
+        expect(
+          api.handlesFor(ViewerRegion.status).regionFocus.hasPrimaryFocus,
+          isTrue,
+        );
+        expect(status.label, 'Status');
+        await support.pressKey(tester, LogicalKeyboardKey.f2);
+        await support.pressKey(tester, LogicalKeyboardKey.end);
+        expect(model.tasks!.selectedTaskId, 246);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  testWidgets('changing task in Off preserves an uncertain detach receipt', (
+    tester,
+  ) async {
+    final (:launcher, :model, :controller, backend: _) = await openAttachments(
+      tester,
+    );
+    model.announcements.setMode(AnnouncementMode.off);
+    launcher
+      ..releaseMutation = Completer<void>()
+      ..malformedWrite = true;
+    final result = controller.detachMany(
+      controller.task.attachments,
+      () async => true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 510));
+    expect(model.announcements.statusText, 'Detaching...');
+    await support.pressKey(tester, LogicalKeyboardKey.f2);
+    await support.pressKey(tester, LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 510));
+    launcher.releaseMutation!.complete();
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(model.detail!.detail?.id, 43);
+    expect(model.announcements.statusText, isEmpty);
+    expect(model.announcements.liveRegionText, isNull);
+    final receipt = controller.client.pendingReceipts.single;
+    expect(receipt.taskId, 42);
+    expect(
+      launcher.calls.where((args) => args.contains('detach')).single,
+      contains(receipt.requestId),
+    );
+    await support.pressKey(tester, LogicalKeyboardKey.arrowUp);
+    await tester.pump(taskDetailDebounce);
+    await tester.pumpAndSettle();
+    await support.pressKey(tester, LogicalKeyboardKey.f3);
+    await support.pressAlt(tester, LogicalKeyboardKey.digit5);
+    final current = tester
+        .widget<AttachmentPanel>(find.byType(AttachmentPanel))
+        .controller;
+    expect(current.pendingRequestId, receipt.requestId);
+    expect(current.enabled, isFalse);
+    expect(
+      find.descendant(
+        of: find.byType(AttachmentPanel),
+        matching: find.text('Check pending change'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      launcher.calls.where((args) => args.contains('detach')),
+      hasLength(1),
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('button detach returns to the survivor from Tasks focus', (
     tester,
   ) async {
@@ -2088,6 +2221,7 @@ class DetailLauncher implements ProcessLauncher {
   DetailLauncher(this.capable);
   bool failDetails = false;
   bool rejectUpdate = false;
+  bool malformedWrite = false;
   int version = 7;
   Completer<void>? mutationStarted;
   Completer<void>? releaseMutation;
@@ -2130,6 +2264,9 @@ class DetailLauncher implements ProcessLauncher {
         (args.contains('detach') || args.contains('add'))) {
       mutationStarted?.complete();
       await releaseMutation?.future;
+      if (malformedWrite) {
+        return transport.FakeProcessHandle(stdoutBytes: [utf8.encode('{')]);
+      }
       final detach = args.contains('detach');
       version++;
       attachments = detach

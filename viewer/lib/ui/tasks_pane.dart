@@ -1118,19 +1118,22 @@ class _ViewerTasksPaneState extends State<ViewerTasksPane>
       ],
     );
     if (!mounted) return;
-    _handles.list.focusRegion();
-    if (action != null && identical(openedTasks, _tasks)) {
-      await _runTaskAction(item, index, action);
+    if (action == null || !identical(openedTasks, _tasks)) {
+      _handles.list.focusRegion();
+      return;
     }
+    await _runTaskAction(item, index, action, fromMenu: true);
   }
 
   Future<void> _runTaskAction(
     TaskItem item,
     int index,
-    _TaskMenuAction action,
-  ) async {
+    _TaskMenuAction action, {
+    bool fromMenu = false,
+  }) async {
     try {
       if (action == _TaskMenuAction.copySummary) {
+        if (fromMenu) _handles.list.focusRegion();
         await Clipboard.setData(
           ClipboardData(text: '${item.canonicalId} ${item.title}'),
         );
@@ -1139,10 +1142,14 @@ class _ViewerTasksPaneState extends State<ViewerTasksPane>
       }
       final model = widget.model;
       final tasks = model.tasks;
-      if (tasks?.itemAt(index)?.id != item.id ||
-          !await model.selectTaskRow(index)) {
-        return;
-      }
+      final selected =
+          tasks?.itemAt(index)?.id == item.id &&
+          await model.selectTaskRow(index);
+      if (!mounted || !identical(tasks, model.tasks)) return;
+      // Focusing the previous row while the menu target is loading selects
+      // it again and cancels the very read needed for this action.
+      if (fromMenu) _handles.list.focusRegion();
+      if (!selected || tasks?.selectedTaskId != item.id) return;
       final statusAction =
           action == _TaskMenuAction.done ||
           action == _TaskMenuAction.block ||

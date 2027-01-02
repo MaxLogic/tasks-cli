@@ -203,6 +203,10 @@ class TaskDetailController extends ChangeNotifier {
     if (taskId == _taskId) {
       return;
     }
+    // Invalidate the previous row immediately, including replies that arrive
+    // before the debounced replacement read starts.
+    _generation++;
+    _cancelInFlight();
     _backStack.clear();
     _taskId = taskId;
     _detail = null;

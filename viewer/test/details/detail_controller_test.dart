@@ -334,6 +334,26 @@ void main() {
       expect(controller.detailMatchesSelection, isTrue);
     });
 
+    test(
+      'an old reply during the arrow debounce cannot populate the new row',
+      () async {
+        final reader = FakeDetailReader();
+        final controller = buildDetailController(
+          reader,
+          debounce: const Duration(seconds: 10),
+        );
+        addTearDown(controller.dispose);
+        final old = controller.openTask(5);
+        controller.selectTask(7);
+        reader.manualDetails.single.complete(detailFor(5));
+        await old;
+        expect(reader.detailRequests, [5]);
+        expect(controller.taskId, 7);
+        expect(controller.detail, isNull);
+        expect(controller.isLoading, isTrue);
+      },
+    );
+
     test('changing the selection cancels the superseded read', () async {
       final reader = FakeDetailReader(
         detailResponder: (projectId, taskId) async => detailFor(taskId),

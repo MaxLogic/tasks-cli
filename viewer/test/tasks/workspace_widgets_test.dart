@@ -13,6 +13,7 @@ import 'dart:ui' show Tristate;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tasks_viewer/controllers/announcement_controller.dart';
 import 'package:tasks_viewer/data/models.dart';
 import 'package:tasks_viewer/ui/app_shell.dart';
 import 'package:tasks_viewer/ui/tasks_pane.dart';
@@ -98,6 +99,8 @@ void main() {
         await tester.pumpAndSettle();
         await pressKey(tester, entry.value);
         await tester.pumpAndSettle();
+        expect(harness.list(ViewerRegion.tasks).focusedRowIndex, 1);
+        expect(harness.model.tasks!.selectedTaskId, 2);
         expect(writer.requests, hasLength(1));
         expect(writer.lastRequest.id, 2);
         expect(writer.lastRequest.expectVersion, 1);
@@ -558,6 +561,46 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('body text'), findsOneWidget);
+      expect(harness.statusText, isEmpty);
+      expect(harness.liveText, isNull);
+    });
+
+    testWidgets('a slow read never displaces a newer result', (tester) async {
+      final harness = await pumpTaskBrowser(tester);
+      harness.reads.latency = const Duration(milliseconds: 800);
+      final read = harness.model.openTaskIndex(1);
+      await tester.pump(const Duration(milliseconds: 300));
+      harness.announcements.announceStatus('Newer result');
+      final revision = harness.announcements.liveRegionRevision;
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(harness.statusText, 'Newer result');
+      await tester.pump(const Duration(milliseconds: 300));
+      await read;
+      expect(harness.statusText, 'Newer result');
+      expect(harness.announcements.liveRegionRevision, revision);
+    });
+
+    testWidgets('a slow failed read leaves an actionable Status in Off', (
+      tester,
+    ) async {
+      final harness = await pumpTaskBrowser(tester);
+      harness.announcements.setMode(AnnouncementMode.off);
+      harness.reads
+        ..latency = const Duration(milliseconds: 800)
+        ..detailFailure = const ViewerCliErrorFailure(
+          code: 'locked',
+          message: 'database is locked',
+          exitCode: 4,
+        );
+      final read = harness.model.openTaskIndex(1);
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(harness.statusText, 'Loading task T-002');
+      await tester.pump(const Duration(milliseconds: 300));
+      await read;
+      expect(harness.statusText, contains('database is locked'));
+      expect(harness.statusText, contains('T-002'));
+      expect(harness.liveText, isNull);
+      expect(find.text('Retry'), findsOneWidget);
     });
 
     testWidgets('End reaches the last row after its page loads', (
