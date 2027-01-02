@@ -14,6 +14,7 @@ enum AnnouncementMode { bella, nvdaOnly, off }
 /// Playback surface for bundled announcement clips. Implementations are
 /// injected so tests never touch real audio.
 abstract class ClipPlayer {
+  /// Retire the previous request immediately, including any pending load.
   Future<void> play(AnnouncementClip clip, {required double volume});
 
   Future<void> stop();
@@ -36,6 +37,7 @@ class SilentClipPlayer implements ClipPlayer {
 
 class _Progress {
   Timer? timer;
+  bool bellaCancelled = false;
 }
 
 /// One announcement controller for the whole application.
@@ -64,7 +66,8 @@ class AnnouncementController extends ChangeNotifier {
   int _liveRegionRevision = 0;
   _Progress? _visible;
   int _feedbackRevision = 0;
-  bool _disposed = false;
+  Future<void>? _closing;
+  bool get _disposed => _closing != null;
   _Progress? _operation;
   _Progress? _loading;
   final List<String> _audioWarnings = <String>[];
@@ -93,20 +96,25 @@ class AnnouncementController extends ChangeNotifier {
       _operation?.timer != null || _loading?.timer != null;
 
   void setMode(AnnouncementMode mode) {
-    if (_mode == mode) {
+    if (_disposed || _mode == mode) {
       return;
+    }
+    if (_mode == AnnouncementMode.bella) {
+      _stopPlayback();
+      // The timer still owns its readable Status, even in Off.
+      _operation?.bellaCancelled = true;
+      _loading?.bellaCancelled = true;
     }
     _mode = mode;
     if (mode == AnnouncementMode.off) {
       _liveRegionText = null;
-      _feedbackRevision++;
     }
     notifyListeners();
   }
 
   void setVolume(double volume) {
     final clamped = volume.clamp(0.0, 1.0);
-    if (clamped == _volume) {
+    if (_disposed || clamped == _volume) {
       return;
     }
     _volume = clamped;
@@ -119,6 +127,7 @@ class AnnouncementController extends ChangeNotifier {
   /// the status text stays non-live. Dynamic errors, validation details and
   /// NVDA-only mode use exactly one live announcement instead.
   void announceStatus(String text, {String? clipId, bool dynamic = false}) {
+    if (_disposed) return;
     _cancelProgress();
     _publish(text, clipId: dynamic ? null : clipId);
   }
@@ -130,6 +139,7 @@ class AnnouncementController extends ChangeNotifier {
     String? clipId,
     bool immediate = false,
   }) {
+    if (_disposed) return ({String? error}) {};
     // A row, detail or event read can finish silently while a command
     // is still running. Only a published load replaces that command.
     final loading = clipId == 'loading';
@@ -175,10 +185,15 @@ class AnnouncementController extends ChangeNotifier {
   void _clearProgress() {
     if (_visible == null) return;
     _visible = null;
-    _feedbackRevision++;
+    _stopPlayback();
     _statusText = '';
     _liveRegionText = null;
     notifyListeners();
+  }
+
+  void _stopPlayback() {
+    _feedbackRevision++;
+    unawaited(_clipPlayer.stop());
   }
 
   void _cancelProgress() {
@@ -189,16 +204,18 @@ class AnnouncementController extends ChangeNotifier {
   }
 
   void _publish(String text, {String? clipId, _Progress? progress}) {
-    _feedbackRevision++;
     _statusText = text;
     _visible = progress;
     final clip = clipId == null ? null : _catalog?.clip(clipId);
-    if (_mode == AnnouncementMode.off) {
+    if (_mode == AnnouncementMode.off ||
+        (_mode == AnnouncementMode.bella && progress?.bellaCancelled == true)) {
       _liveRegionText = null;
     } else if (_mode == AnnouncementMode.bella && clip != null) {
+      _feedbackRevision++;
       _liveRegionText = null;
       unawaited(_play(clip, fallbackText: text));
     } else {
+      if (_mode == AnnouncementMode.bella) _stopPlayback();
       _setLive(text);
     }
     notifyListeners();
@@ -231,11 +248,15 @@ class AnnouncementController extends ChangeNotifier {
     }
   }
 
+  /// The approved window close waits for staged files, never for asset loads.
+  Future<void> close() {
+    _cancelProgress();
+    return _closing ??= _clipPlayer.dispose();
+  }
+
   @override
   void dispose() {
-    _disposed = true;
-    _cancelProgress();
-    unawaited(_clipPlayer.dispose());
+    unawaited(close());
     super.dispose();
   }
 }

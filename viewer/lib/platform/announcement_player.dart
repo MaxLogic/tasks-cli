@@ -137,42 +137,58 @@ class WindowsBellaClipPlayer implements ClipPlayer {
   final Duration _pollInterval;
   final Duration _maximumClipDuration;
 
-  final Map<String, String> _files = <String, String>{};
+  // Share an in-flight write to the same file. Unresolved asset loads
+  // own no resources and must never hold up a new clip or shutdown.
+  final Map<String, Future<File>> _files = {};
+  Future<Directory>? _directory;
   Timer? _poll;
   Timer? _cutoff;
   bool _open = false;
-  bool _disposed = false;
+  int _request = 0;
+  Future<void>? _closing;
 
   /// True while a clip is open on the MCI device.
   bool get isPlaying => _open;
 
   @override
   Future<void> play(AnnouncementClip clip, {required double volume}) async {
-    if (_disposed) {
+    if (_closing != null) {
       throw AnnouncementPlaybackError(
         'The announcement player was already disposed.',
       );
     }
-    final path = await _clipFile(clip);
+    final request = ++_request;
+    _closeDevice();
+    final file = await _clipFile(clip, request);
+    if (file == null || request != _request) return;
+    final path = file.path;
     if (path.contains('"')) {
       throw AnnouncementPlaybackError(
         'The clip path "$path" cannot be quoted for MCI.',
       );
     }
-    // Never overlap: the previous clip is stopped and closed first.
-    await stop();
+    // No yield between the ownership check and starting the device.
     _expect('open "$path" type mpegvideo alias $alias');
     _open = true;
-    // Volume is best effort: an MCI device that cannot set it still plays the
-    // clip, which matters more than the level of a status phrase.
-    _bridge.send('setaudio $alias volume to ${_volumeLevel(volume)}');
-    _expect('play $alias');
+    try {
+      // Volume is best effort. A device without volume control can play.
+      _bridge.send('setaudio $alias volume to ${_volumeLevel(volume)}');
+      _expect('play $alias');
+    } on Object {
+      _closeDevice();
+      rethrow;
+    }
     _poll = Timer.periodic(_pollInterval, (_) => _pollFinished());
     _cutoff = Timer(_maximumClipDuration, () => unawaited(stop()));
   }
 
   @override
   Future<void> stop() async {
+    _request++;
+    _closeDevice();
+  }
+
+  void _closeDevice() {
     _cancelTimers();
     if (!_open) {
       return;
@@ -184,23 +200,30 @@ class WindowsBellaClipPlayer implements ClipPlayer {
   }
 
   @override
-  Future<void> dispose() async {
-    if (_disposed) {
-      return;
-    }
+  Future<void> dispose() => _closing ??= _dispose();
+
+  Future<void> _dispose() async {
     await stop();
-    _disposed = true;
-    for (final path in _files.values) {
+    for (final staged in _files.values.toList()) {
       try {
-        final file = File(path);
-        if (file.existsSync()) {
-          file.deleteSync();
-        }
-      } on FileSystemException catch (_) {
-        // Leftover clip files are harmless and never escape this directory.
+        await _remove(await staged);
+      } on AnnouncementPlaybackError {
+        // The staging error and partial write are handled by _stage.
       }
     }
     _files.clear();
+    final directory = _directory;
+    if (directory != null) await _remove(await directory);
+  }
+
+  Future<void> _remove(FileSystemEntity entry) async {
+    try {
+      await entry.delete();
+    } on FileSystemException catch (error) {
+      if (await entry.exists()) {
+        stderr.writeln('Could not remove a staged announcement: $error');
+      }
+    }
   }
 
   /// MCI volume levels run 0..1000 for 0..100%.
@@ -235,7 +258,7 @@ class WindowsBellaClipPlayer implements ClipPlayer {
   }
 
   /// Writes the clip once and reuses it for later plays of the same clip.
-  Future<String> _clipFile(AnnouncementClip clip) async {
+  Future<File?> _clipFile(AnnouncementClip clip, int request) async {
     final cached = _files[clip.id];
     if (cached != null) {
       return cached;
@@ -244,32 +267,52 @@ class WindowsBellaClipPlayer implements ClipPlayer {
     try {
       bytes = await _loadAsset(assetPathFor(clip.id));
     } on Object catch (error) {
+      if (request != _request) return null;
       throw AnnouncementPlaybackError(
         'The bundled clip "${clip.id}" could not be read: $error',
       );
     }
+    if (request != _request) return null;
     if (bytes.isEmpty) {
       throw AnnouncementPlaybackError(
         'The bundled clip "${clip.id}" is empty.',
       );
     }
-    final directory = Directory(
-      '$_tempRoot${Platform.pathSeparator}clips-$pid',
-    );
+    final staged = _files[clip.id] = _stage(clip, bytes);
+    try {
+      return await staged;
+    } on AnnouncementPlaybackError {
+      _files.remove(clip.id);
+      rethrow;
+    }
+  }
+
+  // Process IDs are reused. Only clean up files in our own new directory.
+  Future<Directory> _createDirectory() async {
+    try {
+      final root = await Directory(_tempRoot).create(recursive: true);
+      return await root.createTemp('clips-$pid-');
+    } on FileSystemException catch (error) {
+      _directory = null;
+      throw AnnouncementPlaybackError('Cannot create a clip directory: $error');
+    }
+  }
+
+  Future<File> _stage(AnnouncementClip clip, Uint8List bytes) async {
+    final directory = await (_directory ??= _createDirectory());
     final file = File(
       '${directory.path}${Platform.pathSeparator}'
       '${clip.id}.mp3',
     );
     try {
-      await directory.create(recursive: true);
       await file.writeAsBytes(bytes, flush: true);
     } on FileSystemException catch (error) {
+      await _remove(file);
       throw AnnouncementPlaybackError(
         'The clip "${clip.id}" could not be staged at ${file.path}: '
         '${error.message}',
       );
     }
-    _files[clip.id] = file.path;
-    return file.path;
+    return file;
   }
 }

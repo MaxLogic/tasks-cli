@@ -711,6 +711,7 @@ class ViewerWorkspaceModel extends ChangeNotifier {
     if (host != null && !await host.settleBeforeClose()) {
       return false;
     }
+    await announcements.close();
     return true;
   }
 

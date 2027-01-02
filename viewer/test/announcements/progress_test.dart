@@ -18,6 +18,33 @@ class _HeldClip extends RecordingClipPlayer {
 }
 
 void main() {
+  for (final mode in [AnnouncementMode.off, AnnouncementMode.nvdaOnly]) {
+    testWidgets('a pending delay cannot revive Bella after $mode', (
+      tester,
+    ) async {
+      final player = RecordingClipPlayer();
+      final feedback = AnnouncementController(
+        clipPlayer: player,
+        catalog: const AnnouncementCatalog(
+          voice: 'Test',
+          entries: [AnnouncementClip(id: 'saving', text: 'Saving')],
+        ),
+      );
+      addTearDown(feedback.dispose);
+      final finish = feedback.announceProgress('Saving', clipId: 'saving');
+      feedback.setMode(mode);
+      feedback.setMode(AnnouncementMode.bella);
+      await tester.pump(const Duration(milliseconds: 510));
+      expect(feedback.statusText, 'Saving');
+      expect(player.playbacks, isEmpty);
+      expect(feedback.liveRegionText, isNull);
+      finish();
+      expect(feedback.statusText, isEmpty);
+      feedback.announceStatus('Current', clipId: 'saving');
+      expect(player.playbacks, hasLength(1));
+    });
+  }
+
   testWidgets('a quick task read preserves the current clip fallback', (
     tester,
   ) async {
@@ -95,7 +122,7 @@ void main() {
     },
   );
 
-  for (final next in ['complete', 'off', 'current']) {
+  for (final next in ['complete', 'off', 'nvda', 'current']) {
     testWidgets('a late progress clip failure respects $next feedback', (
       tester,
     ) async {
@@ -112,6 +139,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       if (next == 'complete') feedback.announceStatus('Saved');
       if (next == 'off') feedback.setMode(AnnouncementMode.off);
+      if (next == 'nvda') feedback.setMode(AnnouncementMode.nvdaOnly);
       final before = feedback.liveRegionRevision;
       player.pending.completeError(StateError('No audio device'));
       await tester.pump();

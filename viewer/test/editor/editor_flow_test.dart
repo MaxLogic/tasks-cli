@@ -1317,6 +1317,7 @@ void main() {
 
       expect(await closes, isFalse);
       expect(harness.model.editor.isEditing, isTrue);
+      expect(harness.clipPlayer.disposed, isFalse);
 
       final Future<bool> again = harness.model.closeWindow();
       await tester.pumpAndSettle();
@@ -1325,6 +1326,7 @@ void main() {
       expect(await again, isTrue);
       expect(harness.model.editor.isEditing, isFalse);
       expect(harness.statusText, 'Discarded the draft of T-001.');
+      expect(harness.clipPlayer.disposed, isTrue);
     });
 
     // The live defect only exists on a desktop target: EditableText selects the
