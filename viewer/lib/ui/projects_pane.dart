@@ -831,8 +831,8 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
   /// overflowing.
   Widget _buildFooter(BuildContext context, ProjectController projects) {
     final item = projects.selectedItem;
-    return Focus(
-      focusNode: _summaryFocus,
+    return FocusTraversalGroup(
+      policy: WidgetOrderTraversalPolicy(),
       child: Semantics(
         container: true,
         explicitChildNodes: true,
@@ -845,15 +845,7 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
                 const ViewerRule(key: ValueKey<String>('projects-footer-rule')),
               Flexible(
                 key: const ValueKey<String>('projects-footer-summary'),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(
-                    ViewerSpace.m,
-                    ViewerSpace.xs,
-                    ViewerSpace.m,
-                    ViewerSpace.xs,
-                  ),
-                  child: _buildSummary(context, item),
-                ),
+                child: _selectableSummary(item),
               ),
               ConstrainedBox(
                 key: const ValueKey<String>('projects-footer-actions'),
@@ -879,6 +871,49 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
     );
   }
 
+  Widget _selectableSummary(ProjectItem? item) => ListenableBuilder(
+    listenable: _summaryFocus,
+    builder: (context, child) {
+      final focused = _summaryFocus.hasPrimaryFocus;
+      // SelectableRegion excludes its focus from semantics.
+      // Expose that same focus on the visible scrolling area.
+      return Semantics(
+        container: true,
+        explicitChildNodes: true,
+        focusable: true,
+        focused: focused,
+        onFocus: _summaryFocus.requestFocus,
+        label: item == null
+            ? 'Project summary. No project selected'
+            : 'Project summary. ${item.displayName}',
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            border: focused
+                ? Border.all(
+                    color: Theme.of(context).colorScheme.onSurface,
+                    width: 2,
+                  )
+                : null,
+          ),
+          child: child,
+        ),
+      );
+    },
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(
+        ViewerSpace.m,
+        ViewerSpace.xs,
+        ViewerSpace.m,
+        ViewerSpace.xs,
+      ),
+      child: SelectionArea(
+        focusNode: _summaryFocus,
+        child: _buildSummary(context, item),
+      ),
+    ),
+  );
+
   Widget _buildSummary(BuildContext context, ProjectItem? item) {
     final theme = Theme.of(context);
     final stats = item?.stats;
@@ -899,62 +934,60 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
         else ...<Widget>[
           Text(item.displayName, style: theme.textTheme.bodyMedium),
           const SizedBox(height: ViewerSpace.xs),
-          SelectionArea(
-            child: Table(
-              columnWidths: const <int, TableColumnWidth>{
-                0: IntrinsicColumnWidth(),
-                1: FlexColumnWidth(),
-              },
-              children: <TableRow>[
-                if (item.projectKey != null)
-                  _summaryRow(context, 'Key', item.projectKey!),
-                _summaryRow(
-                  context,
-                  'Counts',
-                  stats == null
-                      ? 'Unavailable: '
-                            '${item.error?.message ?? 'project statistics '
-                                    'could not be loaded'}'
-                      : '${stats.open} open / ${stats.total} total / '
-                            '${stats.blocked} blocked',
-                ),
-                _summaryRow(
-                  context,
-                  'Progress',
-                  stats == null || stats.progressPercent == null
-                      ? 'Not applicable'
-                      : '${viewerPercent(stats.progressPercent!)} percent',
-                ),
-                _summaryRow(
-                  context,
-                  'Started',
-                  stats?.startedMs == null
-                      ? 'No recorded tasks'
-                      : '${viewerDate(context, stats!.startedMs!)} '
-                            '(first task)',
-                ),
-                _summaryRow(
-                  context,
-                  'Last task write',
-                  _summaryTimestamp(context, stats?.lastWriteMs),
-                ),
-                _summaryRow(
-                  context,
-                  'Sampled',
-                  viewerTimestamp(context, item.sampledAtMs),
-                ),
-                _summaryRow(context, 'UUID', item.projectId),
-                if (item.roots.isEmpty)
-                  _summaryRow(context, 'Root', 'No bound root')
-                else
-                  for (final (index, root) in item.roots.indexed)
-                    _summaryRow(
-                      context,
-                      item.roots.length == 1 ? 'Root' : 'Root ${index + 1}',
-                      viewerDisplayPath(root),
-                    ),
-              ],
-            ),
+          Table(
+            columnWidths: const <int, TableColumnWidth>{
+              0: IntrinsicColumnWidth(),
+              1: FlexColumnWidth(),
+            },
+            children: <TableRow>[
+              if (item.projectKey != null)
+                _summaryRow(context, 'Key', item.projectKey!),
+              _summaryRow(
+                context,
+                'Counts',
+                stats == null
+                    ? 'Unavailable: '
+                          '${item.error?.message ?? 'project statistics '
+                                  'could not be loaded'}'
+                    : '${stats.open} open / ${stats.total} total / '
+                          '${stats.blocked} blocked',
+              ),
+              _summaryRow(
+                context,
+                'Progress',
+                stats == null || stats.progressPercent == null
+                    ? 'Not applicable'
+                    : '${viewerPercent(stats.progressPercent!)} percent',
+              ),
+              _summaryRow(
+                context,
+                'Started',
+                stats?.startedMs == null
+                    ? 'No recorded tasks'
+                    : '${viewerDate(context, stats!.startedMs!)} '
+                          '(first task)',
+              ),
+              _summaryRow(
+                context,
+                'Last task write',
+                _summaryTimestamp(context, stats?.lastWriteMs),
+              ),
+              _summaryRow(
+                context,
+                'Sampled',
+                viewerTimestamp(context, item.sampledAtMs),
+              ),
+              _summaryRow(context, 'UUID', item.projectId),
+              if (item.roots.isEmpty)
+                _summaryRow(context, 'Root', 'No bound root')
+              else
+                for (final (index, root) in item.roots.indexed)
+                  _summaryRow(
+                    context,
+                    item.roots.length == 1 ? 'Root' : 'Root ${index + 1}',
+                    viewerDisplayPath(root),
+                  ),
+            ],
           ),
         ],
       ],
@@ -1016,15 +1049,13 @@ class _ViewerProjectsPaneState extends State<ViewerProjectsPane>
               key: const ValueKey<String>('projects-preview-enrichment'),
               message:
                   reason ?? 'Preview enrichment without writing the clipboard.',
-              child: Focus(
+              child: FilledButton.tonalIcon(
                 focusNode: _previewFocus,
-                child: FilledButton.tonalIcon(
-                  onPressed: canEnrich
-                      ? () => unawaited(_previewEnrichment())
-                      : null,
-                  icon: const Icon(ViewerIcons.preview),
-                  label: const Text('Preview enrichment (Alt+P)'),
-                ),
+                onPressed: canEnrich
+                    ? () => unawaited(_previewEnrichment())
+                    : null,
+                icon: const Icon(ViewerIcons.preview),
+                label: const Text('Preview enrichment (Alt+P)'),
               ),
             ),
           ],

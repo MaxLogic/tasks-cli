@@ -1496,7 +1496,7 @@ class _VirtualRowState extends State<_VirtualRow>
         container: true,
         explicitChildNodes: !widget.owner.widget.excludeRowChildSemantics,
         focusable: true,
-        focused: _focused,
+        focused: _node.hasPrimaryFocus,
         selected: widget.selected,
         label: widget.semantics.label,
         value: widget.semantics.value,
